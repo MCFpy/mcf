@@ -1,20 +1,20 @@
 Changelog
 =======================
-.. 
+..
     Conventions:
 
     1. Add a horizontal rule ----- before adding a new entry
     2. Refer to the mcf as a package in bold, i.e. **mcf**
     3. Nest parameters of functions/methods in double backticks, e.g. ``foo``
     4. Cross-reference classes, their methods and properties:
-        - Refer to classes using :py:class:`~module.ClassName`, e.g. :py:class:`~mcf_main.ModifiedCausalForest`
-        - Refer to methods using :py:meth:`~module.ClassName.method_name`, e.g. :py:meth:`~mcf_main.ModifiedCausalForest.train` 
-        - Refer to class properties using :py:attr:`~module.ClassName.property_name`, e.g. :py:attr:`~mcf_main.ModifiedCausalForest.blind_dict`
+        - Refer to classes using :py:class:`~module.ClassName`, e.g. :py:class:`~mcf.mcf_main.ModifiedCausalForest`
+        - Refer to methods using :py:meth:`~module.ClassName.method_name`, e.g. :py:meth:`~mcf.mcf_main.ModifiedCausalForest.train`
+        - Refer to class properties using :py:attr:`~module.ClassName.property_name`, e.g. :py:attr:`~mcf.mcf_main.ModifiedCausalForest.blind_dict`
     5. Nested lists: You need to separate the lists with a blank line. Otherwise, the parent will be displayed as bold.
 
         - Wrong (will be bold):
             - A
-            - B 
+            - B
 
         - Right:
 
@@ -22,11 +22,61 @@ Changelog
             - B
 
     The following should be removed from this file and just be added to the internal documentation:
-    You can cross-reference classes/methods/properties also with a custom link text using e.g. 
-    :py:class:`Custom link text <module.ClassName>` 
+    You can cross-reference classes/methods/properties also with a custom link text using e.g.
+    :py:class:`Custom link text <module.ClassName>`
 
-    Note the absence of the tilde '~' in this case. 
+    Note the absence of the tilde '~' in this case.
 
+
+Version 0.12.0
+--------------
+
+Changes for existing users
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+- Bias adjustment can now be combined with discrete treatment versions. Remove
+  ``p_ba_adj_method`` from the constructor and from ``new_keywords``. Each estimate
+  determines its own prediction population. Estimates can therefore change after
+  retraining even when you previously used the default settings.
+- The default standard errors use the final adjusted weights
+  (``p_ba_se_method='weight'``). For residual inference, train with
+  ``p_ba_se_method='residual'``. Retrain if a saved forest lacks the required
+  adjustment variables, residuals or instrumental-variable donor identifiers.
+- In MCF feature selection, passing ``fs_mse_for_classifier=None`` now uses
+  probability mean squared error. Pass ``False`` and refit to reproduce the
+  accuracy criterion used for an explicit ``None`` in 0.11.0.
+- A failed first prediction can be corrected and retried. After a successful
+  prediction, omit ``new_keywords`` when obtaining estimates for another sample.
+- Use the positions returned by best-score allocation to select evaluation
+  rows. Use unique identifiers to match predictions across forests.
+- Import ``ModifiedCausalForest`` and ``OptimalPolicy`` from ``mcf``. See
+  :doc:`python_api` for the module-specific imports of the other classes.
+
+Estimation and policy evaluation
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+- Standard errors for global instrumental-variable effects account for both
+  estimated stages. Comparisons of policy values account for shared outcomes.
+- Treatment labels, retained observations, repeated matches and tied ranks
+  are handled more consistently. For balanced group effects the average
+  reference is the average effect in the balanced population.
+- ``OptimalPolicy.predict_regions()`` identifies membership in the terminal
+  leaves of a fitted policy tree. A new example compares the learned policy
+  with historical decisions on independent observations.
+- Grouped SHAP values describe contributions to fitted predictions. Policy
+  welfare importance examines how welfare changes when inputs are shuffled.
+- ``McfLlm`` can prepare a draft summary. This feature is highly experimental.
+  Verify the text against the original results before sharing it.
+
+Installation
+~~~~~~~~~~~~
+
+Python 3.12 to 3.15 are supported. We recommend Python 3.14. Joblib is the
+default on 3.14 and 3.15. On compatible systems Ray is optional on 3.14.
+See :ref:`platforms` for installation details and the Intel Mac procedure.
+Low-memory prediction can now use CUDA for eligible individual effects.
+
+-----
 
 Version 0.11.0
 --------------
@@ -36,8 +86,8 @@ General remarks
 
 - Version 0.11.0 revises forest splitting and filling rules, extends treatment-version score estimation, and corrects estimation and reporting. API descriptions and examples have been reviewed. Unused keywords have been removed; calls that pass them must be updated.
 
-:py:class:`~mcf_main.ModifiedCausalForest` class
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+:py:class:`~mcf.mcf_main.ModifiedCausalForest` class
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 - The part of the common-support procedure that uses predicted probabilities from a ``RandomForestClassifier`` now uses ``min_samples_leaf=5`` instead of the default value of 1. This should lead to somewhat smoother predicted probabilities.
 
@@ -192,7 +242,7 @@ Detailed changes:
 
   - Removed an obsolete QIATE keyword from Monte Carlo estimator construction.
 
-:py:class:`~optpolicy_main.OptimalPolicy` class
+:py:class:`~mcf.optpolicy_main.OptimalPolicy` class
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 - Deleted keywords
@@ -203,7 +253,7 @@ Detailed changes:
 
     Data cleaning remains automatic; covariate screening runs for trees and classifiers. Policy scores and their standard errors use ``var_polscore_name`` and ``var_polscore_se_name``. Report information continues to be collected when ``_int_with_output`` is enabled.
 
-    Obsolete arguments should be removed from application code. The data-cleaning and screening keywords of :py:class:`~mcf_main.ModifiedCausalForest` are unaffected.
+    Obsolete arguments should be removed from application code. The data-cleaning and screening keywords of :py:class:`~mcf.mcf_main.ModifiedCausalForest` are unaffected.
 
 - New default values
 
@@ -221,10 +271,10 @@ Detailed changes:
 
     Default (or None) is True. Internal variable, change default only if you know what you do.
 
-:py:class:`~optpolicy_main.OptimalPolicyVersions` class
+:py:class:`~mcf.optpolicy_main.OptimalPolicyVersions` class
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-- Deleted the unused ``fair_adjust_decision_vars`` keyword from :py:meth:`~optpolicy_main.OptimalPolicyVersions.allocate` and its internal forwarding. The corresponding keyword of :py:meth:`~optpolicy_main.OptimalPolicy.allocate` remains available.
+- Deleted the unused ``fair_adjust_decision_vars`` keyword from :py:meth:`~mcf.optpolicy_main.OptimalPolicyVersions.allocate` and its internal forwarding. The corresponding keyword of :py:meth:`~mcf.optpolicy_main.OptimalPolicy.allocate` remains available.
 
 - Clarified main-treatment/version score ordering, allocation codes, required training, version-tree depths, and the interpretation of costs and capacity restrictions. Final version evaluations are returned in dictionaries and separate text output; the PDF summarizes the fitted allocation rules.
 
@@ -242,7 +292,7 @@ Version 0.10.0
 General remarks
 ~~~~~~~~~~~~~~~
 
-- Beyond certain improvements in all sections of the modul, the main changes are the addition of capabilities needed when there are a smallish number of main treatments, in which however each of these main treatments has a main-treatment-specific number of versions. For the :py:class:`~mcf_main.ModifiedCausalForest` class this approach is implemented using new keywords (and some generalizations of existing keywords), while for Optimal Policy, there is a new class :py:class:`~optpolicy_main.OptimalPolicyVersions`. The documentation with the exact reference to a paper by Kutz & Lechner will be added in release 0.11.0.
+- Beyond certain improvements in all sections of the modul, the main changes are the addition of capabilities needed when there are a smallish number of main treatments, in which however each of these main treatments has a main-treatment-specific number of versions. For the :py:class:`~mcf.mcf_main.ModifiedCausalForest` class this approach is implemented using new keywords (and some generalizations of existing keywords), while for Optimal Policy, there is a new class :py:class:`~mcf.optpolicy_main.OptimalPolicyVersions`. The documentation with the exact reference to a paper by Kutz & Lechner will be added in release 0.11.0.
 
 - Feature selection has been enhanced:
 
@@ -251,7 +301,7 @@ General remarks
   (ii) The algorithm has been improved. While it remains based on sequentially randomizing the values of single features, the score is now re-estimated after each feature removal.
 
   Documentation, including the exact reference to a paper by Lechner & Yakymovych, will be added in release 0.11.0.
-    
+
 - Joblib is now available as an alternative to ray for multiprocessing. This is particularly attractive for Windows users, because as of this release, ray is only available for Python 3.12, whereas the **mcf** package also runs with joblib under Python 3.13.
 
 Example programmes
@@ -260,11 +310,11 @@ Example programmes
 
 - mcf_versions.py (new): Demonstrate how estimation with many versions of a smallish number of main treatments can be performed.
 
-- optpolicy_versions.py (new): Demonstrates (mainly) how sequential optimal decision trees can be used to account for treatment versions in a feasible way. 
+- optpolicy_versions.py (new): Demonstrates (mainly) how sequential optimal decision trees can be used to account for treatment versions in a feasible way.
 
-:py:class:`~mcf_main.ModifiedCausalForest` class
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-- Computational performance of the :py:meth:`~mcf_main.ModifiedCausalForest.predict` method of the :py:class:`~mcf_main.ModifiedCausalForest` class has been substantially increased.
+:py:class:`~mcf.mcf_main.ModifiedCausalForest` class
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+- Computational performance of the :py:meth:`~mcf.mcf_main.ModifiedCausalForest.predict` method of the :py:class:`~mcf.mcf_main.ModifiedCausalForest` class has been substantially increased.
 
 - Instrumental variable estimation added (documentation is planned to follow in **mcf** 0.12.0).
 
@@ -278,7 +328,7 @@ Example programmes
 
   As a result, keywords relating to feature selection have changed as well.
 
-- Additional keywords that can be changed in the :py:meth:`~mcf_main.ModifiedCausalForest.predict` method added.
+- Additional keywords that can be changed in the :py:meth:`~mcf.mcf_main.ModifiedCausalForest.predict` method added.
 
 - Detailed changes:
 
@@ -301,7 +351,7 @@ Example programmes
         Default (or None) is 'interacted'.
 
     - ``gen_tv_cv_k`` : Integer (or None), optional
-        Number of folds in cross-validation for treatment version estimation (to find optimal penalty for ridge regression). Only relevant if ``gen_tv_estimator`` == 'ridge' is used. Default value (or None) depends on the size of the training sample (N): 
+        Number of folds in cross-validation for treatment version estimation (to find optimal penalty for ridge regression). Only relevant if ``gen_tv_estimator`` == 'ridge' is used. Default value (or None) depends on the size of the training sample (N):
         N < 100'000: 5; 100'000 <= N < 250'000: 4; 250'000 <= N < 500'000: 3; 500'000 <= N: 2.
 
     - ``gen_tv_min_subtreat`` : Integer (or None), optional
@@ -349,7 +399,7 @@ Example programmes
   - Changed definition of keywords
 
     - ``var_d_name`` : String or List of string (or None), optional
-        Name of treatment variable. Must be provided to use the :py:meth:`~mcf_main.ModifiedCausalForest.train` method. Can be provided for the :py:meth:`~mcf_main.ModifiedCausalForest.predict` method. If the number of versions > 1, this is a list with the treatment version as second variable. Note that the value of versions are conditional on the main treatment. In other words, version 2 of treatment 1 and version 2 of treatment 2 lead to different potential outcomes. IMPORTANT: Main treatment must always be the first element in the treatments list. This variable is also used for the programme to determine if there are treatment versions at all. Only one element in list/tuple or string: No treatment versions. Two elements in list/tuple: 1st element is main treatment, 2nd element is the subtreatment.
+        Name of treatment variable. Must be provided to use the :py:meth:`~mcf.mcf_main.ModifiedCausalForest.train` method. Can be provided for the :py:meth:`~mcf.mcf_main.ModifiedCausalForest.predict` method. If the number of versions > 1, this is a list with the treatment version as second variable. Note that the value of versions are conditional on the main treatment. In other words, version 2 of treatment 1 and version 2 of treatment 2 lead to different potential outcomes. IMPORTANT: Main treatment must always be the first element in the treatments list. This variable is also used for the programme to determine if there are treatment versions at all. Only one element in list/tuple or string: No treatment versions. Two elements in list/tuple: 1st element is main treatment, 2nd element is the subtreatment.
 
   - New default values of keywords
 
@@ -363,14 +413,14 @@ Example programmes
         If ``_int_low_memory_predict`` is False: 250'000.
         If ``_int_low_memory_predict`` is True: 1'000'000.
 
-  - New keywords for the :py:meth:`~mcf_main.ModifiedCausalForest.train` and :py:meth:`~mcf_main.ModifiedCausalForest.predict` methods
+  - New keywords for the :py:meth:`~mcf.mcf_main.ModifiedCausalForest.train` and :py:meth:`~mcf.mcf_main.ModifiedCausalForest.predict` methods
 
     - ``exit_after_commonsupport`` : Boolean, optional
         Programme exits training/prediction once the common support is determined. This is useful to determine the prediction data that is on the common support without effect estimation.
 
-  - Additional return in :py:meth:`~mcf_main.ModifiedCausalForest.predict` method results dictionary
+  - Additional return in :py:meth:`~mcf.mcf_main.ModifiedCausalForest.predict` method results dictionary
 
-    - The dictionary returned by the :py:meth:`~mcf_main.ModifiedCausalForest.predict` method has the additional element 'inputdata_on_support': DataFrame of input data that on the common support. None if 'exit_after_commonsupport' is True.
+    - The dictionary returned by the :py:meth:`~mcf.mcf_main.ModifiedCausalForest.predict` method has the additional element 'inputdata_on_support': DataFrame of input data that on the common support. None if 'exit_after_commonsupport' is True.
 
   - Replaced keywords
 
@@ -378,7 +428,7 @@ Example programmes
         Newly, the two keywords ``fs_rel_vi_threshold_y`` and ``fs_rel_vi_threshold_d`` are defined instead.
 
 
-:py:class:`~optpolicy_main.OptimalPolicy` class
+:py:class:`~mcf.optpolicy_main.OptimalPolicy` class
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 New option to use feature selection, checking if (policy_scores - first policy score) are conditionally related to features; if not such features will be deleted. Not yet available for fairness corrections and treatment versions.
@@ -392,15 +442,15 @@ Detailed changes:
   - ``fs_yes``, ``fs_other_sample``, ``fs_other_sample_share``, ``fs_rel_vi_threshold``
   - ``_int_mp_use_old_ray``, ``_int_mp_backend``, ``_int_mp_batches``, ``_int_mp_memmap_min_bytes``, ``_int_mp_memmap_dir``
 
-- Additional return of the :py:meth:`~optpolicy_main.OptimalPolicy.solve` method
+- Additional return of the :py:meth:`~mcf.optpolicy_main.OptimalPolicy.solve` method
 
   The ``solve`` method returns the data set to be used for learning the assignment algorithms. This dataset could be smaller than the original data if, for example, some data is used exclusively for feature selection.
 
-:py:class:`~optpolicy_main.OptimalPolicyVersions` class (new)
+:py:class:`~mcf.optpolicy_main.OptimalPolicyVersions` class (new)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 The class can generally be used in a similar way as OptimalPolicy. For its methods and keywords consult the API (and the new example programme).
-    
+
 
 Version 0.9.0
 -------------
@@ -410,14 +460,14 @@ Documentation
 
 - MCF-IV (mcf for instrumental variables documentation added). This version is experimental and a complete documentation will only be added in a later version.
 - The predict and predict_iv methods return a dictionary with important outputs from the estimations. The documentation of these outputs has been improved.
-   
-Example data function 
-~~~~~~~~~~~~~~~~~~~~~
+
+Example data function
+~~~~~~~~~~~~~~~~~~~~~~
 
 - An instrumental variable has been added. Its name can be accessed in returned dictionary with names using the key 'inst_bin_name'
 
 - New keywords:
-        - strength_iv : Integer or Float, optional. The larger this number is, the stronger the instrument will be.                                 Default is 1.      
+        - strength_iv : Integer or Float, optional. The larger this number is, the stronger the instrument will be.                                 Default is 1.
 
 Example programmes
 ~~~~~~~~~~~~~~~~~~
@@ -492,8 +542,8 @@ ModifiedCausalForest class
 
 
 OptimalPolicy class
-~~~~~~~~~~~~~~
-    
+~~~~~~~~~~~~~~~~~~~
+
 - Change of default value
       - pt_min_leaf_size: Default value will not be larger than 100.
 
@@ -510,7 +560,7 @@ Documentation
 -  The keywords related to these methods are 'estrisk_value'. Since this adjustment requires the standard errors of the policy scores, they are now captured in a new keyword (var_polscore_se_name).
 - The predict and predict_iv methods return a dictionary with important outputs from the estimations. The documentation of these outputs has been improved.
 
-Example data 
+Example data
 ~~~~~~~~~~~~~~
 
 - Columns of zeros with different names have been added that are useful to demonstrate the use of the optimal policy module.
@@ -524,14 +574,14 @@ Example data
                       If True, all IATEs are set to 0.
 
 Example Programs
-~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~
 
 - mcf_qiate (new): Demonstrates application of QIATEs.
 - mcf_all_parameters: The new method predict_different_allocations() has been added to this example file.
 - mcf_optpol_combined.py: The new method predict_different_allocations() has been added to this example file.
 - optpolicy_all_parameters: Updates and small fixes.
-- optpolicy_fairness: Demonstrates the use of the fairness methods. The method winners_losers() is also used in this script. In addition it is shown how to obtain plots for the fairness-efficiency trade-off (for selected methods, which can be adapted by the user).This example has been substantially changed and follows now much more closely the methods proposed by Bearth, Lechner, Muny, Mareckova (2025, arXiv).              
-- optpolicy_estimation_uncertainty (new): Demonstrates the use of the adjustment procedures for estimation uncertainty of the policy scores in the optimal policy module. 
+- optpolicy_fairness: Demonstrates the use of the fairness methods. The method winners_losers() is also used in this script. In addition it is shown how to obtain plots for the fairness-efficiency trade-off (for selected methods, which can be adapted by the user).This example has been substantially changed and follows now much more closely the methods proposed by Bearth, Lechner, Muny, Mareckova (2025, arXiv).
+- optpolicy_estimation_uncertainty (new): Demonstrates the use of the adjustment procedures for estimation uncertainty of the policy scores in the optimal policy module.
 - all example programmes have been adjusted to account for the changed returns of the train, predict, and analyse methods.
 
 ModifiedCausalForest Class
@@ -542,18 +592,18 @@ ModifiedCausalForest Class
 - Speed increase (forest building & computation of weight matrix).
 - ModifiedCausalForest is located in mcf_main (instead of mcf_functions).
 - If trainings data is larger than _int_obs_bigdata, gen_mp_parallel is reduced to 75% of specified value to reduce memory consumption.
-- Speed increase for smaller sample because of improved matching function (as part of forest training, issue 17). 
+- Speed increase for smaller sample because of improved matching function (as part of forest training, issue 17).
 - QIATEs added. The implementation follows the paper by Kutz & Lechner (2025): "Quantile Individualized Average Treatment Effects"
 
 **New Methods**
 
-- **predict_different_allocations**: 
+- **predict_different_allocations**:
     Predicts average potential outcomes for different allocations. This method can be used to get inference for allocations obtained by the OptimalPolicy class        when the policy scores used came from the mcf. The details of this methods are described in the working paper by Busshoff and Lechner (mimeo, 2025).
 
 **Change of Keywords**
 
 - z_name_list --> z_name_cont: New name better reflects that it relates to names of continuous variables.
-- Name change of output files: All plots are saved in directories. The names of these directories have changed. To make them more self-explanatory they all start now with 'plots_', e.g. 'common_support' now becomes 'plots_common_support'.
+- Name change of output files: All plots are saved in directories. The names of these directories have changed. To make them more self-explanatory they all start now with ``plots_``, e.g. 'common_support' now becomes 'plots_common_support'.
 
 
 **Change of Attribute**
@@ -591,7 +641,7 @@ ModifiedCausalForest Class
 - p_qiate_bias_adjust : Boolean (or None), optional
             Bias correction procedure for QIATEs based on simulations.
             Default is True.
-         
+
 - cs_detect_const_vars_stop : Integer or float (or None)
             Control variables that have no variation inside a treatment
             arm violate the common support condition. If
@@ -599,15 +649,15 @@ ModifiedCausalForest Class
             such variables and an exception is raised if such a variable is
             detected. Then, the user has to decide to either adjust the
             data (by deleting either observations with the value of the
-            variable) that creates the problem (recommended solution) or 
+            variable) that creates the problem (recommended solution) or
             to delete this variable.
-            Default is True. 
+            Default is True.
 
 **Change of Default values**
 
 - The base value in the formula of cf_chunks_maxsize has been increased
         from 90000 to 100000, leading to somewhat deeper forests at the expense
-        of some additional memory consumption.  
+        of some additional memory consumption.
 
 The results dictionary of predict() contain a DataFrame containing treatment probabilities for all treatments, the identifier of the observation, and a dummy variable indicating whether the observation is inside or outside the common support.
 
@@ -625,13 +675,13 @@ OptimalPolicy Class
 - Small bug fixes
 
 - OptimalPolicy is now located in the optpolicy_main.py file (instead of optpolicy_functions.py)
-     
+
 - Fairness module is now similar to the methods described by Bearth, Lechner,
   Mareckova, Muny (2025, arXiv). Improved description of API, documentation,
   as well as introduction of additional procedures (and keywords)
-     
+
 - The option 'policy tree' is renamed 'policy_tree' for consistency
-     
+
 **New Methods**
 
 - estrisk_adjust
@@ -712,7 +762,7 @@ Documentation
   Finally, it contains the following considerations for large data sets:
 
   When datasets are large, the computational burden (including demands on RAM) may increase rapidly. First of all, it is important to remember that the mcf estimation consists of two steps:
-  
+
   1. Train the forest with the training data (Y, D, X).
   2. Predict the effects with the prediction data (needs X only, or D and X if e.g. treatment effects on the treated are estimated).
 
@@ -728,7 +778,7 @@ Documentation
 - **New keywords** (**`_int_max_obs_training`**, **`_int_max_obs_prediction`**, **`_int_max_obs_kmeans`**, **`_int_max_obs_post_rel_graphs`**) allow setting these parameters accordingly.
 
 Example Programs
-~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~
 
 - **Name change of programs**:
 
@@ -840,7 +890,7 @@ Changes concerning all classes
 - Speed increase by optimizing numba functions
 - Adjustments required by new Numpy version 2.0
 
-Changes concerning the class :py:class:`~mcf_main.ModifiedCausalForest`
+Changes concerning the class :py:class:`~mcf.mcf_main.ModifiedCausalForest`
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 - Small bug fixes.
@@ -873,7 +923,7 @@ New keywords
 
     - Regression trees (honest and standard) of Depth 2 to 5 are estimated to describe IATES(x). Default (or None) is True.
 
-Changes concerning the class :py:class:`~optpolicy_main.OptimalPolicy`
+Changes concerning the class :py:class:`~mcf.optpolicy_main.OptimalPolicy`
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 - The method fairscores has been improved and expanded (for details, see the future paper by Bearth, Lechner, Mareckova, Muny, 2024). However, fairness adjustments are still experimental.
@@ -911,7 +961,7 @@ New Keywords
 
   Fairness adjustments are experimental. The default (or None) is 5.
 
-Changes concerning the class :py:class:`~mcf_main.McfOptPolReport`
+Changes concerning the class :py:class:`~mcf.mcf_main.McfOptPolReport`
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 - **mcf_blind** is removed, because the method `blinder_iates` is deprecated.
@@ -923,7 +973,7 @@ General
 ~~~~~~~
 
 - Data are no longer provided as *.csv files. Instead they are generated directly by the new function example_data(*) (which has to be loaded from mcf.example_data_functions.py). These changes are reflected in the various parts of the documentation. The function itself is documented in the API. This leads to changes in all example programmes provided (and the related documentation).
-- Programmes have been simplified as intermediate results are no longer saved. 
+- Programmes have been simplified as intermediate results are no longer saved.
 
 Changes concerning all classes
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -931,10 +981,10 @@ Changes concerning all classes
 - **Variable names are case insensitive in the package**
 
     - So far this has been achieved by converting all names to uppercase. This is now changed by converting names to lowercase using the casefold() methods which is more robust than the upper() and lower() methods.
-    
+
 - **New value error**
 
-    - If variables with only two different values are passed as 'unordered' a value error is raised. These variables should appear in the category of 'ordered' variables.  
+    - If variables with only two different values are passed as 'unordered' a value error is raised. These variables should appear in the category of 'ordered' variables.
 
 Changes concerning all methods
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -943,7 +993,7 @@ Changes concerning all methods
 
     - All methods return the location of the output files on the computer as last return (the reporting method is an exception as it returns the full file name of the pdf file, not just the location).
 
-Changes concerning the class :py:class:`~mcf_main.ModifiedCausalForest`
+Changes concerning the class :py:class:`~mcf.mcf_main.ModifiedCausalForest`
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Bug fixes
@@ -969,7 +1019,7 @@ Additional features and new keywords
 
 - **New keyword: cf_compare_only_to_zero**
 
-    - If True, the computation of the MSE (and MCE) ignores all elements not related to the first treatment. 
+    - If True, the computation of the MSE (and MCE) ignores all elements not related to the first treatment.
     - When setting **cf_compare_only_to_zero** to True, the computation of the MSE (and MCE) ignores all elements not related to the first treatment (which usually is the control group). This speeds up computation and may be attractive when interest is only in the comparisons of each treatment to the control group and not among each other. This may also be attractive for optimal policy analysis based on using potential outcomes normalized by the potential outcome of the control group (i.e., IATEs of treatments vs. control group). Default is False.
 
 - **New keyword: lc_estimator**
@@ -978,20 +1028,20 @@ Additional features and new keywords
     - Possible choices are scikit-learn's regression methods: 'RandomForest', 'RandomForestNminl5','RandomForestNminls5', 'SupportVectorMachine', 'SupportVectorMachineC2', 'SupportVectorMachineC4', 'AdaBoost', 'AdaBoost100', 'AdaBoost200', 'GradBoost', 'GradBoostDepth6',  'GradBoostDepth12',  'LASSO',  'NeuralNet', 'NeuralNetLarge', 'NeuralNetLarger', 'Mean'.
     - If set to 'automatic', the estimator with the lowest out-of-sample mean squared error (MSE) is selected.Whether this selection is based on cross-validation  or a test sample is governed by the keyword lc_cs_cv. 'Mean' is included for the cases when none of the  methods have out-of-sample explanatory power. The default is 'RandomForest'.
 
-Changes in the implementation of train method :py:meth:`~mcf_main.ModifiedCausalForest.train`
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Changes in the implementation of train method :py:meth:`~mcf.mcf_main.ModifiedCausalForest.train`
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 -  **Building the forest**
 
     - If variables randomly selected for splitting do not show any variation in the leaf considered for splitting, then up to 3 additional random draws are tried using variables not yet used  for splitting. If there is still no variation, then all remaining  variables will be tried for this potential split. This increases computation time somewhat, but leads to smaller leaves.
 
-Changes in the implementation of train method :py:meth:`~mcf_main.ModifiedCausalForest.predict`
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Changes in the implementation of train method :py:meth:`~mcf.mcf_main.ModifiedCausalForest.predict`
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 - **Clustering predictions with Kmeans algorithm**
 
     - When the smallest cluster is smaller than 1% of the sample, this case is now  discouraged when determining the optimal number of clusters with scikit-learn's silhouette_score.
 
-Changes concerning the class :py:class:`~optpolicy_main.OptimalPolicy`
+Changes concerning the class :py:class:`~mcf.optpolicy_main.OptimalPolicy`
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Bug fixes
@@ -1000,12 +1050,12 @@ Bug fixes
     - Bug removed when reporting results for policy trees (when treatment state was available in evaluation data).
     - Maximum number of iterations (1000) for automatic cost search added to avoid that the cost-search algorithm does not converge.
 
-Removed features 
+Removed features
 +++++++++++++++++++++
 
     - 'policy tree old' has been removed from the list of available methods (keyword: gen_method).
 
-Additional features 
+Additional features
 ++++++++++++++++++++
 
 -  **New method: fairscores(*args, *keyws)**
@@ -1029,7 +1079,7 @@ Additional features
 
 - Some additional explanations to the output of the policy tree (including a warning if there are more than 30 features for the policy trees) have been added.
 
-Changes concerning the class :py:class:`~mcf_main.McfOptPolReport`
+Changes concerning the class :py:class:`~mcf.mcf_main.McfOptPolReport`
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 - The structure of the policy tree is added to the pdf file.
 
@@ -1040,7 +1090,7 @@ Version 0.5.1
 General
 ~~~~~~~
 
-- Updated link to new website on PyPI. 
+- Updated link to new website on PyPI.
 
 Version 0.5.0
 -------------
@@ -1051,7 +1101,7 @@ General
 - In general, most changes lead to more efficient code.
 - A new reporting tool is introduced that produces a pdf file that should be more informative about estimation and results. The existing output via figures, (*.csv) and (*.txt) files continue to exist. They contain more detailed information than the new pdf files.
 
-Changes concerning the class :py:class:`~mcf_main.ModifiedCausalForest`
+Changes concerning the class :py:class:`~mcf.mcf_main.ModifiedCausalForest`
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 - **Bug fixes**
@@ -1076,11 +1126,11 @@ Changes concerning the class :py:class:`~mcf_main.ModifiedCausalForest`
 
 - **Sensitivity analysis**
 
-    - The method :py:meth:`~mcf_main.ModifiedCausalForest.sensitivity` has the new keyword ``results``. Here the standard output dictionary from the :meth:`~mcf_main.ModifiedCausalForest.predict` method is expected. If this dictionary contains estimated IATEs, the same data as in the :meth:`~mcf_main.ModifiedCausalForest.predict` method will be used, IATEs are computed under the no effect (basic) scenario and these IATEs are compared to the IATEs contained in the results dictionary. 
+    - The method :py:meth:`~mcf.mcf_main.ModifiedCausalForest.sensitivity` has the new keyword ``results``. Here the standard output dictionary from the :meth:`~mcf.mcf_main.ModifiedCausalForest.predict` method is expected. If this dictionary contains estimated IATEs, the same data as in the :meth:`~mcf.mcf_main.ModifiedCausalForest.predict` method will be used, IATEs are computed under the no effect (basic) scenario and these IATEs are compared to the IATEs contained in the results dictionary.
     - If the dictionary does not contain estimated IATEs, passing it has no consequence.
     - If the results dictionary is passed, and it contains IATEs, then the (new) default value for the keyword ``sens_iate`` is True (and False otherwise)
-          
-Changes concerning the class :py:class:`~optpolicy_main.OptimalPolicy`
+
+Changes concerning the class :py:class:`~mcf.optpolicy_main.OptimalPolicy`
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 - **Bug fixes**
@@ -1093,7 +1143,7 @@ Changes concerning the class :py:class:`~optpolicy_main.OptimalPolicy`
 
 - **Change of names of keywords**
 
-    (to use the same names as in the :py:class:`~mcf_main.ModifiedCausalForest` class)
+    (to use the same names as in the :py:class:`~mcf.mcf_main.ModifiedCausalForest` class)
 
     - ``var_x_ord_name`` –> ``var_x_name_ord``
     - ``var_x_unord_name`` –> ``var_x_name_unord``
@@ -1115,7 +1165,7 @@ Changes concerning the class :py:class:`~optpolicy_main.OptimalPolicy`
 
     - New keyword: ``_int_xtr_parallel`` Parallelize to a larger degree to make sure all CPUs are busy for most of the time. Only used for "policy tree" and only used if ``_int_parallel_processing`` > 1 (or None). Default is True.
 
-- **New option to build a new optimal policy trees**  
+- **New option to build a new optimal policy trees**
 
     There is the new option to build a new optimal policy trees based on the data in each leaf of the (first) optimal policy tree. Although this second tree will also be optimal, the combined tree is no longer optimal. The advantage is a huge speed increase, i.e. a 3+1 tree computes much, much faster than a 4+0 tree, etc. This increased capabilities require a change in keywords:
 
@@ -1125,23 +1175,23 @@ Changes concerning the class :py:class:`~optpolicy_main.OptimalPolicy`
         - ``pt_depth_tree_1``   Depth of 1st optimal tree. Default is 3.
         - ``pt_depth_tree_2``   Depth of 2nd optimal tree. This tree is build within the strata obtained from the leaves of the first tree. If set to 0, a second tree is not build. Default is 1. Using both defaults leads to a (not optimal) total tree of level of 4.
 
-New class :py:class:`~mcf_main.McfOptPolReport`
+New class :py:class:`~mcf.mcf_main.McfOptPolReport`
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
     .. versionadded:: 0.5.0
-        Reporting tools for the :class:`~mcf_main.ModifiedCausalForest` and
-        :class:`~optpolicy_main.OptimalPolicy` classes
+        Reporting tools for the :class:`~mcf.mcf_main.ModifiedCausalForest` and
+        :class:`~mcf.optpolicy_main.OptimalPolicy` classes
 
 - This new class provides informative reports about the main specification choices and most important results of the ModifiedCausalForest and OptimalPolicy estimations. The report is saved in pdf-format.The reporting capabilities in this version are still basic but will be continously extended in the future (if users see them as a useful addition to the package).
-- Method: the :py:meth:`~reporting.McfOptPolReport.report` method takes the instance of the ModifiedCausalForest and the OptimalPolicy classes as input (after they were used in running the different methods of both classes). It creates the report on a pdf file, which is saved in a user provided location. 
+- Method: the :py:meth:`~mcf.reporting.McfOptPolReport.report` method takes the instance of the ModifiedCausalForest and the OptimalPolicy classes as input (after they were used in running the different methods of both classes). It creates the report on a pdf file, which is saved in a user provided location.
 
 -----
 
 Version 0.4.3
 -------------
 
-Changes concerning the class :py:class:`~mcf_main.ModifiedCausalForest`
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Changes concerning the class :py:class:`~mcf.mcf_main.ModifiedCausalForest`
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Bug fixes
 +++++++++
@@ -1174,7 +1224,7 @@ New
   - Speed-up for categorical (unordered) variables due to memorization. This requires some additional memory, but the gains could be substantial.
   - Improved internal computation and storage of estimated forests lead to speed and precision gains (instead of using lists of lists, we now use a list of dictionaries of optimized numpy arrays to save the trees). Since the precision of the new method is higher (by at the same time needing less RAM), this might lead to smallish changes in the results.
 
-- **Experimental**: The method :py:meth:`~mcf_main.ModifiedCausalForest.sensitivity` has been added. It contains some simulation-based tools to check how well the mcf works in removing selection bias and how sensitive the results are with respect to potentially missing confounding covariates (i.e., those related to treatment and potential outcome) added in the future.
+- **Experimental**: The method :py:meth:`~mcf.mcf_main.ModifiedCausalForest.sensitivity` has been added. It contains some simulation-based tools to check how well the mcf works in removing selection bias and how sensitive the results are with respect to potentially missing confounding covariates (i.e., those related to treatment and potential outcome) added in the future.
 
   - Note: This section is currently experimental and thus not yet fully documented and tested. A paper by Armendariz-Pacheco, Lechner, Mareckova and Odermatt (2024) will discuss and investigate the different methods in detail. So far, please note that all methods are simulation based.
 
@@ -1202,8 +1252,8 @@ New
     - ``sens_replications``: Integer (or None), optional. Number of replications for simulating placebo treatments. Default is 2.
     - ``sens_reference_population``: Integer or float (or None). Defines the treatment status of the reference population used by the sensitivity analysis. Default is to use the treatment with most observed observations.
 
-Changes concerning the class :py:class:`~optpolicy_main.OptimalPolicy`
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Changes concerning the class :py:class:`~mcf.optpolicy_main.OptimalPolicy`
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 - No changes.
 
@@ -1215,7 +1265,7 @@ Version 0.4.2
 Bug fixes
 ~~~~~~~~~
 
-- Minor bug fixes for :py:class:`~mcf_main.ModifiedCausalForest` (mainly redundant elements in return of prediction and analysis method deleted).
+- Minor bug fixes for :py:class:`~mcf.mcf_main.ModifiedCausalForest` (mainly redundant elements in return of prediction and analysis method deleted).
 
 New
 ~~~
@@ -1223,11 +1273,11 @@ New
 General
 +++++++
 
-- Output files for text, data and figures: So far, whenever a directory existed that has already been used for output, a new directory is created to avoid accidentally overwriting results. However, there is a new keyword for both the :py:class:`~mcf_main.ModifiedCausalForest` and the :py:class:`~optpolicy_main.OptimalPolicy` class:
+- Output files for text, data and figures: So far, whenever a directory existed that has already been used for output, a new directory is created to avoid accidentally overwriting results. However, there is a new keyword for both the :py:class:`~mcf.mcf_main.ModifiedCausalForest` and the :py:class:`~mcf.optpolicy_main.OptimalPolicy` class:
 
     - ``_int_output_no_new_dir``: Boolean. Do not create a new directory for outputs when the path already exists. Default is False.
 
-Changes concerning the class :py:class:`~mcf_main.ModifiedCausalForest`
+Changes concerning the class :py:class:`~mcf.mcf_main.ModifiedCausalForest`
 +++++++++++++++++++++++++++++++++++++++++++++++++++++
 
 - Mild improvements of output when categorical variables are involved.
@@ -1236,9 +1286,9 @@ Changes concerning the class :py:class:`~mcf_main.ModifiedCausalForest`
 - New keyword ``_int_keep_w0``: Boolean. Keep all zero weights when computing standard errors (slows down computation). Default is False.
 - New keyword ``p_ate_no_se_only``: Boolean (or None). Computes only the ATE without standard errors. Default is False.
 - New default value for ``gen_iate_eff``: The second round IATE estimation is no longer performed by default (i.e. the new default is False).
-- There is a new experimental features to both the mcf estimation (of IATEs) as well as the optimal policy module. It allows to partially blind the decision with respect to certain variables. The accompanying discussion paper by Nora Bearth, Fabian Muny, Michael Lechner, and Jana Marackova ('Partially Blind Optimal Policy Analysis') is currently written. If you desire more information, please email one of the authors. 
+- There is a new experimental features to both the mcf estimation (of IATEs) as well as the optimal policy module. It allows to partially blind the decision with respect to certain variables. The accompanying discussion paper by Nora Bearth, Fabian Muny, Michael Lechner, and Jana Marackova ('Partially Blind Optimal Policy Analysis') is currently written. If you desire more information, please email one of the authors.
 
-        - New method :py:meth:`~mcf_main.ModifiedCausalForest.blinder_iates`: Compute 'standard' IATEs as well as IATEs that are to a certain extent blinder than the standard ones. Available keywords:
+        - New method :py:meth:`~mcf.mcf_main.ModifiedCausalForest.blinder_iates`: Compute 'standard' IATEs as well as IATEs that are to a certain extent blinder than the standard ones. Available keywords:
 
             - ``blind_var_x_protected_name`` : List of strings (or None). Names of protected variables. Names that are explicitly denote as blind_var_x_unrestricted_name or as blind_var_x_policy_name and used to compute IATEs will be automatically added to this list. Default is None.
             - ``blind_var_x_policy_name`` : List of strings (or None). Names of decision variables. Default is None.
@@ -1247,10 +1297,10 @@ Changes concerning the class :py:class:`~mcf_main.ModifiedCausalForest`
             - ``blind_obs_ref_data`` : Integer (or None), optional. Number of observations to be used for blinding. Runtime of programme is almost linear in this parameter. Default is 50.
             - ``blind_seed`` : Integer, optional. Seed for the random selection of the reference data. Default is 123456.
 
-Changes concerning the class :py:class:`~optpolicy_main.OptimalPolicy`
+Changes concerning the class :py:class:`~mcf.optpolicy_main.OptimalPolicy`
 ++++++++++++++++++++++++++++++++++++++++++++++
 
-- General keyword change in the :py:class:`~optpolicy_main.OptimalPolicy` class. All keywords that started with `int_` now start with `_int_` (in order to use the same conventions as in the :py:class:`~mcf_main.ModifiedCausalForest` class).
+- General keyword change in the :py:class:`~mcf.optpolicy_main.OptimalPolicy` class. All keywords that started with `int_` now start with `_int_` (in order to use the same conventions as in the :py:class:`~mcf.mcf_main.ModifiedCausalForest` class).
 
 - New keywords:
 
@@ -1261,13 +1311,13 @@ Changes concerning the class :py:class:`~optpolicy_main.OptimalPolicy`
     - ``_var_vi_x_name``: List of strings or None, optional. Names of variables for which variable importance is computed. Default is None.
     - ``_var_vi_to_dummy_name``: List of strings or None, optional. Names of variables for which variable importance is computed. These variables will be broken up into dummies. Default is None.
 
-The optimal policy module currently has three methods (:py:meth:`~optpolicy_main.OptimalPolicy.best_policy_score`, :py:meth:`~optpolicy_main.OptimalPolicy.policy tree`, :py:meth:`~optpolicy_main.OptimalPolicypolicy tree eff`):
+The optimal policy module currently has three methods (:py:meth:`~mcf.optpolicy_main.OptimalPolicy.best_policy_score`, :py:meth:`~mcf.optpolicy_main.OptimalPolicy.policy tree`, :py:meth:`~mcf.optpolicy_main.OptimalPolicypolicy tree eff`):
 
-- :py:meth:`~optpolicy_main.OptimalPolicypolicy tree eff` (NEW in 0.4.2) is very similar to 'policy tree'. It uses different approximation rules and uses slightly different coding.  In many cases it should be faster than 'policy tree'.  Default (or None) is 'best_policy_score'.
-- :py:meth:`~optpolicy_main.OptimalPolicy.best_policy_score` conducts Black-Box allocations, which are obtained by using the scores directly (potentially subject to restrictions). When the Black-Box allocations are used for allocation of data not used for training, the respective scores must be available.
-- The implemented :py:meth:`~optpolicy_main.OptimalPolicy.policy tree`'s are optimal trees, i.e. all possible trees are checked if they lead to a better performance. If restrictions are specified, then this is incorporated into treatment specific cost parameters. Many ideas of the implementation follow Zhou, Athey, Wager (2022). If the provided policy scores fulfil their conditions (i.e., they use a doubly robust double machine learning like score), then they also provide attractive theoretical properties.
+- :py:meth:`~mcf.optpolicy_main.OptimalPolicypolicy tree eff` (NEW in 0.4.2) is very similar to 'policy tree'. It uses different approximation rules and uses slightly different coding.  In many cases it should be faster than 'policy tree'.  Default (or None) is 'best_policy_score'.
+- :py:meth:`~mcf.optpolicy_main.OptimalPolicy.best_policy_score` conducts Black-Box allocations, which are obtained by using the scores directly (potentially subject to restrictions). When the Black-Box allocations are used for allocation of data not used for training, the respective scores must be available.
+- The implemented :py:meth:`~mcf.optpolicy_main.OptimalPolicy.policy tree`'s are optimal trees, i.e. all possible trees are checked if they lead to a better performance. If restrictions are specified, then this is incorporated into treatment specific cost parameters. Many ideas of the implementation follow Zhou, Athey, Wager (2022). If the provided policy scores fulfil their conditions (i.e., they use a doubly robust double machine learning like score), then they also provide attractive theoretical properties.
 
-- New method :py:meth:`~optpolicy_main.OptimalPolicy.evaluate_multiple`: Evaluate several allocations simultaneously.  Parameters:
+- New method :py:meth:`~mcf.optpolicy_main.OptimalPolicy.evaluate_multiple`: Evaluate several allocations simultaneously.  Parameters:
 
     - ``allocations_dic`` : Dictionary. Contains DataFrame's with specific allocations.
     - ``data_df`` : DataFrame. Data with the relevant information about potential outcomes which will be used to evaluate the allocations.
@@ -1287,7 +1337,7 @@ New
 ~~~
 
 - We provide the change_log.py script, which provides extensive information on past changes and upcoming changes.
-- We provide example data and example files on how to use :py:class:`~mcf_main.ModifiedCausalForest` and :py:class:`~optpolicy_main.OptimalPolicy` in various ways.
+- We provide example data and example files on how to use :py:class:`~mcf.mcf_main.ModifiedCausalForest` and :py:class:`~mcf.optpolicy_main.OptimalPolicy` in various ways.
 
     - The following data files are provided. The names are self-explanatory. The number denotes the sample size, x are features, y is outcome, d is treatment, and ps denotes policy scores.:
 
@@ -1300,8 +1350,8 @@ New
 
     - The following example programmes are provided:
 
-        - all_parameters_mcf.py, all_parameters_optpolicy.py: Contains an explanation of all available parameters / keywords for the :py:class:`~mcf_main.ModifiedCausalForest` and :py:class:`~optpolicy_main.OptimalPolicy` classes.
-        - min_parameters_mcf.py, min_parameters_optpolicy.py: Contains the minimum specifications to run the methods of the :py:class:`~mcf_main.ModifiedCausalForest` and :py:class:`~optpolicy_main.OptimalPolicy` classes.
+        - all_parameters_mcf.py, all_parameters_optpolicy.py: Contains an explanation of all available parameters / keywords for the :py:class:`~mcf.mcf_main.ModifiedCausalForest` and :py:class:`~mcf.optpolicy_main.OptimalPolicy` classes.
+        - min_parameters_mcf.py, min_parameters_optpolicy.py: Contains the minimum specifications to run the methods of the :py:class:`~mcf.mcf_main.ModifiedCausalForest` and :py:class:`~mcf.optpolicy_main.OptimalPolicy` classes.
         - training_prediction_data_same_mcf.py: One suggestion on how to proceed when data to train and fill the forest are the same as those used to compute the effects.
         - mcf_and_optpol_combined.py: One suggestion on how to combine mcf and optimal policy estimation in a simple split sample approach.
 
@@ -1315,7 +1365,7 @@ Both the mcf module and the optimal policy module have undergone major revisions
 What's New
 ~~~~~~~~~~
 
-Changes concerning the class :py:class:`~mcf_main.ModifiedCausalForest`:
+Changes concerning the class :py:class:`~mcf.mcf_main.ModifiedCausalForest`:
 ++++++++++++++++++++++++++++++++++++++++++++++++++++++
 
 - Update in the feature selection algorithm.
@@ -1362,7 +1412,7 @@ What's New
     - Weight matrix computed in smaller chunks for large data
     - There is also a parameter that comes along this change (which should usually not be changed by the user)
     - ``_weight_as_sparse_splits``  Default value is round(Rows of prediction data * rows of Fill_y data / (20'000 * 20'000))
-    
+
 - Additional and improved statistics for balancing tests.
 
 Bug fixes
@@ -1464,7 +1514,7 @@ Version 0.3.0
 What's New
 ~~~~~~~~~~
 
-- The mcf supports an object-oriented interface: new class :py:class:`~mcf_main.ModifiedCausalForest` and methods (:py:meth:`~mcf_main.ModifiedCausalForest.predict`, :py:meth:`~mcf_main.ModifiedCausalForest.train` and :py:meth:`~mcf_main.ModifiedCausalForest.train_predict`).
+- The mcf supports an object-oriented interface: new class :py:class:`~mcf.mcf_main.ModifiedCausalForest` and methods (:py:meth:`~mcf.mcf_main.ModifiedCausalForest.predict`, :py:meth:`~mcf.mcf_main.ModifiedCausalForest.train` and :py:meth:`~mcf.mcf_main.ModifiedCausalForest.train_predict`).
 - Delivery of potential outcome estimates for which local centering is reversed by setting ``l_centering_undo_iate`` to True; default is True.
 - Readily available tables for GATEs, AMGATEs, and MGATEs. Generated tables summarize all estimated causal effects. Tables are stored in respective folders.
 - The optimal policy function is generalized to encompass also stochastic treatment allocations.
@@ -1654,12 +1704,12 @@ Bug fixes
 ~~~~~~~~~
 
 - Common support with very few observations is turned off.
-- Minor fix of MSE computation for multiple treatments.  
+- Minor fix of MSE computation for multiple treatments.
 
-What's New  
-~~~~~~~~~~
+What's New
+~~~~~~~~~~~~
 
-- New default values for  
+- New default values for
 
     - ``alpha_reg_grid``
     - ``alpha_reg_max``

@@ -358,7 +358,7 @@ Example programmes
         Minimum number of subtreated per treatment. If actual number of subtreated with positive weight in effct estimation is below ``gen_tv_min_subtreat``, the average effect is used for this subtreatment. Default (or None) is 10.
 
     - ``gen_tv_penalize_version``: Boolean or list or tuple of Booleans (or None)
-        Determines whether the coefficients of version dummies are penalized in a particular main treatment. Only relevant if ``gen_tv_estimator` == 'ridge' is used. This is either a Boolean or a list or tuple of Booleans. The number of elements of the list/tuple MUST equal the number of main treatments. If a single Boolean is provided it will be internally expanded to such a list for which all elements are equal to this single Boolean.
+        Determines whether the coefficients of version dummies are penalized in a particular main treatment. Only relevant if ``gen_tv_estimator`` == 'ridge' is used. This is either a Boolean or a list or tuple of Booleans. The number of elements of the list/tuple MUST equal the number of main treatments. If a single Boolean is provided it will be internally expanded to such a list for which all elements are equal to this single Boolean.
         True: Coefficients of the version dummies in the version ridge regression are (also) penalized. Could be useful, when there are very many treatment versions.
         False: Only coefficients of covariates are penalized (including treatment covariate interactions).
         Default (or None) is False.
@@ -909,7 +909,7 @@ New keywords
 
 - **cf_tune_all**
 
-    - Tune all parameters. If True, all *_grid keywords will be set to 3. User specified values are respected if larger than 3. Default is False.
+    - Tune all parameters. If True, all ``*_grid`` keywords will be set to 3. User specified values are respected if larger than 3. Default is False.
 
 - **cf_penalty_type**
 
@@ -1278,7 +1278,7 @@ General
     - ``_int_output_no_new_dir``: Boolean. Do not create a new directory for outputs when the path already exists. Default is False.
 
 Changes concerning the class :py:class:`~mcf.mcf_main.ModifiedCausalForest`
-+++++++++++++++++++++++++++++++++++++++++++++++++++++
++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 
 - Mild improvements of output when categorical variables are involved.
 - Data used for common support are saved in csv files.
@@ -1298,7 +1298,7 @@ Changes concerning the class :py:class:`~mcf.mcf_main.ModifiedCausalForest`
             - ``blind_seed`` : Integer, optional. Seed for the random selection of the reference data. Default is 123456.
 
 Changes concerning the class :py:class:`~mcf.optpolicy_main.OptimalPolicy`
-++++++++++++++++++++++++++++++++++++++++++++++
+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 
 - General keyword change in the :py:class:`~mcf.optpolicy_main.OptimalPolicy` class. All keywords that started with `int_` now start with `_int_` (in order to use the same conventions as in the :py:class:`~mcf.mcf_main.ModifiedCausalForest` class).
 
@@ -1366,7 +1366,7 @@ What's New
 ~~~~~~~~~~
 
 Changes concerning the class :py:class:`~mcf.mcf_main.ModifiedCausalForest`:
-++++++++++++++++++++++++++++++++++++++++++++++++++++++
+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 
 - Update in the feature selection algorithm.
 - Update in the common support estimation.

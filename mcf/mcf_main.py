@@ -48,10 +48,10 @@ class ModifiedCausalForest:
         Version labels must be integers in the signed 32-bit range. They may be negative or
         nonconsecutive. They are conditional on the main treatment. For example,
         version 2 of treatment 1 and version 2 of treatment 2 lead to different potential outcomes.
-            IMPORTANT: Main treatment must always be the first element in the treatments list. This
-            variable is also used for the programme to determine if there are treatment
-            versions at all. Only one element in list/tuple or string: No treatment versions.
-            Two elements in list/tuple: 1st element is main treatment, 2nd element is subtreatment.
+        IMPORTANT: Main treatment must always be the first element in the treatments list. This
+        variable is also used for the programme to determine if there are treatment
+        versions at all. Only one element in list/tuple or string: No treatment versions.
+        Two elements in list/tuple: 1st element is main treatment, 2nd element is subtreatment.
 
     var_x_name_ord : String, list or tuple of strings (or None), optional
         Names of ordered forest covariates, including dummy variables. At least one ordered or
@@ -73,7 +73,7 @@ class ModifiedCausalForest:
     var_x_name_balance_bgate : String, list or tuple of strings (or None), optional
         Variables to balance the GATEs on. Only relevant if p_bgate is True. The distribution of
         these variables is kept constant when a BGATE is computed. None: Use the other heterogeneity
-        variables (var_z_...) (if there are any) for balancing. Default is None.
+        variables (``var_z_...``) (if there are any) for balancing. Default is None.
 
     var_x_name_ba : String, list or tuple of strings (or None), optional
         Names of forest covariates included directly in the bias-adjustment regressions.
@@ -515,7 +515,7 @@ class ModifiedCausalForest:
     cs_type : Integer (or None), optional
         Common-support method based on random-forest treatment-probability estimates.
         With train_iv() and predict_iv(), use instrument probabilities instead. For IV estimation,
-        the probabilities and groups mentioned in the 'cs_' options refer to instrument values.
+        the probabilities and groups mentioned in the ``cs_`` options refer to instrument values.
         0 : No common-support adjustment.
         1 : Intersect the treatment-specific probability ranges, using minima/maxima or quantiles
         controlled by ``'cs_quantil'`` and adjusted by ``'cs_adjust_limits'``. The first treatment's
@@ -2445,22 +2445,31 @@ class ModifiedCausalForest:
         results : Dictionary.
             Contains the results. This dictionary has the following structure:
             'tree_df' : DataFrame
+
                 Processed sample used for both construction and filling of the first-stage forest,
                 and for construction of the regular reduced-form forest.
+
             'fill_y_df' : DataFrame
+
                 Processed sample used to fill the regular reduced-form forest with outcomes.
                 An additional reduced-form round exchanges its role with 'tree_df'.
+
             'common_support_probabilities_tree': DataFrame (or None)
+
                 Estimated probabilities of each instrument value for the sample used
                 to build the trees, before common-support trimming, plus the observation
                 identifier and 'on_support' (1 if retained, 0 if excluded).
                 None if 'cs_type' is 0 or '_int_with_output' is False.
+
             'common_support_probabilities_fill_y': DataFrame (or None)
+
                 Estimated probabilities of each instrument value for the sample used
                 to fill the trees, before common-support trimming, plus the observation
                 identifier and 'on_support' (1 if retained, 0 if excluded).
                 None if 'cs_type' is 0 or '_int_with_output' is False.
+
             'path_output' : Path or None
+
                 Directory in which output is saved.
                 None if _int_with_output is False.
 
@@ -2501,7 +2510,7 @@ class ModifiedCausalForest:
             and the data. For example, {'p_ci_level': None} restores the 0.95 confidence level.
             Supported keys include the following.
             'cs_type' (0 skips trimming for data already on common support. None requests the
-                       treatment-type default if supported by the fit),
+            treatment-type default if supported by the fit),
             'gen_output_type';
             'var_x_name_balance_test_ord',  'var_x_name_balance_test_unord',
             'var_x_name_balance_bgate', 'var_x_name_ba', 'var_z_name_ord', 'var_z_name_unord',
@@ -2572,57 +2581,90 @@ class ModifiedCausalForest:
             'gate_names_values' is None when all three GATE variants are disabled.
             The dictionary has the following structure:
             'prediction_metadata': For ordinary discrete treatment effects, the outcome labels,
+
                 treatment coding, quantiles and GATE reference used for this prediction. None for
                 other designs and omitted if exit_after_commonsupport is True.
+
             'ate': ATE, 'ate_se': Standard error of ATE. None if exit_after_commonsupport is True.
             'ate_effect_list': List of names of estimated effects. None if exit_after_commonsupport
+
                 is True.
+
             'effect_treatment_map': For treatment-version models, maps each numeric effect code to
+
                 its original (main treatment, version) pair. Use this lookup to interpret effect
                 comparisons and IATE column names. Pairs follow fitted potential-outcome order.
+
             'gate': GATE, 'gate_se': SE of GATE. None if exit_after_commonsupport is True.
             'gate_diff': GATE minus ATE. None if exit_after_commonsupport is True.
             'gate_diff_se': Standard error of GATE minus ATE. None if exit_after_commonsupport is
+
                 True.
+
             'cbgate': cbGATE (all covariates balanced). None if exit_after_commonsupport is True.
             'cbgate_se': Standard error of CBGATE. None if exit_after_commonsupport is True.
             'cbgate_diff': CBGATE minus ATE. None if exit_after_commonsupport is True.
             'cbgate_diff_se': Standard error of CBGATE minus ATE. None if exit_after_commonsupport
+
                 is True.
+
             'bgate': BGATE (only prespecified covariates balanced). None if exit_after_commonsupport
+
                 is True.
+
             'bgate_se': Standard error of BGATE. None if exit_after_commonsupport is True.
             'bgate_diff': BGATE minus ATE. None if exit_after_commonsupport is True.
             'bgate_diff_se': Standard errror of BGATE minus ATE. None if exit_after_commonsupport
+
                 is True.
+
             'gate_names_values': Dictionary: Order of gates parameters and name and values of GATE
+
                 effects.
+
             None if exit_after_commonsupport is True.
             'qiate': QIATE, 'qiate_se': Standard error of QIATEs. None if exit_after_commonsupport
+
                 is True.
+
             'qiate_mmed': QIATE(q) - QIATE(0.5).
+
                 None if not computed or exit_after_commonsupport is True.
+
             'qiate_mmed_se': Standard errors of qiate_mmed.
+
                 None if not computed or exit_after_commonsupport is True.
+
             'qiate_mopp': QIATE(q) - QIATE(1 - q).
+
                 None if not computed or exit_after_commonsupport is True.
+
             'qiate_mopp_se': Standard errors of qiate_mopp.
+
                 None if not computed or exit_after_commonsupport is True.
+
             'iate': NumPy array or None
+
                 Individual effects with shape (N, Y, C, 2): retained prediction observations,
                 outcomes, treatment comparisons, and effect type. The last axis contains IATEs
                 at index 0 and IATE-minus-ATE deviations at index 1. Index 1 contains NaN when
                 'p_iate_m_ate' is False.
                 Available even when 'iate_data_df' is not returned. None if IATE estimation is
                 disabled or exit_after_commonsupport is True.
+
             'iate_se': NumPy array or None
+
                 Standard errors with the same shape and ordering as 'iate'. None when 'p_iate_se'
                 is False, IATE estimation is disabled, or exit_after_commonsupport is True.
+
             'iate_eff': Boolean or None
+
                 Resolved 'gen_iate_eff' flag; indicates whether reported IATEs use both rounds.
                 Returned even when IATE estimation is disabled. None if exit_after_commonsupport
                 is True.
+
             'iate_data_df': DataFrame or None
+
                 Processed prediction data with potential outcomes and IATEs,
                 plus requested standard errors and IATE-minus-ATE results.
                 Contains only observations retained after data preparation
@@ -2630,7 +2672,9 @@ class ModifiedCausalForest:
                 None if exit_after_commonsupport is True, IATE estimation
                 is disabled, or IATE DataFrame return is disabled.
                 See _int_with_output and _int_return_iate_sp.
+
             'iate_names_dic': Tuple of two dictionaries or None
+
                 Column-name metadata for potential outcomes, IATEs and
                 requested standard errors and IATE-minus-ATE results.
                 Index 0 includes names for all computed effect comparisons.
@@ -2639,18 +2683,28 @@ class ModifiedCausalForest:
                 Entries for unrequested standard errors or IATE-minus-ATE results are None.
                 Returned even when IATE DataFrame return is disabled.
                 None if IATE estimation is disabled or exit_after_commonsupport is True.
+
             'bala': Effects of balancing tests. None if exit_after_commonsupport is True.
             'bala_se': Standard error of effects of balancing tests. None if
+
                 exit_after_commonsupport is True.
+
             'bala_effect_list': Names of effects of balancing tests. None if
+
                 exit_after_commonsupport is True.
+
             'common_support_probabilities': DataFrame containing treatment probabilities,
+
                 the observation identifier, and an indicator for being on common support.
                 None if _int_with_output is False or cs_type is 0.
+
             'path_output' : Path or None
+
                 Directory in which output is saved.
                 None if _int_with_output is False.
+
             'inputdata_on_support': Processed prediction data retained after common-support
+
                 processing when exit_after_commonsupport is True; otherwise None.
 
         """
@@ -2831,7 +2885,7 @@ class ModifiedCausalForest:
             Supported keys include the following.
             'gen_output_type',
             'cs_type' (0 skips trimming for data already on common support. None requests the
-                       treatment-type default if supported by the fit),
+            treatment-type default if supported by the fit),
             'var_x_name_balance_test_ord',  'var_x_name_balance_test_unord',
             'var_x_name_balance_bgate', 'var_x_name_ba', 'var_z_name_ord', 'var_z_name_unord',
             'p_ba', 'p_ba_pos_weights_only', 'p_ba_use_x', 'p_ba_use_prop_score',
@@ -2889,12 +2943,14 @@ class ModifiedCausalForest:
             Contains the results. This dictionary has the following structure:
             'ate': Global LATE for each outcome and reference population.
             'ate_se': Joint delta-method standard error for each global LATE. Contributions
+
                 from both stages and all contributing forest chunks and rounds are combined for
                 each physical donor or cluster. The forest weights, nuisance model fits and
                 prediction sample are held fixed. The multiplier bootstrap uses the same unit
                 for both stages. With outcome-based inference, each contributing instrument
                 arm in each forest needs at least two independent units to estimate dispersion.
                 An unavailable standard error is returned as NaN.
+
             'ate_se_target': 'joint_fixed_forest_weights'.
             'ate_effect_list': List of names of estimated effects,
             'ate_1st': ATE 1st stage, 'ate_1st_se': Standard error of ATE (1st)
@@ -2905,39 +2961,59 @@ class ModifiedCausalForest:
             'cbgate', 'cbgate_diff', 'cbgate_diff_se': None,
             'bgate', 'bgate_se', 'bgate_diff', 'bgate_diff_se': None,
             'gate_names_values': Dictionary: Order of gates parameters and name and values of
+
                                              LGATE effects.
+
             'iate', 'iate_1st', 'iate_redf': NumPy arrays or None
+
                 Individual effects for the IV model, first stage and reduced form, respectively.
                 Shape is (n_prediction, n_outcomes, 1, 2); the first stage has one outcome.
                 The final axis contains the effect at index 0 and its deviation from the
                 corresponding local LATE or stage ATE at index 1. Unrequested deviations are NaN.
                 None if IATE estimation is disabled. Available even when DataFrame return is off.
+
             'iate_se', 'iate_1st_se', 'iate_redf_se': NumPy arrays or None
+
                 Standard errors with the same axes as the corresponding individual-effect array.
                 None if IATE estimation or IATE standard errors are disabled.
                 Unrequested deviation standard errors are NaN.
+
             'iate_data_df': DataFrame or None
+
                 Processed prediction data with LIATE results, including
                 potential outcomes and, when requested, standard errors and
                 differences from the corresponding average effects.
                 None if IATE estimation or IATE DataFrame return is disabled;
                 see _int_with_output and _int_return_iate_sp.
+
             'iate_1st_pred_df': DataFrame or None
+
                 Same structure and None conditions for first-stage IATEs.
+
             'iate_redf_pred_df': DataFrame or None
+
                 Same structure and None conditions for reduced-form IATEs.
+
             'iate_names_dic': Tuple of two dictionaries or None
+
                 LIATE column-name metadata. The dictionaries have the same
                 structure as 'iate_names_dic' returned by predict().
                 None if IATE estimation is disabled; otherwise available
                 even when IATE DataFrame return is disabled.
+
             'iate_1st_names_dic': Tuple of two dictionaries or None
+
                 Corresponding metadata and None condition for first-stage IATEs.
+
             'iate_redf_names_dic': Tuple of two dictionaries or None
+
                 Corresponding metadata and None condition for reduced-form IATEs.
+
             'qiate', 'qiate_se', 'qiate_diff', 'qiate_diff_se', 'qiate_mopp',
             'qiate_mopp_se': Always None; QLIATE estimation is not implemented
+
                 for IV prediction.
+
             'bala_1st': Effects of balancing tests (1st stage),
             'bala_1st_se': Standard error of effects of balancing tests (1st),
             'bala_1st_effect_list': Names of effects of balancing tests (1st),
@@ -2945,11 +3021,14 @@ class ModifiedCausalForest:
             'bala_redf_se': Standard error of effects of balancing tests (red.),
             'bala_redf_effect_list': Names of effects of balancing tests (red.).
             'common_support_probabilities': DataFrame (or None)
+
                 Estimated probabilities of each instrument value for the prediction
                 sample before common-support trimming, plus the observation identifier
                 and 'on_support' (1 if retained, 0 if excluded).
                 None if 'cs_type' is 0 or '_int_with_output' is False.
+
             'path_output' : Path or None
+
                 Directory in which output is saved.
                 None if _int_with_output is False.
 
@@ -3070,6 +3149,8 @@ class ModifiedCausalForest:
             A dictionary, including {}, requires an instance already used for prediction by
             predict() or predict_iv(). Passing new_keywords=None skips the update.
 
+        Notes
+        -----
         When 'post_shap' is True the signed contributions appear in 'iate_grouped_shap_N.csv',
         with N the analysis run number. The 'iate_row_position' column gives the zero-based
         row position in the supplied results['iate_data_df'].

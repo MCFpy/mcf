@@ -836,14 +836,19 @@ class OptimalPolicy:
         results : Dictionary.
             Contains the results. This dictionary has the following structure:
             'allocation_df' : DataFrame
+
                 Treatment allocations, with one row per observation used for allocation
                 and one column per allocation rule. Entries are treatment codes.
                 Column names depend on the allocation method and restrictions.
                 The input features and policy scores are not included.
+
             'retained_positions' : 1-D NumPy array of int64, for 'best_policy_score'
+
                 Zero-based positions of the input rows in allocation order. Use
                 data_df.iloc[results['retained_positions']] to select the corresponding rows.
+
             'outpath' : Path or None
+
                 Directory in which output is saved.
                 None if _int_with_output is False.
 
@@ -1058,6 +1063,7 @@ class OptimalPolicy:
         results_dic : Dictionary.
             Contains the results. This dictionary has the following structure:
             'outpath' : Path
+
                 Location of directory in which output is saved.
 
         """
@@ -1099,13 +1105,18 @@ class OptimalPolicy:
         results_dic : Dictionary.
             Contains the results. This dictionary has the following structure:
             'data_estrisk_df' : DataFrame
+
                 Input data with additional policy scores adjusted for estimation risk:
                 policy_score - estrisk_value * standard_error.
                 The added column names have the suffix '_estrisk'.
                 The row index is reset to consecutive integers starting at zero.
+
             'estrisk_scores_names' : List of strings.
+
                 Names of adjusted scores.
+
             'outpath' : Path or None
+
                 Directory in which output is saved.
                 None if _int_with_output is False.
 
@@ -1154,14 +1165,19 @@ class OptimalPolicy:
         results_all_dict : Dictionary.
             Contains the results. This dictionary has the following structure:
             'allocation_df' : DataFrame
+
                 Treatment allocations, with one row per observation used for allocation
                 and one column per allocation rule. Entries are treatment codes.
                 Column names depend on the allocation method and restrictions.
                 The input features and policy scores are not included.
+
             'result_dic' : Dictionary
+
                 Contains additional information about trained allocation rule.
                 Only complete when keyword _int_with_output is True.
+
             'outpath' : Path or None
+
                 Directory in which output is saved.
                 None if _int_with_output is False.
 
@@ -1198,18 +1214,24 @@ class OptimalPolicy:
         results_all_dict : Dictionary.
             Contains the results. This dictionary has the following structure:
             'allocation_df' : DataFrame
+
                 Treatment allocations, with one row per observation used for allocation
                 and one column per allocation rule. Entries are treatment codes.
                 Column names depend on the allocation method and restrictions.
                 The input features and policy scores are not included.
+
             'result_dic' : Dictionary
+
                 Contains additional information about trained allocation rule.
                 Only complete when keyword _int_with_output is True.
                 For 'best_policy_score', 'retained_positions' gives the zero-based input
                 positions in allocation order, including when _int_with_output is False.
+
             'outpath' : Path or None
+
                 Directory in which output is saved.
                 None if _int_with_output is False.
+
         data_df : DataFrame
             Second item of the returned tuple. Contains the input data for the observations used to
             train the allocation rule. Rows removed during preparation or reserved for feature
@@ -1310,6 +1332,7 @@ class OptimalPolicy:
         results_dict : Dictionary.
             Contains the results. This dictionary has the following structure:
             'data_plus_cluster_number_df' : DataFrame
+
                 ``data_df`` with a cluster-label column named
                 ``'Welfare_change_cluster_<welfare>_minus_<reference>'``.
                 ``<welfare>`` and ``<reference>`` are the column names from
@@ -1318,7 +1341,9 @@ class OptimalPolicy:
                 Labels start at 0 and increase with the cluster's mean welfare change.
                 If welfare changes are constant, every observation receives label 0.
                 The supplied ``data_df`` is modified in place.
+
             'outpath' : Path or None
+
                 Supplied directory converted to Path, or the existing
                 self.gen_cfg.outpath when outpath is None.
                 Assigned to self.gen_cfg.outpath on successful return.
@@ -1475,6 +1500,7 @@ class OptimalPolicyVersions:
         results : Dictionary.
             Contains the results. This dictionary has the following structure:
             'allocation_df' : DataFrame
+
                 Allocations to treatment versions, with one row per observation used for
                 allocation and one column per allocation rule.
                 Entries are integer codes starting at zero. Main treatments follow the
@@ -1482,10 +1508,14 @@ class OptimalPolicyVersions:
                 the corresponding score names. Codes run consecutively across all main
                 treatments. A main treatment without separate versions occupies one code.
                 The input features and policy scores are not included.
+
             'retained_positions' : 1-D NumPy array of int64, for 'best_policy_score'
+
                 Zero-based positions of the input rows in allocation order. Use
                 data_df.iloc[results['retained_positions']] to select the corresponding rows.
+
             'outpath' : Path or None
+
                 Directory in which output is saved.
                 None if params_optpol sets _int_with_output to False.
 
@@ -1571,6 +1601,7 @@ class OptimalPolicyVersions:
         results_all_dict : Dictionary.
             Contains the results. This dictionary has the following structure:
             'allocation_df' : DataFrame
+
                 Allocations to treatment versions, with one row per observation used for
                 allocation and one column per allocation rule.
                 Entries are integer codes starting at zero. Main treatments follow the
@@ -1578,7 +1609,9 @@ class OptimalPolicyVersions:
                 the corresponding score names. Codes run consecutively across all main
                 treatments. A main treatment without separate versions occupies one code.
                 The input features and policy scores are not included.
+
             'result_dic' : Dictionary or list
+
                 Additional information about the fitted allocation rules.
                 For 'policy_tree', a list with the 'result_dic' of the main tree first,
                 followed by one entry per main treatment, in 'policyscores_dict' order.
@@ -1587,7 +1620,9 @@ class OptimalPolicyVersions:
                 For other methods, the underlying OptimalPolicy instance's
                 'result_dic' dictionary.
                 Contents depend on the allocation method and output settings.
+
             'outpath' : Path or None
+
                 Directory in which output is saved.
                 None if params_optpol sets _int_with_output to False.
 

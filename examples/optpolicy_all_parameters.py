@@ -13,7 +13,7 @@ Michael Lechner & SEW Causal Machine Learning Team
 Swiss Institute for Empirical Economics Research
 University of St. Gallen, Switzerland
 
-Version: 0.11.0
+Version: 0.12.0
 
 Comprehensive OptimalPolicy configuration example for the current API.
 Comments give short usage notes; see the API for full validation rules.
@@ -84,7 +84,25 @@ METHODS = ('best_policy_score', 'bps_classifier', 'policy_tree',)
 #  Currently valid methods are: 'best_policy_score', 'bps_classifier', 'policy_tree'
 
 
-# Omitted keywords use defaults. Explicit None can differ; see PT_EVA_CAT_MULT.
+# Policy-tree evaluation options passed to OptimalPolicy.evaluate()
+# ---------------------------------------------------------------
+# Default None reports one row per decision variable used in a split of the fitted policy tree.
+# To choose the rows, map each table label to a fitted decision-variable name or a list/tuple of
+# such names. Each shuffle moves all variables in a group together, preserving their joint values.
+# Only the groups you list are evaluated. Use the fitted names after any fairness adjustment.
+# Example setting for the unadjusted decision variables in this script:
+# WELFARE_VI_GROUPS = {'Continuous features': ('x_cont0', 'x_cont1', 'x_cont2')}
+WELFARE_VI_GROUPS = None
+
+# Default None uses five shuffles per group. The tree assigns treatments using the shuffled inputs.
+# Each row keeps its evaluation scores and treatment costs. The table gives the average loss in
+# net welfare per observation and the percentage assigned a different treatment. Larger counts
+# reduce Monte Carlo variation and take more prediction time. The tree is fitted only once.
+# Set 0 to skip the welfare table. Requires enabled output and GEN_VARIABLE_IMPORTANCE.
+WELFARE_VI_REPETITIONS = None
+
+
+# An optional constructor keyword set to None uses the same default as an omitted keyword.
 
 # Variable names
 # --------------
@@ -103,9 +121,8 @@ VAR_POLSCORE_NAME = ('y_pot0', 'y_pot1', 'y_pot2',)
 # by estrisk_adjust().
 VAR_POLSCORE_SE_NAME = ('y_pot0_se', 'y_pot1_se', 'y_pot2_se',)
 
-# Additional evaluation scores. Names are flattened and deduplicated, then grouped into
-# consecutive blocks of K treatments. Only complete blocks with all columns present are evaluated.
-# Each block must follow policy-score treatment order.
+# Additional evaluation scores in consecutive blocks of K names, in treatment order.
+# Columns can be shared across treatments and blocks. Only complete available blocks are evaluated.
 VAR_POLSCORE_DESC_NAME = (('ite0vs0', 'ite1vs0', 'ite2vs0',),
                           ('iate0vs0', 'iate1vs0', 'iate2vs0',)
                          )
@@ -134,13 +151,14 @@ GEN_OUTPATH = Path.cwd() / 'example/outputOPT'
 
 # Base name of detailed .txt and _Summary.txt files. Existing files with these names are deleted
 # on initialization. Default 'txtFileWithOutput'.
-GEN_OUTFILETEXT = 'OptPolicy.0.11.0'
+GEN_OUTFILETEXT = 'OptPolicy.0.12.0'
 
 # Standard text output: 0 terminal, 1 files, 2 both (default).
 GEN_OUTPUT_TYPE = None
 
-# Predict each learned allocation with a random forest classifier to describe feature importance
-# during evaluate(). Requires output and available VAR_VI_* predictors. Default True.
+# Default None enables variable importance in evaluate() when output is enabled. With VAR_VI_*
+# predictors it measures which variables help a classifier predict the allocation. Fitted policy
+# trees also support the net-welfare permutation statistic controlled by WELFARE_VI_* above.
 GEN_VARIABLE_IMPORTANCE = None
 
 # CPU workers: None uses 80% of logical cores; numeric values <=1.5 use one worker, larger values
@@ -168,8 +186,7 @@ PT_DEPTH_TREE_2 = 2
 # global optimum over all possible trees.
 PT_NO_OF_EVALUPOINTS = None
 
-# Multiplier for the categorical candidate-split limit in policy_tree. Omitting the keyword uses
-# 1; explicit None, as below, uses 2.
+# Multiplier for the categorical candidate-split limit in policy_tree. The default is 1.
 PT_EVA_CAT_MULT = None
 
 # When all categorical splits fit within the limit, consider all. Otherwise True samples
@@ -178,8 +195,7 @@ PT_EVA_CAT_MULT = None
 PT_SELECT_VALUES_CAT = None
 
 # Minimum leaf size. None uses 0.1 * training rows / maximum leaf count, scaled by the smallest
-# positive share limit when restricted. Rounded with a minimum of 1. First-stage leaves must also
-# accommodate the second stage.
+# positive share limit when restricted. Rounded with a minimum of 1 in both tree stages.
 PT_MIN_LEAF_SIZE = None
 
 # Additional feasibility checks and reward penalties during tree search; does not guarantee every
@@ -341,8 +357,8 @@ _INT_MP_BACKEND = None
 # arrays are excluded.
 _INT_MP_MEMMAP_MIN_BYTES = None
 
-# Joblib temporary-file base directory. None uses Path.cwd() / 'joblibtemp'. Executors clean their
-# own subdirectories; an existing base directory is retained.
+# Joblib temporary-file base directory. The default is 'joblibtemp' under the working directory
+# at construction time. Executors clean their own subdirectories.
 _INT_MP_MEMMAP_DIR = None
 
 # Requested maximum batches for parallel tree search. None or 'automatic' uses task-, worker- and
@@ -404,6 +420,9 @@ params = {'dc_check_perfectcorr': DC_CHECK_PERFECTCORR,
           '_int_show_plots': _INT_SHOW_PLOTS,
           }
 
+evaluate_params = {'welfare_vi_groups': WELFARE_VI_GROUPS,
+                   'welfare_vi_repetitions': WELFARE_VI_REPETITIONS}
+
 APPLIC_PATH.mkdir(parents=True, exist_ok=True)
 
 for method in METHODS:   # Loop over specified methods
@@ -428,12 +447,13 @@ for method in METHODS:   # Loop over specified methods
 
     # evaluate() pairs rows by position. After adjustment, missing current scores
     # fall back to the last complete available descriptive-score block.
-    myoptp.evaluate(alloc_train_df, training_df, data_title='training')
+    myoptp.evaluate(alloc_train_df, training_df, data_title='training', **evaluate_params)
 
     # All three methods can allocate these data: the simulation supplies policy scores.
     # Best-score allocation applies earlier risk/fairness adjustments when needed.
     results_alloc = myoptp.allocate(prediction_df, data_title='prediction')
-    myoptp.evaluate(results_alloc['allocation_df'], prediction_df, data_title='prediction')
+    myoptp.evaluate(results_alloc['allocation_df'], prediction_df, data_title='prediction',
+                    **evaluate_params)
 
     myoptp.print_time_strings_all_steps()
     if myoptp.gen_cfg.with_output:

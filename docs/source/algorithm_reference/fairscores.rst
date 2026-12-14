@@ -1,7 +1,7 @@
 Fairness Extensions in Optimal Policy
 ===========================================
 
-The :py:class:`~optpolicy_main.OptimalPolicy` class in **mcf** includes experimental capabilities for fairness adjustments, available through its ``solvefair`` method.
+The :py:class:`~mcf.optpolicy_main.OptimalPolicy` class in **mcf** includes experimental capabilities for fairness adjustments, available through its ``solvefair`` method.
 These adjustments aim to improve fairness in policy allocations with respect to specified protected variables, following `Bearth, Lechner, Mareckova, and Muny (2025), Fairness-Aware and Interpretable Policy Learning <https://arxiv.org/abs/2509.12119v1>`_.
 
 The approach preprocesses scores, decision variables, or both. Joint independence
@@ -64,15 +64,17 @@ unavailable, it uses a complete set of scores from
 ``var_polscore_desc_name``, if available. These may be the original,
 unadjusted scores.
 
+Learn adjustments on rows jointly complete for the scores, protected/material variables and decision features the method needs. On new data a best-score rule removes incomplete required rows before recomputing adjustments. Tree/classifier prediction requires complete inputs for every row. With ``fair_adjust_decision_vars=False``, existing adjusted features can be reused and missing required adjusted decision variables computed. ``True`` requests recomputation after a fitted decision-variable adjustment. Original descriptive and adjusted scores stay in complete treatment-ordered blocks, even when blocks share columns. A material feature can also be a decision feature. Use distinct input names for scores and features when adjusting both.
+
 Example
 -------
-To use the fairness adjustments, configure the :py:class:`~optpolicy_main.OptimalPolicy` class with the appropriate parameters and call the ``solvefair`` instead of the ``solve`` method to build the decision rule.
+To use the fairness adjustments, configure the :py:class:`~mcf.optpolicy_main.OptimalPolicy` class with the appropriate parameters and call the ``solvefair`` instead of the ``solve`` method to build the decision rule.
 
 .. code-block:: python
 
     import os
     from mcf.example_data import example_data
-    from mcf.optpolicy_main import OptimalPolicy
+    from mcf import OptimalPolicy
 
     # Generate data with simulated potential outcomes as demonstration scores
     training_df, prediction_df, name_dict = example_data(
@@ -129,4 +131,4 @@ To use the fairness adjustments, configure the :py:class:`~optpolicy_main.Optima
 
 Note
 ----
-These features are experimental and may require further testing and validation. For more details or additional parameters, please consult the :py:class:`API <optpolicy_main.OptimalPolicy>` documentation.
+These features are experimental and may require further testing and validation. For more details or additional parameters, please consult the :py:class:`API <mcf.optpolicy_main.OptimalPolicy>` documentation.

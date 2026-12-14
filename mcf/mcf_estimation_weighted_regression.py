@@ -14,7 +14,7 @@ from typing import Any, TYPE_CHECKING
 
 import numpy as np
 from numpy.typing import NDArray, DTypeLike
-from scipy.linalg import cho_solve
+from scipy.linalg import cho_solve, get_lapack_funcs
 
 try:
     import torch  # type: ignore[import]
@@ -32,6 +32,137 @@ else:
 
 type ArrayLike = NDArray[Any] | None
 type TensorLike = Tensor | None
+
+
+# Relative numerical cutoff, shared by fitting, cross-validation, CPU and CUDA.
+# The precision floor additionally accounts for matrix size in single precision.
+_REGRESSION_RCOND = 1e-12
+
+
+def _regression_factor(a: NDArray[np.floating],
+                       ) -> tuple[NDArray[np.floating] | None, NDArray[np.floating] | None]:
+    """Return a reliable Cholesky factor or a truncated symmetric pseudoinverse.
+
+    Accept Cholesky only if the estimated reciprocal 1-norm condition number
+    exceeds max(1e-12, p * eps). Use that same relative singular-value cutoff
+    for the pseudoinverse. Check the actual system, including any ridge penalty.
+    """
+    cutoff = max(_REGRESSION_RCOND, a.shape[0] * np.finfo(a.dtype).eps)
+    norm_a = float(np.abs(a).sum(axis=0).max())
+    if not np.isfinite(norm_a):
+        raise np.linalg.LinAlgError('Regression system has a non-finite matrix norm.')
+
+    potrf, pocon = get_lapack_funcs(('potrf', 'pocon'), (a,))
+    chol, info = potrf(a, lower=True, clean=True)
+    if info < 0:
+        raise np.linalg.LinAlgError('Invalid argument in regression Cholesky factorization.')
+    if info == 0:
+        # POCON reuses the factor and estimates conditioning without forming an inverse.
+        rcond, info = pocon(chol, norm_a, uplo='L')
+        if info == 0 and np.isfinite(rcond) and rcond > cutoff:
+            return chol, None
+
+    return None, np.linalg.pinv(a, rcond=cutoff, hermitian=True)
+
+
+def _regression_factor_blocks(a: NDArray[np.floating],
+                              block_indices: tuple[NDArray[np.integer], ...],
+                              ) -> tuple[NDArray[np.floating] | None,
+                                         NDArray[np.floating] | None]:
+    """Factor verified independent blocks with the full-system conditioning policy."""
+    cutoff = max(_REGRESSION_RCOND, a.shape[0] * np.finfo(a.dtype).eps)
+    norm_a = float(np.abs(a).sum(axis=0).max())
+    if not np.isfinite(norm_a):
+        raise np.linalg.LinAlgError('Regression system has a non-finite matrix norm.')
+
+    potrf, pocon = get_lapack_funcs(('potrf', 'pocon'), (a,))
+    chol = np.zeros_like(a, order='F')
+    for block in block_indices:
+        selector = np.ix_(block, block)
+        block_chol, info = potrf(a[selector], lower=True, clean=True)
+        if info < 0:
+            raise np.linalg.LinAlgError('Invalid argument in regression Cholesky factorization.')
+        if info > 0:
+            return None, _regression_pinv_blocks(a, block_indices, cutoff)
+        chol[selector] = block_chol
+
+    # Keep the original column order and full-matrix condition estimate.
+    rcond, info = pocon(chol, norm_a, uplo='L')
+    if info == 0 and np.isfinite(rcond) and rcond > cutoff:
+        return chol, None
+
+    return None, _regression_pinv_blocks(a, block_indices, cutoff)
+
+
+def _regression_pinv_blocks(a: NDArray[np.floating],
+                            block_indices: tuple[NDArray[np.integer], ...],
+                            rcond: float | np.floating,
+                            ) -> NDArray[np.floating]:
+    """Invert verified blocks with one global cutoff and conservative dense fallbacks."""
+    parts = []
+    for block in block_indices:
+        try:
+            values, vectors = np.linalg.eigh(a[np.ix_(block, block)])
+        except np.linalg.LinAlgError:
+            return np.linalg.pinv(a, rcond=rcond, hermitian=True)
+        if not np.all(np.isfinite(values)) or not np.all(np.isfinite(vectors)):
+            return np.linalg.pinv(a, rcond=rcond, hermitian=True)
+        signs = np.sign(values)
+        singular = np.abs(values)
+        order = np.argsort(singular)[::-1]
+        parts.append((block, singular[order], signs[order], vectors[:, order]))
+
+    largest = max(np.max(part[1]) for part in parts)
+    # Preserve NumPy's cutoff promotion and strict singular-value comparison.
+    cutoff = np.asarray(rcond)[..., None] * np.asarray(largest)[..., None]
+    # This diagnostic must not introduce underflow errors absent from dense pinv.
+    with np.errstate(under='ignore'):
+        rounding_band = (a.shape[0] * np.finfo(a.dtype).eps) * largest
+        ambiguous = any(np.any(np.abs(part[1] - cutoff) <= rounding_band) for part in parts)
+    if ambiguous:
+        return np.linalg.pinv(a, rcond=rcond, hermitian=True)
+
+    inverse = np.zeros_like(a)
+    for block, singular, signs, vectors in parts:
+        large = singular > cutoff
+        try:
+            with np.errstate(over='ignore', invalid='ignore', divide='ignore'):
+                singular = np.divide(1, singular, where=large, out=singular)
+                singular[~large] = 0
+                value = (vectors * signs) @ (singular[:, None] * vectors.T)
+        except FloatingPointError:
+            return np.linalg.pinv(a, rcond=rcond, hermitian=True)
+        if not np.all(np.isfinite(singular)) or not np.all(np.isfinite(value)):
+            return np.linalg.pinv(a, rcond=rcond, hermitian=True)
+        inverse[np.ix_(block, block)] = value
+
+    return inverse
+
+
+def _regression_factor_cuda(a: Tensor,
+                            ) -> tuple[Tensor | None, Tensor | None]:
+    """Use the CPU cutoff policy for a symmetric regression system on its device.
+
+    PyTorch has no POCON wrapper. Obtain the inverse 1-norm from the Cholesky
+    factor; this needs an additional p-by-p temporary and more work than POCON.
+    Do not add diagonal jitter, which would change the requested ridge penalty.
+    """
+    require_torch()
+    cutoff = max(_REGRESSION_RCOND, a.shape[0] * torch.finfo(a.dtype).eps)
+    if not bool(torch.isfinite(a).all().item()):
+        raise torch.linalg.LinAlgError('Regression system contains non-finite values.')
+
+    chol, info = torch.linalg.cholesky_ex(a)  # pylint: disable=E1102
+    if int(info.item()) == 0:
+        inverse = torch.cholesky_inverse(chol)
+        norm_a = a.abs().sum(dim=0).max()
+        norm_inverse = inverse.abs().sum(dim=0).max()
+        rcond = (norm_a * norm_inverse).reciprocal()
+        del inverse
+        if bool((torch.isfinite(rcond) & (rcond > cutoff)).item()):
+            return chol, None
+
+    return None, torch.linalg.pinv(a, rtol=cutoff, hermitian=True)  # pylint: disable=E1102
 
 
 def demean_col(x_in: ArrayLike) -> ArrayLike:
@@ -151,7 +282,7 @@ class RidgeProjector:
                  lam: float,
                  dtype: DTypeLike = np.float64, *,
                  not_penalize_first_k: int = 0,
-                 ):
+                 ) -> None:
         x64 = np.ascontiguousarray(np.asarray(x, dtype=dtype))
         w64 = np.asarray(w, dtype=dtype)
         self.x = x64
@@ -171,12 +302,8 @@ class RidgeProjector:
 
         a = g + self.lam * np.diag(pen_diag)
 
-        try:
-            self._l = np.linalg.cholesky(a)   # a = l l^T
-            self._use_chol = True
-        except np.linalg.LinAlgError:         # fall back if ill-conditioned
-            self._use_chol = False
-            self._a_pinv = np.linalg.pinv(a)
+        self._l, self._a_pinv = _regression_factor(a)
+        self._use_chol = self._l is not None
 
     def _solve_a(self,
                  b: NDArray[np.floating],
@@ -256,21 +383,53 @@ class RidgeProjector:
 def _ridge_solve_beta(g: NDArray[np.floating],
                       r: NDArray[np.floating],
                       lam: float,
-                      pen_diag: NDArray[np.floating],
+                      pen_diag: NDArray[np.floating], *,
+                      block_indices: tuple[NDArray[np.integer], ...] | None = None,
                       ) -> NDArray[np.floating]:
-    # Solve (g + lam*diag(pen_diag)) beta = r
+    """Solve the requested ridge system with the same conditioning check as final fitting."""
     a = g + lam * np.diag(pen_diag)
-    try:
-        l = np.linalg.cholesky(a)
-        return cho_solve((l, True), r)
+    chol, a_pinv = (_regression_factor(a) if block_indices is None
+                   else _regression_factor_blocks(a, block_indices))
+    if chol is not None:
+        # CV uses one right-hand side; call the same LAPACK solver without batch dispatch.
+        if (not isinstance(r, np.ndarray) or r.ndim != 1 or r.size == 0
+                or r.shape[0] != chol.shape[0]):
+            return cho_solve((chol, True), r)
+        rhs = np.asarray_chkfinite(r)
+        chol = np.asarray_chkfinite(chol)
+        potrs, = get_lapack_funcs(('potrs',), (chol, rhs))
+        beta, info = potrs(chol, rhs, lower=True, overwrite_b=False)
+        if info != 0:
+            raise ValueError(f'illegal value in {-info}th argument of internal potrs')
+        return beta
 
-    except np.linalg.LinAlgError:
-        try:
-            ginv = np.linalg.pinv(a)
-        except np.linalg.LinAlgError:
-            ginv = np.eye(len(a))
+    return a_pinv @ r
 
-        return ginv @ r
+
+def _regression_gram_blocks(x: NDArray[np.floating],
+                            wx: NDArray[np.floating],
+                            w: NDArray[np.floating],
+                            block_indices: tuple[NDArray[np.integer], ...],
+                            ) -> NDArray[np.floating]:
+    """Construct independent Gram blocks only after verifying disjoint row supports."""
+    if (not np.all(np.isfinite(x)) or not np.all(np.isfinite(w))
+            or not np.all(np.isfinite(wx))):
+        return x.T @ wx
+
+    used = np.zeros(x.shape[0], dtype=bool)
+    rows = []
+    for block in block_indices:
+        active = np.any(x[:, block] != 0, axis=1)
+        if np.any(used & active):
+            return x.T @ wx
+        used |= active
+        rows.append(np.flatnonzero(active))
+
+    gram = np.zeros((x.shape[1], x.shape[1]), dtype=np.result_type(x, wx))
+    for block, row_indices in zip(block_indices, rows):
+        selector = np.ix_(row_indices, block)
+        gram[np.ix_(block, block)] = x[selector].T @ wx[selector]
+    return gram
 
 
 def ridge_cv_penalty(x: ArrayLike,
@@ -282,6 +441,8 @@ def ridge_cv_penalty(x: ArrayLike,
                      seed: int = 42,
                      not_penalize_first_k: int = 0,
                      dtype: DTypeLike = np.float64,
+                     block_indices: tuple[NDArray[np.integer], ...] | None = None,
+                     normalize_train_weights: bool = False,
                      ) -> tuple[float, dict[str, Any]]:
     """
     Choose ridge penalty by k-fold CV minimizing weighted MSE on validation folds.
@@ -290,11 +451,34 @@ def ridge_cv_penalty(x: ArrayLike,
       - 'lambdas': tested lambdas
       - 'wmse': mean weighted MSE per lambda (shape (L,))
       - 'wmse_per_fold': (L, k)
+
+    Optional blocks must partition the columns, with indices increasing within each block.
+    Each fold uses block factorization only when its Gram matrix has exact zero cross-block entries.
+    normalize_train_weights uses a unit-sum fitting loss in each fold; validation
+    weights are unchanged. The default preserves existing callers' penalty scales.
     """
     x = np.ascontiguousarray(np.asarray(x, dtype=dtype))
     y = np.asarray(y, dtype=dtype).reshape(-1)
     w = np.asarray(w, dtype=dtype).reshape(-1)
     n, p = x.shape
+
+    off_block = None
+    if block_indices is not None:
+        blocks = []
+        for block in block_indices:
+            indices = np.asarray(block)
+            if (indices.ndim != 1 or indices.size == 0
+                    or not np.issubdtype(indices.dtype, np.integer)
+                    or indices[0] < 0 or indices[-1] >= p
+                    or np.any(indices[1:] <= indices[:-1])):
+                raise ValueError('Regression blocks need increasing integer column indices.')
+            blocks.append(indices.astype(np.intp, copy=False))
+        if not blocks or not np.array_equal(np.sort(np.concatenate(blocks)), np.arange(p)):
+            raise ValueError('Regression blocks must cover every column exactly once.')
+        block_indices = tuple(blocks)
+        off_block = np.ones((p, p), dtype=bool)
+        for block in block_indices:
+            off_block[np.ix_(block, block)] = False
 
     if lambdas is None:
         lambdas = np.logspace(-6, 3, 20, dtype=float)
@@ -312,6 +496,18 @@ def ridge_cv_penalty(x: ArrayLike,
         rng.shuffle(idx)
     folds = np.array_split(idx, k)
 
+    # Only a constant column unpenalized in the original design is an intercept.
+    # A block of version dummies does not necessarily contain such a column.
+    intercept_idx = None
+    if n > 0 and not_penalize_first_k > 0:
+        unpenalized = x[:, :not_penalize_first_k]
+        first = unpenalized[0]
+        constant = (np.isfinite(first) & (first != 0.0)
+                    & np.all(unpenalized == first, axis=0))
+        candidates = np.flatnonzero(constant)
+        if candidates.size:
+            intercept_idx = int(candidates[0])
+
     ls = lambdas.size
     wmse = np.zeros(ls, dtype=float)
     wmse_per_fold = np.empty((ls, k), dtype=float)
@@ -325,19 +521,41 @@ def ridge_cv_penalty(x: ArrayLike,
         xt = x[train_idx]
         yt = y[train_idx]
         wt = w[train_idx]
+        if normalize_train_weights:
+            total_weight = float(wt.sum())
+            if not np.isfinite(total_weight) or total_weight <= 0.0 or np.any(wt < 0.0):
+                raise ValueError('Ridge calibration needs nonnegative weights with positive mass.')
+            wt /= total_weight
+        x_val = x[val_idx]
+        y_center = 0.0
+        if intercept_idx is not None:
+            total = float(wt.sum())
+            if total > 0.0:
+                # Protect the intercept even if a CV fold has constant/collinear X.
+                center = (wt @ xt) / total
+                center[intercept_idx] = 0.0
+                xt -= center
+                x_val -= center
+                y_center = float(wt @ yt) / total
+                yt -= y_center
+
         wx = xt * wt.reshape(-1, 1)
-        g = xt.T @ wx
+        g = (xt.T @ wx if block_indices is None
+             else _regression_gram_blocks(xt, wx, wt, block_indices))
         r = xt.T @ (wt * yt)
 
-        x_val = x[val_idx]
+        fold_blocks = block_indices
+        if fold_blocks is not None and np.any(g[off_block] != 0):
+            fold_blocks = None
+
         y_val = y[val_idx]
         w_val = w[val_idx]
         wv = float(np.sum(w_val))
         w_sum += wv
 
         for li, lam in enumerate(lambdas):
-            beta = _ridge_solve_beta(g, r, lam, pen_diag)
-            y_hat = x_val @ beta
+            beta = _ridge_solve_beta(g, r, lam, pen_diag, block_indices=fold_blocks)
+            y_hat = x_val @ beta + y_center
             resid = y_val - y_hat
             se = float(np.sum(w_val * resid * resid))
             wmse_per_fold[li, i] = se / max(wv, 1e-300)
@@ -417,7 +635,7 @@ class WLSProjector:
                  x: NDArray[Any],
                  w: NDArray[Any],
                  dtype: DTypeLike = np.float64,
-                 ):
+                 ) -> None:
         # accept float32 input, work in float64 internally
         x64 = np.ascontiguousarray(np.asarray(x, dtype=dtype))
         w64 = np.asarray(w, dtype=dtype)
@@ -426,12 +644,8 @@ class WLSProjector:
 
         wx = x64 * w64.reshape(-1, 1)
         g = x64.T @ wx  # (p, p)
-        try:
-            self._l = np.linalg.cholesky(g)   # g = l l^T
-            self._use_chol = True
-        except np.linalg.LinAlgError:   # If not of full rank, use pseudoinverse
-            self._use_chol = False
-            self._g_pinv = np.linalg.pinv(g)
+        self._l, self._g_pinv = _regression_factor(g)
+        self._use_chol = self._l is not None
 
     def _solve_g(self,
                  b: NDArray[np.floating],
@@ -642,24 +856,18 @@ def wls_weights_and_pred(x: NDArray[Any],
 # Below are corresponding functions using Tensors and GPU (cuda)
 def _ridge_solve_beta_cuda(g: torch.Tensor,
                            r: torch.Tensor,
-                           lam: torch.Tensor,  # scalar tensor on same device
+                           lam: torch.Tensor,
                            pen_diag: torch.Tensor,
                            ) -> torch.Tensor:
-    """Solve (g + lam*diag(pen_diag)) beta = r on GPU.
-
-    Uses Cholesky factorization (assumes SPD in typical ridge settings).
-    """
+    """Solve the requested ridge system using the final-fitting conditioning policy."""
     require_torch()
-    # Form A = g with ridge added only on the diagonal: A_ii += lam * pen_diag_i
     a = g.clone()
     a.diagonal().add_(lam * pen_diag)
+    chol, a_pinv = _regression_factor_cuda(a)
+    if chol is not None:
+        return torch.cholesky_solve(r.unsqueeze(1), chol).squeeze(1)
 
-    # Cholesky solve: a = L L^T
-    # l = torch.linalg.cholesky(a)   # pylint: disable=E1102
-    l = safe_cholesky(a)
-    beta = torch.cholesky_solve(r.unsqueeze(1), l).squeeze(1)
-
-    return beta
+    return a_pinv @ r
 
 
 def _make_k_folds_cuda(n: int,
@@ -746,6 +954,17 @@ def ridge_cv_penalty_cuda(x: torch.Tensor,
     folds = _make_k_folds_cuda(n, k, device=device, shuffle=shuffle, seed=seed)
     k_eff = len(folds)
 
+    # Preserve an explicit unpenalized constant; version dummies alone are not one.
+    intercept_idx = None
+    if n > 0 and not_penalize_first_k > 0:
+        unpenalized = x[:, :not_penalize_first_k]
+        first = unpenalized[0]
+        constant = (torch.isfinite(first) & (first != 0.0)
+                    & torch.all(unpenalized == first, dim=0))
+        candidates = torch.nonzero(constant, as_tuple=False).reshape(-1)
+        if candidates.numel():
+            intercept_idx = int(candidates[0].item())
+
     ls = int(lambdas.numel())
     se_sum = torch.zeros(ls, device=device, dtype=dtype)
     w_sum = torch.zeros((), device=device, dtype=dtype)
@@ -763,11 +982,22 @@ def ridge_cv_penalty_cuda(x: torch.Tensor,
         xt = x[train_idx]
         yt = y[train_idx]
         wt = w[train_idx]
+        x_val = x[val_idx]
+        y_center = torch.zeros((), device=device, dtype=dtype)
+        if intercept_idx is not None:
+            total = wt.sum()
+            if bool((total > 0.0).item()):
+                center = (wt @ xt) / total
+                center[intercept_idx] = 0.0
+                xt.sub_(center)
+                x_val.sub_(center)
+                y_center = (wt @ yt) / total
+                yt.sub_(y_center)
+
         wx = xt * wt.unsqueeze(1)
         g = xt.transpose(0, 1) @ wx
         r = xt.transpose(0, 1) @ (wt * yt)
 
-        x_val = x[val_idx]
         y_val = y[val_idx]
         w_val = w[val_idx]
         wv = w_val.sum()
@@ -775,7 +1005,7 @@ def ridge_cv_penalty_cuda(x: torch.Tensor,
 
         for li in range(ls):
             beta = _ridge_solve_beta_cuda(g, r, lambdas[li], pen_diag)
-            y_hat = x_val @ beta
+            y_hat = x_val @ beta + y_center
             resid = y_val - y_hat
             se = (w_val * resid.square()).sum()
             wmse_per_fold[li, i] = (se / torch.maximum(wv, eps)).to(dtype=torch.float64)
@@ -856,14 +1086,8 @@ class RidgeProjectorCuda:
         a = g.clone()
         a.diagonal().add_(lam_t * pen_diag)
 
-        # Cholesky factorization (ridge should make SPD for lam>0)
-        # Keep the selected penalty, including zero for rank-deficient designs.
-        try:
-            self._chol = torch.linalg.cholesky(a)  # pylint: disable=E1102
-            self._use_chol = True
-        except torch.linalg.LinAlgError:
-            self._use_chol = False
-            self._a_pinv = torch.linalg.pinv(a)  # pylint: disable=E1102
+        self._chol, self._a_pinv = _regression_factor_cuda(a)
+        self._use_chol = self._chol is not None
 
     def _solve_g_cuda(self, xbar: torch.Tensor) -> torch.Tensor:
         """Solve the ridge system for a vector or matrix of right-hand sides."""
@@ -1115,14 +1339,8 @@ class WLSProjectorCuda:
         wx = self.x * w1.unsqueeze(1)                 # (n, p)
         g = self.x.transpose(0, 1) @ wx               # (p, p)
 
-        # Prefer Cholesky; fall back to pinv if not SPD
-        try:
-            self._chol = torch.linalg.cholesky(g)  # pylint: disable=E1102
-            self._use_chol = True
-        except RuntimeError:
-            self._use_chol = False
-            # pinv on GPU; can be slower but robust
-            self._g_pinv = torch.linalg.pinv(g)  # pylint: disable=E1102
+        self._chol, self._g_pinv = _regression_factor_cuda(g)
+        self._use_chol = self._chol is not None
 
     def _solve_g_cuda(self, b: torch.Tensor) -> torch.Tensor:
         """Solve the WLS system for a vector or matrix of right-hand sides."""

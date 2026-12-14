@@ -27,6 +27,7 @@ def example_data(obs_y_d_x_iate: int = 1000,
                  no_effect: bool = False,
                  no_printing: bool = False,
                  d_no_versions: int = 1,
+                 treatment_specific_heterogeneity: bool = False,
                  zero_tol: float = 1e-10,
                  ) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
     """
@@ -41,13 +42,18 @@ def example_data(obs_y_d_x_iate: int = 1000,
     no_features : Integer, optional
         Number of features of different type. The default is 20.
     no_treatments : Integer, optional
-        Number of treatments (all non-zero treatments have same IATEs).
+        Number of treatments, including treatment 0. By default, non-zero
+        treatments share a heterogeneous effect component and differ by
+        constant offsets. Set treatment_specific_heterogeneity=True to allow
+        their conditional expected outcomes to cross.
         The default is 3.
     type_of_heterogeneity : String, optional
         Different types of heterogeneity broadly (but not exactly) following
         the specifications used in the simulations of Lechner and Mareckova
         (Comprehensive Causal Machine Learning, arXiv, 2024). Possible
         types are ``'linear'``, ``'nonlinear'``, ``'quadratic'``, ``'WagerAthey'``.
+        Selects the shared signal's shape also when
+        treatment_specific_heterogeneity=True.
     seed : Integer, optional
         Seed of numpy random number generator object. The default is 12345.
     descr_stats :  Boolean, optional
@@ -59,7 +65,8 @@ def example_data(obs_y_d_x_iate: int = 1000,
         Allows three different levels of dependence between features (``'low'``,
         ``'middle'``, ``'high'``). Default is ``'middle'``.
     no_effect : Boolean, optional
-        All IATEs are set to 0 if True.
+        All IATEs are set to 0 if True, including when
+        treatment_specific_heterogeneity=True.
     no_printing : Boolean, optional
         Avoids printing output. Default is False.
     d_no_versions : Integer, optional
@@ -68,6 +75,26 @@ def example_data(obs_y_d_x_iate: int = 1000,
         (standard case).
         If d_versions > 1, then d_features must be 1.
         Default is 1.   
+    treatment_specific_heterogeneity : Boolean, optional
+        If False, preserve the shared heterogeneous component and constant
+        treatment offsets. If True, construct crossing treatment effects
+        from the signal s(x) = g(x) - 1, where g is the effect function selected
+        by type_of_heterogeneity. This removes its fixed +1 offset; it does
+        not centre the signal using the generated sample.
+
+        With three treatments and no versions, the effects relative to
+        treatment 0 are s(x) - 0.25 and -s(x) - 0.25. Treatment 0 is optimal
+        for -0.25 < s(x) < 0.25, treatment 1 for s(x) > 0.25, and treatment 2
+        for s(x) < -0.25. There are ties at the boundaries.
+
+        More generally, each non-baseline potential outcome has a distinct
+        centre c, alternating positive and negative and spaced evenly on
+        each side of zero within [-0.5, 0.5]. Its effect is 2*c*s(x) - c**2.
+        The baseline centre is zero; the closest centre to s(x) gives the
+        highest conditional expected outcome. With treatment versions,
+        centres follow the potential-outcome order in name_dict['y_pot_name'].
+        Outcome noise and the treatment-assignment mechanism are unchanged.
+        no_effect=True overrides this option. The default is False.
     zero_tol: float, optional
         Default is 1e-10.
         Zero tolerance (for floats)
@@ -93,6 +120,9 @@ def example_data(obs_y_d_x_iate: int = 1000,
         raise TypeError('d_no_versions must be integer.')
 
     d_no_versions = max(1, d_no_versions)
+
+    if not isinstance(treatment_specific_heterogeneity, (bool, np.bool_)):
+        raise TypeError('treatment_specific_heterogeneity must be boolean.')
 
     if correlation_x not in ('low', 'middle', 'high'):
         raise ValueError('Illegal correlation level of features '
@@ -154,7 +184,7 @@ def example_data(obs_y_d_x_iate: int = 1000,
         d_train_cont = (d_train * np.mean(x_train, axis=1)).reshape(-1, 1)
     else:
         d_train_cont = (d_train[:, 0] * np.mean(x_train, axis=1)).reshape(-1, 1)
-    if d_pred.ndim == 1:    
+    if d_pred.ndim == 1:
         d_pred_cont = (d_pred * np.mean(x_pred, axis=1)).reshape(-1, 1)
     else:
         d_pred_cont = (d_pred[:, 0] * np.mean(x_pred, axis=1)).reshape(-1, 1)
@@ -174,20 +204,22 @@ def example_data(obs_y_d_x_iate: int = 1000,
     name_dict['iate0_name'] = 'iate0vs0'
 
     # Potential and observed outcomes
-    y_pot_train, y_pot_se_train, iate_train, ite_train, y_train = get_outcomes(
-        rng, x_train, d_train, k_all, type_of_heterogeneity,
-        plot_iate=descr_stats, no_effect=no_effect,
-        main_treatvals=main_treatvals, versions=versions,
-        no_of_pots=len(name_dict['y_pot_name']),
-        zero_tol=zero_tol,
-        )
-    y_pot_pred, y_pot_se_pred, iate_pred, ite_pred, _ = get_outcomes(
-        rng, x_pred, d_pred, k_all, type_of_heterogeneity, plot_iate=False,
-        no_effect=no_effect,
-        main_treatvals=main_treatvals, versions=versions,
-        no_of_pots=len(name_dict['y_pot_name']),
-        zero_tol=zero_tol,
-        )
+    (y_pot_train, y_pot_se_train, iate_train, ite_train,
+     y_train) = get_outcomes(rng, x_train, d_train, k_all, type_of_heterogeneity,
+                             plot_iate=descr_stats, no_effect=no_effect,
+                             treatment_specific_heterogeneity=treatment_specific_heterogeneity,
+                             main_treatvals=main_treatvals, versions=versions,
+                             no_of_pots=len(name_dict['y_pot_name']),
+                             zero_tol=zero_tol,
+                             )
+    (y_pot_pred, y_pot_se_pred, iate_pred, ite_pred,
+     _) = get_outcomes(rng, x_pred, d_pred, k_all, type_of_heterogeneity,
+                       plot_iate=False, no_effect=no_effect,
+                       treatment_specific_heterogeneity=treatment_specific_heterogeneity,
+                       main_treatvals=main_treatvals, versions=versions,
+                       no_of_pots=len(name_dict['y_pot_name']),
+                       zero_tol=zero_tol,
+                       )
     id_train = np.arange(obs_y_d_x_iate).reshape(-1, 1)
     id_pred = np.arange(obs_x_iate).reshape(-1, 1)
 
@@ -330,6 +362,7 @@ def get_outcomes(rng: np.random.Generator,
                  iate_type: str = 'WagerAthey', *,
                  plot_iate: bool = True,
                  no_effect: bool = False,
+                 treatment_specific_heterogeneity: bool = False,
                  main_treatvals: list[np.integer] | None = None,
                  versions: list[np.integer] | None = None,
                  no_of_pots: int = 2,
@@ -340,7 +373,12 @@ def get_outcomes(rng: np.random.Generator,
                             NDArray[np.floating],
                             NDArray[np.floating],
                             ]:
-    """Simulate the outcome data."""
+    """Simulate outcomes with shared or treatment-specific heterogeneity.
+
+    treatment_specific_heterogeneity uses distinct centres for the
+    non-baseline potential-outcome columns, including treatment versions.
+    no_effect overrides both modes. See example_data for the construction.
+    """
     k_cont, k_ord_cat, k_unord = k_all
     obs, treat = len(x_np), no_of_pots
 
@@ -360,19 +398,22 @@ def get_outcomes(rng: np.random.Generator,
     xb_np /= np.std(xb_np)
 
     iate_all = get_iate(rng, x_np[:, :k_cont], iate_type, no_effect=no_effect)
-    iate = np.repeat(iate_all, treat-1, axis=1)  # Same effect all treatments
-    if not no_effect:
-        if versions is None:
-            iate += 0.5 * np.arange(iate.shape[1])   # Add constant to treatment
-        else:
-            iate += 0.1 * np.arange(iate.shape[1])   # Add constant to treatment
+    if treatment_specific_heterogeneity:
+        iate = treatment_specific_iate(iate_all, treat, no_effect=no_effect)
+    else:
+        iate = np.repeat(iate_all, treat-1, axis=1)  # Shared heterogeneous component
+        if not no_effect:
+            if versions is None:
+                iate += 0.5 * np.arange(iate.shape[1])  # Add constant to treatment
+            else:
+                iate += 0.1 * np.arange(iate.shape[1])  # Add constant to treatment
 
     y_0 = xb_np + noise_pot_y[:, 0].reshape(-1, 1)
     y_0_se = np.abs(noise_pot_y[:, 0].reshape(-1, 1)) / 2
 
     noise1 = noise_pot_y[:, 1:].reshape(-1, 1) if no_of_pots == 2 else noise_pot_y[:, 1:]
     y_1_se = np.abs(noise1) / 2
-    y_1 = xb_np + iate + noise1  # Same expected effects for all treatments
+    y_1 = xb_np + iate + noise1
     ite = y_1 - y_0
     y_pot = np.concatenate((y_0, y_1), axis=1)
     y_pot_se = np.concatenate((y_0_se, y_1_se), axis=1)
@@ -384,6 +425,51 @@ def get_outcomes(rng: np.random.Generator,
         plot_pot_iate(xb_np, iate, (y_0, y_1), noise_pot_y)
 
     return y_pot, y_pot_se, iate, ite, y_obs
+
+
+def treatment_specific_iate(iate_all: NDArray[np.floating],
+                            no_of_pots: int, *,
+                            no_effect: bool = False,
+                            ) -> NDArray[np.floating]:
+    """Construct crossing effects from the existing scalar effect function.
+
+    Remove its fixed +1 offset to obtain s(x). For each non-baseline
+    potential-outcome column, use 2*c*s(x) - c**2. Centres alternate positive
+    and negative, spaced evenly on each side of zero within [-0.5, 0.5].
+    With three potential outcomes, centres are 0.5 and -0.5; effects are
+    s(x) - 0.25 and -s(x) - 0.25. Treatment 0 has centre zero and effect zero.
+    No empirical moments or random draws enter this transformation.
+
+    Parameters
+    ----------
+    iate_all : NumPy array
+        Existing scalar effects g(x), with shape (observations, 1).
+    no_of_pots : Integer
+        Total number of potential-outcome columns, including the baseline.
+        With versions, each treatment/version pair is a separate column.
+    no_effect : Boolean, optional
+        Return zero effects for every column. The default is False.
+
+    Returns
+    -------
+    NumPy array
+        Effects relative to the baseline, with shape
+        (observations, no_of_pots - 1).
+    """
+    no_of_active = no_of_pots - 1
+    if no_effect:
+        return np.zeros((len(iate_all), no_of_active), dtype=iate_all.dtype)
+
+    centres = np.empty(no_of_active)
+    no_positive = (no_of_active + 1) // 2
+    no_negative = no_of_active // 2
+    if no_positive:
+        centres[::2] = 0.5 * np.arange(1, no_positive + 1) / no_positive
+    if no_negative:
+        centres[1::2] = -0.5 * np.arange(1, no_negative + 1) / no_negative
+    signal = iate_all - 1
+
+    return 2 * signal * centres - centres**2
 
 
 def observation_rule(y_pot: NDArray[np.floating],

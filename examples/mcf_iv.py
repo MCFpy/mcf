@@ -10,7 +10,7 @@ Michael Lechner & SEW Causal Machine Learning Team
 Swiss Institute for Empirical Economics Research
 University of St. Gallen, Switzerland
 
-Version: 0.11.0
+Version: 0.12.0
 
 Estimate IV effects with a binary treatment and a binary instrument.
 Compare local aggregation of individual effects with global LATE estimation.

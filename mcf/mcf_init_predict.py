@@ -5,7 +5,9 @@ Contains the functions needed for initialising the parameters of the programme.
 @author: MLechner
 -*- coding: utf-8 -*-
 """
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from numbers import Integral
 from pathlib import Path
 from typing import Any, ClassVar, TYPE_CHECKING
 
@@ -21,6 +23,7 @@ type BoolLike = bool | None
 type StrLike = str | None
 type ListLike = list[Any] | None
 type ListofStrLike = list[str] | None
+type ShapGroupsInput = Mapping[str, str | Sequence[str]] | None
 
 if TYPE_CHECKING:
     from mcf.mcf_init import GenCfg
@@ -40,7 +43,7 @@ class PCfg:
 
     # sampling
     choice_based_sampling: bool = False
-    choice_based_probs: float | list[float] | tuple[float, ...] = 1
+    choice_based_probs: float | list[float] | tuple[float, ...] | None = 1
 
     # inference
     ci_level: float = 0.95
@@ -192,7 +195,7 @@ class PCfg:
             if gen_cfg.d_type != 'discrete':
                 raise NotImplementedError('No choice based sample with continuous treatments.')
             cbs_b = True
-            cbp_v = choice_based_probs if choice_based_probs is not None else 1
+            cbp_v = choice_based_probs
         else:
             cbs_b = False
             cbp_v = 1
@@ -316,10 +319,10 @@ class PBiasAdjustmentCfg:
     cv_k: int
     use_x: bool
     ridge: bool
-    adj_method: StrLike
     pos_weights_only: bool
+    se_method: str = 'weight'
 
-    # to be initialised later (data needed to perform bias adjustments)
+    # Legacy evaluation fields remain unused; local evaluation uses forest data.
     x_ba_eval: NDArray | None = field(default=None, init=False)
     prog_score_eval: NDArray | None = field(default=None, init=False)
     prop_score_eval: NDArray | None = field(default=None, init=False)
@@ -344,6 +347,18 @@ class PBiasAdjustmentCfg:
         'Mean', 'automatic'
         )
 
+    @staticmethod
+    def normalise_se_method(value: str | None) -> str:
+        """Validate the analytic variance method used with bias adjustment."""
+        if value is None:
+            return 'weight'
+        if not isinstance(value, str):
+            raise TypeError('p_ba_se_method must be a string or None.')
+        method = value.strip().casefold()
+        if method not in ('residual', 'weight'):
+            raise ValueError('p_ba_se_method must be residual or weight.')
+        return method
+
     @classmethod
     def from_args(cls,
                   *,
@@ -354,8 +369,8 @@ class PBiasAdjustmentCfg:
                   use_x: BoolLike = False,
                   estimator: StrLike='RandomForest',
                   ridge: BoolLike = None,
+                  se_method: StrLike = 'weight',
                   cv_k: NumberLike = None,
-                  adj_method: StrLike='pred_obs',
                   clustering: bool = False,
                   weighted: bool = False,
                   continuous: bool = False,
@@ -363,12 +378,13 @@ class PBiasAdjustmentCfg:
                   ) -> 'PBiasAdjustmentCfg':
         """Get input and normalize parameters."""
         yes_n = yes is True
-        adj_method_n = mcf_initvals.p_ba_adjust_method(adj_method, yes_n)
+        se_method_n = cls.normalise_se_method(se_method)
 
         use_prop_score_n = use_prop_score is not False
         use_prog_score_n = use_prog_score is not False
 
-        if estimator is None or not use_prog_score_n:
+        if (estimator is None
+                or (not use_prog_score_n and not (yes_n and se_method_n == 'residual'))):
             estimator_n: StrLike = 'RandomForest'
         else:
             names = cls.OK_ESTIMATORS
@@ -408,16 +424,39 @@ class PBiasAdjustmentCfg:
                    use_prop_score=use_prop_score_n,
                    use_prog_score=use_prog_score_n,
                    use_x=use_x_n,
-                   adj_method=adj_method_n,
                    estimator=estimator_n,
                    cv_k=cv_k_n,
                    ridge=ridge is not False,
+                   se_method=se_method_n,
                    )
+
+
+# Spellings distributed in the initial 0.12 development update.
+SHAP_KEYWORD_ALIASES = {
+    'post_shap_training': 'shap_training',
+    'post_shap_groups': 'shap_groups',
+    'post_shap_max_obs': 'shap_max_obs',
+    'post_shap_background_size': 'shap_background_size',
+    'post_shap_permutations': 'shap_permutations',
+}
+
+
+def resolve_shap_aliases(options: dict[str, Any]) -> dict[str, Any]:
+    """Use the public SHAP names and reject conflicting non-default specifications."""
+    resolved = options.copy()
+    for alias, name in SHAP_KEYWORD_ALIASES.items():
+        if alias in resolved:
+            old_value = resolved.pop(alias)
+            if old_value is not None and resolved.get(name) is not None:
+                raise TypeError(f'Both {name!r} and its earlier spelling {alias!r} were supplied.')
+            if resolved.get(name) is None:
+                resolved[name] = old_value
+    return resolved
 
 
 @dataclass(slots=True, kw_only=True)
 class PostCfg:
-    """Parameters of post estimation analysis."""
+    """Post-estimation analysis and grouped SHAP diagnostics."""
 
     # normalized values (set by from_args)
     add_pred_to_data_file: bool = False
@@ -431,10 +470,71 @@ class PostCfg:
     kmeans_yes: bool = True
     kmeans_min_size_share: NumberLike = 1
     random_forest_vi: bool = True
+    shap: bool = False
+    shap_training: bool = False
+    shap_effect: str | None = None
+    shap_groups: dict[str, tuple[str, ...]] | None = None
+    shap_max_obs: int = 200
+    shap_background_size: int = 16
+    shap_permutations: int = 16
     plots: bool = True
     relative_to_first_group_only: bool = True
     tree: bool = True
     tree_depths: tuple[int, ...] = (2, 3, 4, 5)
+
+    def __setstate__(self, state: tuple[None, dict[str, Any]]) -> None:
+        """Restore the SHAP defaults when unpickling older configurations."""
+        self.shap = self.shap_training = False
+        self.shap_effect = self.shap_groups = None
+        self.shap_max_obs = 200
+        self.shap_background_size = self.shap_permutations = 16
+        for name, value in state[1].items():
+            setattr(self, name, value)
+
+    @staticmethod
+    def normalise_shap_count(key: str, value: int | None, default: int) -> int:
+        """Use the default or a positive integer for a SHAP sample size."""
+        if value is None:
+            return default
+        if not isinstance(value, Integral) or isinstance(value, bool) or value < 1:
+            raise ValueError(f'{key} must be a positive integer or None.')
+        return int(value)
+
+    @staticmethod
+    def normalise_shap_effect(value: str | None) -> str | None:
+        """Accept an IATE column name or the default contrast selection."""
+        if value is None:
+            return None
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError('post_shap_effect must be a nonempty IATE column name or None.')
+        return value.casefold()
+
+    @staticmethod
+    def normalise_shap_groups(value: ShapGroupsInput) -> dict[str, tuple[str, ...]] | None:
+        """Validate disjoint covariate groups before the analysis data are available."""
+        if value is None:
+            return None
+        if not isinstance(value, Mapping):
+            raise TypeError('shap_groups must map group labels to covariate names.')
+        groups = {}
+        used_names: set[str] = set()
+        used_labels: set[str] = set()
+        for label, names in value.items():
+            if not isinstance(label, str) or not label.strip() or label.casefold() in used_labels:
+                raise ValueError('SHAP group labels must be nonempty and unique.')
+            if isinstance(names, str):
+                names = (names,)
+            if (not isinstance(names, Sequence) or not names
+                    or not all(isinstance(name, str) and name.strip() for name in names)):
+                raise ValueError(f'SHAP group {label!r} needs at least one covariate name.')
+            names = tuple(dict.fromkeys(name.casefold() for name in names))
+            repeated = used_names.intersection(names)
+            if repeated:
+                raise ValueError(f'SHAP groups must be disjoint: {", ".join(sorted(repeated))}.')
+            used_names.update(names)
+            used_labels.add(label.casefold())
+            groups[label] = names
+        return groups
 
     @classmethod
     def from_args(cls: type['PostCfg'], p_cfg: PCfg, *,
@@ -448,6 +548,13 @@ class PostCfg:
                   kmeans_single: BoolLike = None,
                   kmeans_min_size_share: NumberLike = None,
                   random_forest_vi: BoolLike = None,
+                  shap: BoolLike = None,
+                  shap_training: BoolLike = None,
+                  shap_effect: str | None = None,
+                  shap_groups: ShapGroupsInput = None,
+                  shap_max_obs: IntLike = None,
+                  shap_background_size: IntLike = None,
+                  shap_permutations: IntLike = None,
                   relative_to_first_group_only: BoolLike = None,
                   plots: BoolLike = None,
                   tree: BoolLike = None,
@@ -485,6 +592,10 @@ class PostCfg:
         else:
             kmeans_min_size_share_v = kmeans_min_size_share
 
+        for flag, value in (('post_shap', shap), ('shap_training', shap_training)):
+            if value is not None and not isinstance(value, bool):
+                raise TypeError(f'{flag} must be a Boolean or None.')
+
         add_pred_b = est_stats_b
         rf_vi_b = random_forest_vi is not False
         tree_b = tree is not False
@@ -500,6 +611,15 @@ class PostCfg:
                    kmeans_yes=kmeans_yes_b,
                    kmeans_min_size_share=kmeans_min_size_share_v,
                    random_forest_vi=rf_vi_b,
+                   shap=shap is True,
+                   shap_training=shap_training is True,
+                   shap_effect=cls.normalise_shap_effect(shap_effect),
+                   shap_groups=cls.normalise_shap_groups(shap_groups),
+                   shap_max_obs=cls.normalise_shap_count('shap_max_obs', shap_max_obs, 200),
+                   shap_background_size=cls.normalise_shap_count(
+                       'shap_background_size', shap_background_size, 16),
+                   shap_permutations=cls.normalise_shap_count(
+                       'shap_permutations', shap_permutations, 16),
                    plots=plots_b,
                    relative_to_first_group_only=rel_first_b,
                    tree=tree_b,

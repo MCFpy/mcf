@@ -326,6 +326,7 @@ class CfCfg:
         # objective function choice via mce_vart
         match mce_vart:
             case None | 1:
+                mce_vart = 1
                 mtot_i, mtot_no_mce_i = 1, 0
                 estimator_str_s = 'MSE & MCE'
             case 2:
@@ -374,6 +375,7 @@ class CfCfg:
                    subsample_factor_eval=subsample_factor_eval,
                    subsample_power_eval=get_subsample_power_eval(
                        subsample_power_eval),
-                   subsample_factor_forest=subsample_factor_forest,
+                   subsample_factor_forest=(1 if subsample_factor_forest is None
+                                            else subsample_factor_forest),
                    random_thresholds=random_thresholds,
                    )

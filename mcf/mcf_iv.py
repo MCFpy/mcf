@@ -10,6 +10,8 @@ from dataclasses import fields
 from time import time
 from typing import Any, TYPE_CHECKING
 
+import numpy as np
+from numpy.typing import NDArray
 import pandas as pd
 try:
     import ray
@@ -28,6 +30,9 @@ from mcf import mcf_init_update_helper as mcf_init_update
 from mcf import mcf_local_centering as mcf_lc
 from mcf import mcf_print_stats as mcf_ps
 from mcf import mcf_iv_add
+from mcf import mcf_iv_inference
+from mcf.mcf_iv_donors import DonorLayout, iv_donor_layout
+from mcf import mcf_versions as mcf_tv
 from mcf.mcfoptp_parallel_backend_ray_classical import check_ray_shutdown
 
 if TYPE_CHECKING:
@@ -69,6 +74,8 @@ def train_iv_main(mcf_: 'ModifiedCausalForest', data_df: pd.DataFrame) -> dict:
 
     """
     time_start = time()
+    for key in ('fs_shap', 'cs_shap', 'lc_shap'):
+        mcf_.report.pop(key, None)
     # Check treatment data
     data_df, _ = mcf_data.data_frame_vars_lower(data_df)
     data_df = mcf_data.check_recode_treat_variable(mcf_, data_df, train=True)
@@ -140,15 +147,22 @@ def train_iv_main(mcf_: 'ModifiedCausalForest', data_df: pd.DataFrame) -> dict:
                                       replication=mcf_inst_fs.int_cfg.replication,
                                       obs_bigdata=mcf_inst_fs.int_cfg.obs_bigdata,
                                       mcf_estimation=True,
+                                      shap_mcf=mcf_inst_fs,
                                       )
         mcf_.var_cfg.x_name = mcf_inst_fs.var_cfg.x_name.copy()
         mcf_.var_x_type = mcf_inst_fs.var_x_type.copy()
         mcf_.var_x_values = mcf_inst_fs.var_x_values.copy()
         if mcf_.gen_cfg.with_output:
             mcf_.report['fs_vars_deleted'] = report
+            if 'fs_shap' in mcf_inst_fs.report:
+                mcf_.report['fs_shap'] = mcf_inst_fs.report['fs_shap']
         del mcf_inst_fs
 
-    # Split sample for tree building and tree-filling-with-y
+    # Keep physical rows identifiable after matching and centering reset DataFrame indices.
+    donor_column = '__mcf_iv_donor__'
+    while donor_column in data_df.columns:
+        donor_column += '_'
+    data_df[donor_column] = np.arange(len(data_df), dtype=np.int64)
     tree_df, fill_y_df = mcf_data.split_sample_for_mcf(mcf_, data_df)
 
     del data_df
@@ -163,9 +177,12 @@ def train_iv_main(mcf_: 'ModifiedCausalForest', data_df: pd.DataFrame) -> dict:
                                            train=True, p_score_only=False
                                            )
         if mcf_.gen_cfg.with_output:
+            mcf_.report['cs_t_obs_holdout'] = mcf_inst_cs.report['cs_t_obs_holdout']
             mcf_.report['cs_t_share_deleted'] = rep_sh_del
             mcf_.report['cs_t_obs_remain'] = obs_remain
             mcf_.report['cs_t_figs'] = rep_fig
+            if 'cs_shap' in mcf_inst_cs.report:
+                mcf_.report['cs_shap'] = mcf_inst_cs.report['cs_shap']
         mcf_.cs_cfg = deepcopy(mcf_inst_cs.cs_cfg)
         del mcf_inst_cs
     else:
@@ -195,16 +212,21 @@ def train_iv_main(mcf_: 'ModifiedCausalForest', data_df: pd.DataFrame) -> dict:
         if mcf_.gen_cfg.with_output:
             mcf_.report["lc_r2_1st"] = report_1st
             mcf_.report["lc_r2_redform"] = report_redf
+            lc_shap = mcf_1st.report.get('lc_shap', []) + mcf_redf.report.get('lc_shap', [])
+            if lc_shap:
+                mcf_.report['lc_shap'] = lc_shap
     time_4 = time()
 
-    # Train forests
+    # The two stages aggregate corresponding chunks; both must fit the largest stage's sample.
+    chunk_sample_size = len(tree_df) + max(len(tree_df), len(fill_y_df))
     # 1st stage: Train forest on tree data only (not honest)
     if mcf_.gen_cfg.with_output:
         mcf_ps.variable_features(mcf_, summary=False)
         txt = '\n' * 2 + '-' * 100 + '\n' + '1st stage forest' + '\n' + '-' * 100
         mcf_ps.print_mcf(mcf_.gen_cfg, txt, summary=True)
     (mcf_1st.cf_cfg, mcf_1st.p_ba_cfg, mcf_1st.forest, time_vi_1st, report_1st
-     ) = mcf_fo.train_forest(mcf_1st, tree_df, tree_df, ' (1st stage)')
+     ) = mcf_fo.train_forest(mcf_1st, tree_df, tree_df, ' (1st stage)',
+                             iv_donor_column=donor_column, chunk_sample_size=chunk_sample_size)
     time_5 = time()
 
     # if mcf_.int_cfg.mp_ray_shutdown and mcf_.gen_cfg.mp_parallel > 1 and is_initialized():
@@ -223,7 +245,9 @@ def train_iv_main(mcf_: 'ModifiedCausalForest', data_df: pd.DataFrame) -> dict:
         mcf_ps.print_mcf(mcf_.gen_cfg, txt, summary=True)
 
     (mcf_redf.cf_cfg, mcf_redf.p_ba_cfg, mcf_redf.forest, time_vi_redf, report_redf
-     ) = mcf_fo.train_forest(mcf_redf, tree_df, fill_y_df, ' (reduced form)')
+     ) = mcf_fo.train_forest(mcf_redf, tree_df, fill_y_df, ' (reduced form)',
+                             iv_donor_column=donor_column, chunk_sample_size=chunk_sample_size)
+    del tree_df[donor_column], fill_y_df[donor_column]
 
     if mcf_.gen_cfg.with_output:
         mcf_.report['cf_1st'] = report_1st
@@ -262,7 +286,20 @@ def train_iv_main(mcf_: 'ModifiedCausalForest', data_df: pd.DataFrame) -> dict:
     return results
 
 
-def predict_iv_main(mcf_: 'ModifiedCausalForest', data_df: pd.DataFrame
+def check_iv_forest_chunks(mcf_: 'ModifiedCausalForest') -> None:
+    """Require matching, available stage forests before changing prediction settings."""
+    first, reduced = mcf_.iv_mcf['firststage'], mcf_.iv_mcf['reducedform']
+    if first is None or reduced is None or first.forest is None or reduced.forest is None:
+        raise ValueError('Both fitted IV stage forests are required. Run train_iv first.')
+    n_first, n_reduced = len(first.forest), len(reduced.forest)
+    if n_first != n_reduced:
+        raise ValueError(f'The fitted IV stages have different forest chunk counts '
+                         f'(first stage {n_first}, reduced form {n_reduced}). '
+                         'Retrain the IV forests to obtain aligned chunks for prediction.')
+
+
+def predict_iv_main(mcf_: 'ModifiedCausalForest', data_df: pd.DataFrame, *,
+                    donor_layout: DonorLayout | None = None,
                     ) -> tuple[dict[str, Any], dict[str, Any]]:
     """
     Compute all effects based on causal forests estimated by the train_iv.
@@ -289,6 +326,7 @@ def predict_iv_main(mcf_: 'ModifiedCausalForest', data_df: pd.DataFrame
     update_mcf_(mcf_, mcf_1st)
 
     # Initialise again with data information
+    prediction_sample_size = len(data_df)
     data_df = update_inst_data(mcf_, mcf_1st, mcf_redf, data_df)
 
     # Print information of dictionaries
@@ -332,7 +370,7 @@ def predict_iv_main(mcf_: 'ModifiedCausalForest', data_df: pd.DataFrame
     results_global, results_local = {}, {}
     effect_rounds = {}
     effect_groups = (
-        (('late_global', 'late_local', 'ate_1st', 'ate_redf', 'bala_1st', 'bala_redf'),
+        (('late_local', 'ate_1st', 'ate_redf', 'bala_1st', 'bala_redf'),
          mcf_.gen_cfg.ate_eff),
         (('lgate', 'lgate_m_late', 'lbgate', 'lbgate_m_late', 'lcbgate', 'lcbgate_m_late'),
          mcf_.gen_cfg.gate_eff),
@@ -347,16 +385,21 @@ def predict_iv_main(mcf_: 'ModifiedCausalForest', data_df: pd.DataFrame
 
     global_effects = 'global' in mcf_.p_cfg.iv_aggregation_method
     local_effects = 'local' in mcf_.p_cfg.iv_aggregation_method
+    joint_se_requested = global_effects and not mcf_.p_cfg.ate_no_se_only
+    first_scores, reduced_scores = [], []
+    if joint_se_requested and not mcf_.p_cfg.cluster_std and donor_layout is None:
+        donor_layout = iv_donor_layout(mcf_1st, mcf_redf, additional=mcf_.gen_cfg.ate_eff)
     need_local_weights = local_effects or mcf_.p_cfg.iate
     local_gate = local_effects and mcf_.p_cfg.gate
     local_bgate = local_effects and mcf_.p_cfg.bgate
     local_cbgate = local_effects and mcf_.p_cfg.cbgate
     only_one_fold_one_round = mcf_.cf_cfg.folds == 1 and len(mcf_.cf_cfg.est_rounds) == 1
 
-    # Start with 1st stage only (as IATEs of 1st stage are needed for scaling)
-    scaling_1st_dic, scaling_eff_1st_dic = mcf_iv_add.iate_1st_stage_all_folds_rounds(
-        mcf_, mcf_1st, data_df, only_one_fold_one_round
-        )
+    scaling_1st_dic = scaling_eff_1st_dic = None
+    if need_local_weights and mcf_.cf_cfg.folds > 1:
+        scaling_1st_dic, scaling_eff_1st_dic = mcf_iv_add.iate_1st_stage_all_folds_rounds(
+            mcf_, mcf_1st, data_df, only_one_fold_one_round
+            )
     time_1stscale = time()
     # Aggregate folds within each round, then combine only the requested efficient estimates.
     for fold in range(mcf_.cf_cfg.folds):
@@ -375,6 +418,8 @@ def predict_iv_main(mcf_: 'ModifiedCausalForest', data_df: pd.DataFrame
                 forest_1st_dic=forest_1st_dic, forest_redf_dic=forest_redf_dic,
                 iate_1st_dic=scaling_1st_dic, iate_eff_1st_dic=scaling_eff_1st_dic,
                 data_df=data_df, round_=round_, local_effects=need_local_weights,
+                no_1st_weights=(mcf_.cf_cfg.folds > 1 and not estimate_ate
+                                and not (mcf_.p_cfg.iate and estimate_iate)),
                 )
             time_delta_weight += time() - time_w_start
             weights = (weights_local_dic, weights_1st_dic, weights_redf_dic)
@@ -382,16 +427,28 @@ def predict_iv_main(mcf_: 'ModifiedCausalForest', data_df: pd.DataFrame
 
             time_a_start = time()
             if estimate_ate:
-                (_, w_late_local, effect_rounds['late_global'][idx_round],
-                 effect_rounds['late_local'][idx_round], w_ate_1st,
+                joint_stages = None
+                if joint_se_requested:
+                    if mcf_.p_cfg.cluster_std:
+                        first_ids = weights_1st_dic['cl_dat_np'].reshape(-1)
+                        reduced_ids = weights_redf_dic['cl_dat_np'].reshape(-1)
+                    else:
+                        first_ids = donor_layout['firststage'][fold][idx_round]
+                        reduced_ids = donor_layout['reducedform'][fold][idx_round]
+                    joint_stages = (
+                        mcf_iv_inference.stage_sink(first_scores, first_ids,
+                                                    zero_tol=mcf_.int_cfg.zero_tol),
+                        mcf_iv_inference.stage_sink(reduced_scores, reduced_ids,
+                                                    zero_tol=mcf_.int_cfg.zero_tol),
+                        )
+                (w_late_local, effect_rounds['late_local'][idx_round], w_ate_1st,
                  effect_rounds['ate_1st'][idx_round], w_ate_redf,
                  effect_rounds['ate_redf'][idx_round]) = mcf_iv_add.ate_iv(
                     instances, weights=weights,
-                    late_global_dic=effect_rounds['late_global'][idx_round],
                     late_local_dic=effect_rounds['late_local'][idx_round],
                     ate_1st_dic=effect_rounds['ate_1st'][idx_round],
                     ate_redf_dic=effect_rounds['ate_redf'][idx_round], data_df=data_df,
-                    fold=fold, global_effects=global_effects, local_effects=need_local_weights,
+                    fold=fold, local_effects=need_local_weights, joint_stages=joint_stages,
                     )
             else:
                 w_late_local = w_ate_1st = w_ate_redf = None
@@ -501,7 +558,6 @@ def predict_iv_main(mcf_: 'ModifiedCausalForest', data_df: pd.DataFrame
     del weights, weights_local_dic, weights_1st_dic, weights_redf_dic
 
     # IATE additional-round variances are zero; averaging retains the factor 1/2.
-    late_global_dic = mcf_est.average_vals(effect_rounds['late_global'])
     late_local_dic = mcf_est.average_vals(effect_rounds['late_local'])
     ate_1st_dic = mcf_est.average_vals(effect_rounds['ate_1st'])
     ate_redf_dic = mcf_est.average_vals(effect_rounds['ate_redf'])
@@ -525,21 +581,38 @@ def predict_iv_main(mcf_: 'ModifiedCausalForest', data_df: pd.DataFrame
     # Initialise variable
     late_global = late_se_global = late_local = late_se_local = None
     late_effect_list = None
+    reference_labels, reference_weights = iv_report_references(
+        mcf_, data_df, ate_1st_dic['y_pot'].shape[0],
+        center=isinstance(y_pred_ate_df, pd.DataFrame))
 
     if global_effects:
+        stage_pot = ate_1st_dic['y_pot']
+        first_stage = stage_pot[:, 1, 0] - stage_pot[:, 0, 0]
+        mcf_iv_add.check_first_stage(first_stage, mcf_.int_cfg.zero_tol)
+        joint_se = None
+        if joint_se_requested:
+            reduced_pot = ate_redf_dic['y_pot']
+            joint_se = mcf_iv_inference.global_late_se(
+                first_scores, reduced_scores, first_stage=first_stage,
+                reduced_form=reduced_pot[:, 1, :] - reduced_pot[:, 0, :],
+                bootstrap=mcf_.p_cfg.se_boot_ate, zero_tol=mcf_.int_cfg.zero_tol,
+                )
+            first_scores.clear()
+            reduced_scores.clear()
         late_global, late_se_global, late_effect_list = mcf_ate.ate_effects_print(
-             mcf_, late_global_dic, y_pred_ate_df, balancing_test=False, extra_title='(LATE-global)'
-             )
+            mcf_, ate_redf_dic, y_pred_ate_df, global_first_stage=first_stage, global_se=joint_se,
+            extra_title='(LATE-global)', reference_labels=reference_labels,
+            reference_weights=reference_weights,
+            )
     if local_effects:
         late_local, late_se_local, late_effect_list = mcf_ate.ate_effects_print(
-            mcf_, late_local_dic, y_pred_ate_df, balancing_test=False, extra_title='(LATE-local)'
-            )
+            mcf_, late_local_dic, 0, extra_title='(LATE-local)', reference_labels=reference_labels)
     ate_1st, ate_1st_se, ate_1st_effect_list = mcf_ate.ate_effects_print(
-        mcf_1st, ate_1st_dic, d_pred_ate_df, balancing_test=False, extra_title='(1st stage)'
-        )
+        mcf_1st, ate_1st_dic, d_pred_ate_df, extra_title='(1st stage)',
+        reference_labels=reference_labels, reference_weights=reference_weights)
     ate_redf, ate_redf_se, ate_redf_effect_list = mcf_ate.ate_effects_print(
-        mcf_redf, ate_redf_dic, y_pred_ate_df, balancing_test=False, extra_title='(reduced form)'
-        )
+        mcf_redf, ate_redf_dic, y_pred_ate_df, extra_title='(reduced form)',
+        reference_labels=reference_labels, reference_weights=reference_weights)
     time_delta_late += time() - time_a_start
 
     # GATE
@@ -640,8 +713,8 @@ def predict_iv_main(mcf_: 'ModifiedCausalForest', data_df: pd.DataFrame
                                          extra_title='(LIATE)', iv=True, report=report,
                                          )
         if liate_df is not None:
-            data_df.reset_index(drop=True, inplace=True)
-            liate_df.reset_index(drop=True, inplace=True)
+            data_df.index = pd.RangeIndex(len(data_df))
+            liate_df.index = pd.RangeIndex(len(liate_df))
             liate_pred_df = pd.concat([data_df, liate_df], axis=1)
         else:
             liate_pred_df = None
@@ -660,8 +733,8 @@ def predict_iv_main(mcf_: 'ModifiedCausalForest', data_df: pd.DataFrame
                                                                 extra_title='(1st stage)', iv=False
                                                                 )
         if iate_1st_df is not None:
-            data_df.reset_index(drop=True, inplace=True)
-            iate_1st_df.reset_index(drop=True, inplace=True)
+            data_df.index = pd.RangeIndex(len(data_df))
+            iate_1st_df.index = pd.RangeIndex(len(iate_1st_df))
             iate_1st_pred_df = pd.concat([data_df, iate_1st_df], axis=1)
         else:
             iate_1st_pred_df = None
@@ -679,8 +752,8 @@ def predict_iv_main(mcf_: 'ModifiedCausalForest', data_df: pd.DataFrame
              y_pred_iate_df, extra_title='(reduced form)', iv=False
              )
         if iate_redf_df is not None:
-            data_df.reset_index(drop=True, inplace=True)
-            iate_redf_df.reset_index(drop=True, inplace=True)
+            data_df.index = pd.RangeIndex(len(data_df))
+            iate_redf_df.index = pd.RangeIndex(len(iate_redf_df))
             iate_redf_pred_df = pd.concat([data_df, iate_redf_df], axis=1)
         else:
             iate_redf_pred_df = None
@@ -694,13 +767,10 @@ def predict_iv_main(mcf_: 'ModifiedCausalForest', data_df: pd.DataFrame
     # Balancing test
     time_b_start = time()
     if mcf_.p_cfg.bt_yes:
-        bala_1st, bala_1st_se, bala_1st_effect_list = mcf_ate.ate_effects_print(mcf_, bala_1st_dic,
-                                                                                None,
-                                                                                balancing_test=True
-                                                                                )
+        bala_1st, bala_1st_se, bala_1st_effect_list = mcf_ate.ate_effects_print(
+            mcf_, bala_1st_dic, 0, balancing_test=True, reference_labels=reference_labels)
         bala_redf, bala_redf_se, bala_redf_effect_list = mcf_ate.ate_effects_print(
-            mcf_, bala_redf_dic, None, balancing_test=True
-            )
+            mcf_, bala_redf_dic, 0, balancing_test=True, reference_labels=reference_labels)
     else:
         bala_1st = bala_1st_se = bala_1st_effect_list = None
         bala_redf = bala_redf_se = bala_redf_effect_list = None
@@ -727,11 +797,13 @@ def predict_iv_main(mcf_: 'ModifiedCausalForest', data_df: pd.DataFrame
                     'ate_effect_list': late_effect_list,
                     'gate_names_values': gate_names_values,
                     'common_support_probabilities': cs_pred_prob,
+                    'prediction_sample_size': prediction_sample_size,
                     'path_output': mcf_.gen_cfg.outpath,
                     }
 
     if global_effects:
         results_global = {'ate': late_global, 'ate_se': late_se_global,
+                          'ate_se_target': 'joint_fixed_forest_weights',
                           'gate': None,  # lgate_global,
                           'gate_se': None,  # lgate_se_global,
                           'gate_diff': None,  # lgate_diff_global,
@@ -803,6 +875,28 @@ def predict_iv_main(mcf_: 'ModifiedCausalForest', data_df: pd.DataFrame
     return results_global, results_local
 
 
+def iv_report_references(mcf_: 'ModifiedCausalForest', data_df: pd.DataFrame, n_reference: int, *,
+                         center: bool) -> tuple[list[str] | None, NDArray[np.float64] | None]:
+    """Name IV reference populations and weight stage centering predictions within each one."""
+    if not mcf_.gen_cfg.with_output:
+        return None, None
+    labels = mcf_ps.iv_treatment_labels(mcf_)
+    d_values = mcf_.gen_cfg.d_values
+    if not center:
+        return labels, None
+    d_pred, _, w_pred, _ = mcf_ate.get_data_for_final_ate_estimation(
+        data_df, mcf_.gen_cfg, mcf_.p_cfg, mcf_.var_cfg)
+    p_cfg = mcf_.p_cfg
+    weights = np.empty((n_reference, len(data_df)), dtype=np.float64)
+    for index in range(n_reference):
+        weights[index] = mcf_tv.version_reference_weights(
+            len(data_df), d_pred=d_pred, d_values=d_values, reference_index=index,
+            prediction_weights=w_pred,
+            choice_based_probs=p_cfg.choice_based_probs if p_cfg.choice_based_sampling else None)
+    weights /= weights.sum(axis=1, keepdims=True)
+    return labels, weights
+
+
 def ensure_binary_binary(mcf_: 'ModifiedCausalForest', data_df: pd.DataFrame) -> pd.DataFrame:
     """Validate binary treatment and instrument values before integer conversion."""
     iv_names, d_names = mcf_.var_cfg.iv_name, mcf_.var_cfg.d_name
@@ -850,6 +944,8 @@ def update_inst_data(mcf_: 'ModifiedCausalForest',
     """Apply current prediction settings while retaining each stage's fitted state."""
     data_df, _ = mcf_data.data_frame_vars_lower(data_df)
     data_df = mcf_init_update.p_update_pred(mcf_, data_df)
+    if mcf_.p_cfg.gatet:
+        mcf_.p_cfg.atet = True
 
     if mcf_.p_cfg.d_in_pred:
         data_df = mcf_data.check_recode_treat_variable(mcf_, data_df, train=False)
@@ -863,9 +959,10 @@ def update_inst_data(mcf_: 'ModifiedCausalForest',
                     setattr(target_cfg, item.name, deepcopy(getattr(source_cfg, item.name)))
         stage.p_cfg.gate = mcf_.p_cfg.gate
 
-        for name in ('yes', 'adj_method', 'pos_weights_only', 'use_x', 'use_prop_score',
+        for name in ('yes', 'pos_weights_only', 'use_x', 'use_prop_score',
                      'use_prog_score', 'ridge'):
             setattr(stage.p_ba_cfg, name, deepcopy(getattr(mcf_.p_ba_cfg, name)))
+        stage.p_ba_cfg.se_method = getattr(mcf_.p_ba_cfg, 'se_method', 'weight')
 
         for name in ('x_name_balance_test_ord', 'x_name_balance_test_unord',
                      'x_name_balance_test', 'x_name_balance_bgate', 'z_name_ord',
@@ -876,7 +973,8 @@ def update_inst_data(mcf_: 'ModifiedCausalForest',
                      'outfilesummary', 'outpath', 'agg_yes'):
             setattr(stage.gen_cfg, name, deepcopy(getattr(mcf_.gen_cfg, name)))
 
-        mcf_init_update.p_update_pred(stage, data_df)
+        # The stage forest splits on the instrument; reference populations use observed treatment.
+        stage.p_cfg.d_in_pred = mcf_.p_cfg.d_in_pred
 
     for instance in (mcf_, mcf_1st, mcf_redf):
         mcf_init_update.int_update_pred(instance, len(data_df))
@@ -906,15 +1004,12 @@ def get_forests(mcf_: 'ModifiedCausalForest', *,
                 mcf_1st: 'ModifiedCausalForest',
                 mcf_redf: 'ModifiedCausalForest',
                 only_one_fold_one_round: bool,
-                fold: int, round_: bool
+                fold: int, round_: str,
                 ) -> tuple[dict, dict]:
-    """Extract forsts."""
-    if only_one_fold_one_round:
-        forest_1st_dic = mcf_1st.forest[fold][0]
-        forest_redf_dic = mcf_redf.forest[fold][0]
-    else:
-        forest_1st_dic = deepcopy(mcf_1st.forest[fold][0 if round_ == 'regular' else 1])
-        forest_redf_dic = deepcopy(mcf_redf.forest[fold][0 if round_ == 'regular' else 1])
+    """Use private fold dictionaries so releasing a local key preserves the stored forest."""
+    idx = 0 if only_one_fold_one_round or round_ == 'regular' else 1
+    forest_1st_dic = mcf_1st.forest[fold][idx].copy()
+    forest_redf_dic = mcf_redf.forest[fold][idx].copy()
     if mcf_.gen_cfg.with_output and mcf_.gen_cfg.verbose:
         print(f'\n\nWeight maxtrix (all effects) {fold+1} /',
               f'{mcf_.cf_cfg.folds} forests, {round_}')

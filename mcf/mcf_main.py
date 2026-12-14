@@ -1,15 +1,20 @@
-from pathlib import Path
+from copy import deepcopy
+from typing import Any
 
+from pandas import DataFrame
+
+from mcf import __version__
 from mcf.mcf_feature_selection import FsCfg
 from mcf.mcf_general import check_reduce_dataframe
 from mcf.mcf_inf_for_alloc import predict_different_allocations_main
-from mcf.mcf_init_change_keywords import change_keywords
+from mcf.mcf_init_change_keywords import change_keywords, prediction_state, prepare_iv_inference
 from mcf.mcf_init import CtGrid, DCCfg, GenCfg, GenTvCfg, IntCfg, VarCfg
 from mcf.mcf_init_predict import PBiasAdjustmentCfg, PCfg, PostCfg, LowMemCfg
+from mcf.mcf_init_predict import SHAP_KEYWORD_ALIASES, resolve_shap_aliases
 from mcf.mcf_init_train import CfCfg, CsCfg, LcCfg
 from mcf.mcf_init_update_helper import var_helper
 from mcf.mcf_init_values_cfg import inconsistencies, inconsistencies_train, inconsistencies_sens
-from mcf.mcf_iv import train_iv_main, predict_iv_main
+from mcf.mcf_iv import check_iv_forest_chunks, train_iv_main, predict_iv_main
 from mcf.mcf_print_stats import print_mcf
 from mcf.mcf_sensitivity import sensitivity_main
 from mcf.mcf_unconfound import train_main, predict_main, analyse_main
@@ -19,6 +24,9 @@ from mcf.mcfoptp_parallel_backend_ray_classical import check_ray_shutdown
 class ModifiedCausalForest:
     """
     Estimation of treatment effects with the Modified Causal Forest.
+
+    Passing None for an optional constructor keyword selects its default, including automatic
+    choices and empty selections. Supply the variable names required by the selected procedure.
 
     Parameters
     ----------
@@ -37,7 +45,8 @@ class ModifiedCausalForest:
         Codes start at zero. When treatment information is used by predict(), supply the original
         training labels. The stored mapping is reused; unseen labels raise ValueError.
         If the number of versions > 1, this is a list with the treatment version as second variable.
-        Note that the value of versions are conditional on the main treatment. In other words,
+        Version labels must be integers in the signed 32-bit range. They may be negative or
+        nonconsecutive. They are conditional on the main treatment. For example,
         version 2 of treatment 1 and version 2 of treatment 2 lead to different potential outcomes.
             IMPORTANT: Main treatment must always be the first element in the treatments list. This
             variable is also used for the programme to determine if there are treatment
@@ -69,14 +78,20 @@ class ModifiedCausalForest:
     var_x_name_ba : String, list or tuple of strings (or None), optional
         Names of forest covariates included directly in the bias-adjustment regressions.
         Used only when both 'p_ba' and 'p_ba_use_x' are True; otherwise, the names are ignored.
-        When both are True, a nonempty selection is required, even if propensity or prognostic
-        scores are also enabled. An empty selection or names outside the ordered and unordered
-        forest covariates raise ValueError during initialization.
-        The variable set is fixed during training. In 'new_keywords', only the same set is
+        The default 'all', also selected by None, includes all ordered and unordered forest
+        covariates remaining after screening and feature selection. A string naming one covariate,
+        or an explicit list or tuple, selects its surviving variables instead. Use ['all'] to select
+        a covariate literally named 'all'. An explicit empty selection or names outside the forest
+        covariates raise ValueError during initialisation. Bias-adjustment selections do not
+        protect covariates from removal; the separate always-in and retain settings still apply.
+        If an explicit selection has no survivors, only enabled score regressors remain; without
+        scores, adjustment is intercept-only. Many covariates, including dummy columns for
+        unordered variables, increase the memory and computing time of the adjustment.
+        The surviving variable set is fixed during training. In 'new_keywords', only that set is
         accepted when both 'p_ba' and 'p_ba_use_x' are True after applying the updates.
         Otherwise, the supplied names are ignored and the trained selection is retained.
         Changing the set used for bias adjustment requires retraining.
-        Default is None.
+        Default is 'all'; None has the same meaning.
 
     var_x_name_balance_test_ord : String, list or tuple of strings (or None), optional
         Names of ordered variables used in balancing tests when ``'p_bt_yes'`` is True.
@@ -243,6 +258,7 @@ class ModifiedCausalForest:
         K is the number of treatments.
         The actual number of chunks is computed from the rows available for forest training after
         preprocessing. If that count is at most the chosen limit, one forest chunk is used.
+        IV training uses the larger stage sample to choose the common chunk count for both forests.
         Default is None.
 
     cf_compare_only_to_zero : Boolean (or None), optional
@@ -386,7 +402,8 @@ class ModifiedCausalForest:
             .. math::
     
                 \\frac{2 \\times (\\text{n} \\times \\text{subsam\\_share})^{0.9}}{\\text{n} \\times
-                \\text{subsam\\_share}} \\times \\sqrt{\\frac{\\text{no\\_of\\_treatments} \\times (\\text{no\\_of\\_treatments} - 1)}{2}}  
+                \\text{subsam\\_share}} \\times \\sqrt{\\frac{\\text{no\\_of\\_treatments} \\times
+                (\\text{no\\_of\\_treatments} - 1)}{2}}  
     
         `mce_vart == 2`
             Multiplier of penalty (in terms of MSE(y) value function without splits).
@@ -406,11 +423,9 @@ class ModifiedCausalForest:
         Note that an important advantage of ``'mse_d'`` that it can also be used for tuning (due to
         its computation, this is not possible for 'diff_d').
         Default (or None) is ``'mse_d'``.
-        Approximately constant observed outcomes in parent leaf stop splitting unless the node
-        objective uses a treatment penalty: a positive effective multiplier for the additive
-        criterion, or selection of the treatment criterion under random switching.
-        The outcome-constancy comparison and its tolerances are unchanged when this stopping
-        condition applies.
+        If all observed outcomes in the parent leaf are equal, splitting stops unless a treatment
+        penalty is active. This requires a positive effective multiplier for the additive
+        criterion or selection of the treatment criterion under random switching.
 
     cf_random_thresholds : Integer (or None), optional
         Random thresholds for ordered variables in the initial split search. Draw new thresholds
@@ -484,8 +499,14 @@ class ModifiedCausalForest:
 
     cf_vi_oob_yes : Boolean (or None), optional
         Compute causal-forest variable importance by permuting covariates and evaluating the
-        resulting change in the out-of-bag objective. Results are reported as percentage changes
-        relative to the unpermuted objective.
+        increase in the out-of-bag objective. Larger increases indicate greater importance.
+        Report the increase as a percentage of the absolute unpermuted objective. When that
+        reference is zero or negligible relative to the permuted losses, report the increase
+        in the original loss units. A continuous covariate and its fitted GATE bins are permuted
+        together in every comparison. With continuous treatment, positive doses follow the fitted
+        dose thresholds. Controls retain their original allocation at dose splits they visited.
+        At a newly reached dose split, the diagnostic uses a reproducible fair draw. Matched
+        outcome comparisons select from the eligible positive dose grid for each leaf.
         Computation requires ``'_int_with_output'`` to be True and uses only the first forest
         chunk in the regular estimation round, before any exchange of construction and outcome
         samples for efficient estimation.
@@ -505,6 +526,8 @@ class ModifiedCausalForest:
         With ``'lc_cs_cv'`` True, use cross-fitted predictions for the construction sample and
         average the fold models' predictions for the filling and prediction samples. Otherwise,
         fit the probability model on a separate sample controlled by ``'lc_cs_share'``.
+        With shap_training=True and output enabled, the fitted probability models also
+        explain each treatment or instrument probability on held-out training observations.
         Values outside 0, 1 and 2 use 1. Continuous treatments always use 0.
         Default (or None) is 1.
 
@@ -558,11 +581,14 @@ class ModifiedCausalForest:
         to at least ``'ct_grid_w'`` after both values have been normalized.
         This grid also sets interpolation density between weight-grid points; the final
         dose-response evaluation grid can have a different number of points.
-        Default (or None) is 100.
+        Default (or None) is 100. The requested count is stored at initialization.
+        The corresponding dose values for all three grids are fitted during training.
 
     ct_grid_nn : Integer (or None), optional
         Number of quantile points for the positive part of the continuous treatment, used for
         nearest-neighbour matching. A zero point is added, giving one additional grid entry.
+        Positive quantiles keep their original precision if six-decimal rounding would place
+        them in the zero cell. This applies to all three fitted dose grids.
         Positive Python integers are used; other inputs use 10.
         Default (or None) is 10.
 
@@ -605,6 +631,10 @@ class ModifiedCausalForest:
     fs_yes : Boolean (or None), optional
         If True, select features before building the causal forest using auxiliary random forests.
         With train(), their targets are the treatment and the outcome in 'var_y_tree_name'.
+        For a continuous treatment, classify the fitted nearest-neighbour dose cells ('ct_grid_nn').
+        On the recoded dose scale, values up to the zero tolerance have their own class.
+        Larger doses enter their nearest positive grid cell.
+        Treatment importance measures how well features predict membership in these cells.
         With train_iv(), selection uses the first-stage problem: the outcome target is the
         treatment in 'var_d_name', and the treatment target is the instrument in 'var_iv_name'.
         The selected features are used for both the first-stage and reduced-form forests.
@@ -612,8 +642,8 @@ class ModifiedCausalForest:
         Measure importance by the loss in test-sample prediction score after
         permuting a feature; dummy columns of unordered features move together.
         Regression uses R2. Classification uses negative MSE between class
-        indicators and predicted probabilities if fs_mse_for_classifier is
-        True, and accuracy otherwise.
+        indicators and predicted probabilities by default. Set 'fs_mse_for_classifier=False'
+        to use classification accuracy.
         Apply fs_rel_vi_threshold_y and fs_rel_vi_threshold_d according to
         fs_rel_vi_keep_if. The default 'y_or_d_relevant' removes a feature
         only if its importance is at or below the respective threshold for
@@ -623,7 +653,8 @@ class ModifiedCausalForest:
         as are variables defining GATE groups or used for BGATE balancing.
         Remove at most one feature per iteration and refit before considering
         another removal. Stop when no feature qualifies or at most two
-        original features remain.
+        original features remain. With shap_training=True and output enabled, report the
+        first outcome model's grouped contributions before applying these removal rules.
         Default (or None) is False.
 
     fs_rel_vi_threshold_y : Integer or float (or None), optional
@@ -653,12 +684,12 @@ class ModifiedCausalForest:
 
     fs_mse_for_classifier : Boolean (or None), optional
         Score used for classifiers during feature selection.
-        If True, use negative mean squared error between one-hot class indicators and predicted
+        If True or None, use negative mean squared error between one-hot labels and predicted
         class probabilities, averaged over observations and classes.
         Include all classes found in training or test data. A class absent from training has
         predicted probability zero; its test observations still contribute their squared error.
-        If False or None, use classification accuracy. Regression models use R2.
-        Default is True.
+        False selects classification accuracy. Regression models use R2.
+        The default is None, which selects the same probability score as True.
 
     fs_other_sample : Boolean (or None), optional
         True : Random sample from training data used. These observations will not be used for the
@@ -749,7 +780,7 @@ class ModifiedCausalForest:
         Numeric values are converted with int(round(value)); the result must be 0, 1 or 2.
         Other rounded values raise TypeError. Halfway values round to the nearest even integer.
         '_int_with_output' set to False disables standard text output.
-        At initialization, the default (or None) is 2. None is not allowed in 'new_keywords'.
+        The default is 2. Passing None at initialization or in 'new_keywords' selects 2.
 
     gen_panel_data : Boolean (or None), optional
         If True, treat observations as clustered using ``'var_cluster_name'``, which is required.
@@ -776,7 +807,8 @@ class ModifiedCausalForest:
         'gen_tv_specification' controls the regressor design; 'gen_tv_cv_k' controls ridge CV folds.
         Treatment versions require discrete treatments and are incompatible with sampling weights
         ('gen_weighted') and cluster-robust inference ('p_cluster_std', including 'gen_panel_data').
-        Initialization raises ValueError for these combinations, as it does for 'p_qiate' or 'p_ba'.
+        QIATEs are also unavailable. Enable 'p_ba' to add bias adjustment to version estimation.
+        Direct version covariates and version scores retain their configured OLS or ridge fit.
         Default (or None) is 'ridge'.
     
     gen_tv_addscores : Boolean (or None), optional
@@ -806,7 +838,8 @@ class ModifiedCausalForest:
         Minimum observations per treatment version, within its main treatment, for version
         regression. Counts use the current effect calculation's forest weights and include only
         observations whose weight exceeds the numerical zero tolerance.
-        Below this threshold, retain the main-treatment weights for the version's potential outcome.
+        Below this threshold, use the pooled main-treatment estimate for that version.
+        With 'p_ba=True', this fallback includes ordinary main-treatment bias adjustment.
         Must be a positive Python integer.
         Default (or None) is 10.
 
@@ -879,7 +912,8 @@ class ModifiedCausalForest:
         Automatic method selection is used only when ``'lc_estimator'`` is 'automatic'.
         If ``'lc_cs_cv'`` is True, cross-fitting is used with the fold count controlled by
         ``'lc_cs_cv_k'``. Otherwise, the centering models are fitted on a separate sample with
-        share ``'lc_cs_share'``.
+        share ``'lc_cs_share'``. With shap_training=True and output enabled, report a grouped
+        explanation of the held-out predictions for each fitted centering target.
         Default (or None) is True.
 
     lc_estimator : String (or None), optional
@@ -959,8 +993,7 @@ class ModifiedCausalForest:
         Discretization is controlled by 'p_max_cats_z_vars'; smoothed evaluation points are
         controlled by 'p_gates_smooth_no_evalu_points'.
         At initialization, None or values < 2 select 50; other numeric values are rounded.
-        Updates via new_keywords are rounded and must be between 2 and 100000 inclusive;
-        None is not allowed.
+        Numeric updates via new_keywords are rounded and must be between 2 and 100000 inclusive.
         Default (or None) is 50.
 
     p_gates_smooth : Boolean (or None), optional
@@ -974,8 +1007,7 @@ class ModifiedCausalForest:
     p_gates_smooth_bandwidth : Float (or None), optional
         Multiplier for the rule-of-thumb bandwidth used to smooth GATE, BGATE and CBGATE estimates
         over continuous features when 'p_gates_smooth' is True. Larger values increase smoothing.
-        At initialization, None or values <= 0 select 1. Updates via new_keywords require a
-        positive numeric value; None is not allowed.
+        At initialization, None or values <= 0 select 1. Numeric updates must be positive.
         Default (or None) is 1.
 
     p_gates_smooth_no_evalu_points : Integer or float (or None), optional
@@ -985,8 +1017,7 @@ class ModifiedCausalForest:
         Otherwise, sample quantiles at equally spaced probabilities from 0.01 to 0.99 are used.
         Duplicate quantile values are removed, so the resulting number of points can be smaller.
         At initialization, None or values < 2 select 50; other numeric values are rounded.
-        Updates via new_keywords are rounded and must be between 2 and 100000 inclusive;
-        None is not allowed.
+        Numeric updates via new_keywords are rounded and must be between 2 and 100000 inclusive.
         Default (or None) is 50.
 
     p_gatet : Boolean (or None), optional
@@ -1028,8 +1059,8 @@ class ModifiedCausalForest:
         A smaller base sample is drawn without replacement using a fixed random seed. The same
         base sample is reused across all m evaluation points, giving m times its size in
         reference rows. The minimum of 50 can override the requested sampling fraction.
-        Updates via new_keywords require 0 < value <= 1; None is not allowed.
-        Default is None.
+        Numeric updates via new_keywords require 0 < value <= 1. Passing None restores the
+        automatic prediction-sample rule described above.
 
     p_max_cats_z_vars : Integer or float (or None), optional
         Maximum number of groups for discretizing features specified in 'var_z_name_cont'.
@@ -1038,7 +1069,9 @@ class ModifiedCausalForest:
         Explicit values >= 1 are rounded to the nearest integer.
         Features with at most this many distinct training values retain their original values.
         Otherwise, quantiles of the training data define bins, represented by their training means.
-        Duplicate quantile boundaries can reduce the number of bins.
+        Duplicate quantile boundaries can reduce the number of bins. Prediction uses the fitted
+        bins and means. Values exactly on a boundary enter the lower bin, and values outside the
+        training range enter the nearest occupied boundary bin.
         Updates via new_keywords are not supported.
         Default is None.
 
@@ -1074,14 +1107,18 @@ class ModifiedCausalForest:
 
     p_qiate_m_mqiate : Boolean (or None), optional
         Estimate QIATE(q) - QIATE(0.5) for each requested quantile q when ``'p_qiate'`` is True.
-        The reference at q = 0.5 is computed separately, including when the quantile grid does
-        not contain 0.5. Standard errors of the differences follow ``'p_qiate_se'``.
+        Reuse the median weights if the grid contains 0.5. Otherwise, estimate the reference at
+        0.5 once. Standard errors of the differences follow ``'p_qiate_se'``.
+        The median contrast uses uncapped weights and can differ from subtracting the reported
+        levels when ``'p_max_weight_share'`` caps their weights.
         Default (or None) is False.
 
     p_qiate_m_opp : Boolean (or None), optional
         Estimate QIATE(q) - QIATE(1 - q) on the full grid selected by ``'p_qiate_no_of_quantiles'``.
         Each quantile is paired with its reflected level 1 - q, including quantiles above 0.5.
         Used when ``'p_qiate'`` is True. Standard errors of the differences follow ``'p_qiate_se'``.
+        The reflected-quantile contrast also uses uncapped weights and can differ from subtracting
+        the two reported levels when their weights are capped.
         Default (or None) is False.
 
     p_qiate_no_of_quantiles : Integer (or None), optional
@@ -1095,22 +1132,25 @@ class ModifiedCausalForest:
         If True, aggregate forest weights using an Epanechnikov kernel centered at the requested
         quantile of fractional IATE ranks. Ranking is specific to each treatment comparison and
         outcome and incorporates ``'p_qiate_bias_adjust'`` when enabled.
-        If False, use the prediction observation whose rank is closest to that quantile. If
-        smoothing leaves no kernel weight above the numerical tolerance, use the same fallback.
+        Equal IATE estimates share their average fractional rank. If smoothing is disabled or no
+        kernel weight exceeds the numerical tolerance, use all observations at the closest rank.
+        Choose the lower rank when two distinct ranks are equally close.
         Default (or None) is True.
 
     p_qiate_smooth_bandwidth : Integer or float (or None), optional
         Multiplier for the rule-of-thumb bandwidth used when ``'p_qiate_smooth'`` is True.
         The base bandwidth uses fractional IATE ranks for the first treatment comparison and
         first outcome; the resulting bandwidth is shared across all comparisons and outcomes.
-        At initialization, None or nonpositive values use 1. Updates through ``'new_keywords'``
-        require a positive numeric value.
+        At initialization, None or nonpositive values use 1. Numeric updates must be positive.
         Default (or None) is 1.
 
     p_qiate_bias_adjust : Boolean (or None), optional
         Adjust the IATE ranks used to construct QIATE weights using normal quantiles and IATE
-        standard errors. The original IATE estimates are located in the distribution of corrected
-        values to determine the adjusted ranks.
+        standard errors. Subtract each standard error times the standard normal quantile at the
+        original fractional rank. Rank each original IATE in the corrected distribution by the
+        proportion strictly below it plus half the proportion equal to it. Positions outside
+        the corrected range are 0 or 1. With zero standard errors the original ranks are recovered.
+        The adjustment requires a finite, nonnegative IATE standard error for every observation.
         At initialization, True also enables 'p_iate_se'. Missing variances needed for ranking are
         computed separately, including in the additional round and after disabling reported IATE
         standard errors through 'new_keywords'.
@@ -1126,10 +1166,19 @@ class ModifiedCausalForest:
                   obtain LGATEs, LBGATEs, LATEs, etc. This estimator 
                   is internally consistent.
                   
-        `global` : LATEs will be directly computed as the ratio of
-                   reduced form and first–stage predictions. This estimator
-                   estimator is not necessarily internally consistent.
-            
+        `global` : For each reference population, pool the reduced-form and first-stage
+                   effects across forest chunks and the requested estimation rounds, then
+                   divide the reduced-form effect by the first-stage effect. The ratio uses
+                   the reported stage estimates, including their weight caps and any bias
+                   adjustment. Prediction raises an error if a requested reference population
+                   has a nonfinite or numerically zero pooled first stage.
+
+        Global LATE inference conditions on the fitted forest weights, fitted nuisance models
+        and prediction sample. It combines first-stage and reduced-form contributions by donor,
+        or by cluster when p_cluster_std is True. The analytic standard error uses a sandwich
+        variance. With p_se_boot_ate, the multiplier bootstrap resamples the joint linearised
+        contributions. Both methods require a sufficiently strong pooled first stage.
+
         Group effects are computed only when 'local' is selected. Requested LIATEs are
         available with either selection and always use local first-stage scaling.
 
@@ -1141,15 +1190,19 @@ class ModifiedCausalForest:
         Confidence level for pointwise, two-sided confidence intervals in effect plots and
         exported plot data. Bounds use a normal critical value and the estimated standard errors.
         At initialization, accept 0.5 < value < 0.99999999; None or other numeric values use 0.95.
-        In ``'new_keywords'``, a numeric value with 0 < value <= 0.9999999999 is required;
-        invalid updates raise an error.
-        Default (or None) at initialization is 0.95.
+        Numeric updates via 'new_keywords' must satisfy 0 < value <= 0.9999999999.
+        Passing None at initialization or in 'new_keywords' selects 0.95.
 
     p_cond_var : Boolean (or None), optional
         Select the analytic variance estimator used when standard errors are requested.
         True uses outcome means and variances conditional on the estimation weights. The smoother
         is selected by 'p_knn'. False bases the variance estimate on weighted outcomes directly.
+        For direct differences of normalized means, smooth the joint linearized contributions,
+        ordered by the difference weights, instead of smoothing outcomes.
+        For clustered analytic SEs, smooth summed cluster contributions, ordered by cluster
+        weight totals. Clusters with cancelling weights retain their contributions.
         Bootstrap and regression-residual variance calculations bypass this choice.
+        The global LATE also uses its joint donor or cluster scores for either value.
         Default (or None) is True.
 
     p_knn : Boolean (or None), optional
@@ -1165,7 +1218,7 @@ class ModifiedCausalForest:
         Used in analytic variance estimation when 'p_cond_var' and 'p_knn' are True.
         The minimum is applied after capping the window from 'p_knn_const' at half the available
         observations. If the resulting window reaches the sample size, all observations are used.
-        At initialization, None or values <= 0 select 10. Updates in new_keywords must round to > 0.
+        At initialization, None or values <= 0 select 10. Numeric updates must round to > 0.
         Default (or None) is 10.
 
     p_nw_kern : Integer or float (or None), optional
@@ -1175,15 +1228,14 @@ class ModifiedCausalForest:
         2 : Gaussian (normal) kernel.
         The selected kernel also determines the rule-of-thumb bandwidth, scaled by 'p_nw_bandw'.
         At initialization, a numeric value of 2 selects the Gaussian kernel; other numeric values
-        select 1. Updates via 'new_keywords' round numeric values and require a result of 1 or 2;
-        other rounded values raise TypeError. None is not allowed in 'new_keywords'.
+        select 1. Numeric updates via 'new_keywords' must round to 1 or 2.
         Default (or None) is 1.
 
     p_nw_bandw : Float (or None), optional
         Positive multiplier of the rule-of-thumb bandwidth for Nadaraya-Watson smoothing.
         Used in analytic variance estimation when 'p_cond_var' is True and 'p_knn' is False.
         Values above 1 increase smoothing; values between 0 and 1 reduce smoothing.
-        At initialization, None or values <= 0 select 1. Updates in new_keywords require values > 0.
+        At initialization, None or values <= 0 select 1. Numeric updates must be positive.
         Default (or None) is 1.
 
     p_max_weight_share : Float (or None), optional
@@ -1198,17 +1250,24 @@ class ModifiedCausalForest:
 
     p_cluster_std : Boolean (or None), optional
         Clustered standard errors. Always True if ``'gen_panel_data'`` is True.
+        For discrete treatment contrasts, a cluster that contributes to both arms is treated as
+        one sampling unit. Analytic inference combines the two arms' contributions within each
+        cluster. Bootstrap inference draws the same clusters for both arms in each replication.
+        For the global LATE, the same cluster is matched across instrument arms, stages, chunks
+        and estimation rounds. Other effects combine chunks assuming independence. For those
+        effects a single training chunk retains covariance when clusters would span chunks.
         Default (or None) is False.
 
     p_se_boot_ate : Integer, float or Boolean (or None), optional
-        Number of bootstrap replications for ATE standard errors.
+        Number of bootstrap replications for ATE standard errors. For the global LATE, each
+        replication draws one independent random sign per donor or cluster for both stages.
         At initialization, True or 0 < value < 49 selects 199 replications. Values >= 49 are
         rounded to the nearest integer; False or values <= 0 disable bootstrapping.
         None selects 199 replications when clustered standard errors are enabled; otherwise False.
         If 'p_ate_no_se_only' is True at initialization, bootstrapping is disabled.
         With new_keywords, True selects 99 replications and False disables bootstrapping.
         Numeric values must exceed 5 and are rounded; other numeric values raise ValueError.
-        None is not allowed in new_keywords. Default is None at initialization.
+        Passing None in new_keywords restores the cluster-dependent default.
 
     p_se_boot_gate : Integer, float or Boolean (or None), optional
         Number of bootstrap replications for GATE standard errors.
@@ -1253,38 +1312,29 @@ class ModifiedCausalForest:
         Default (or None) is False.
 
     p_ba : Boolean (or None), optional
-        If True, use bias adjustment. It cannot be combined with continuous treatments, treatment
-        versions, clustered standard errors (including 'gen_panel_data'), sampling weights or QIATE
-        estimation. These combinations raise ValueError during initialization.
+        Enable bias adjustment for discrete treatments, including treatment versions.
+        Bias adjustment is off by default (also for None). Setting 'p_ba=True' alone uses
+        propensity and prognostic scores. Set 'p_ba_use_x=True' to include covariates directly.
+        Continuous treatments, clustered or panel inference, sampling weights and QIATEs are
+        unsupported. With versions, the adjustment preserves the fitted version-regression
+        moments and uses the remaining variation in the BA covariates or scores. Their slopes
+        follow 'gen_tv_specification'. The original forest weights determine version support.
+        'p_ba_ridge' controls only the added adjustment. Its ridge multiplier is calibrated
+        per main treatment. Single-version arms and locally undersized versions use ordinary
+        main-treatment bias adjustment at the same target. Combined IATEs use the CPU.
         When enabled, at least one of 'p_ba_use_prop_score', 'p_ba_use_prog_score' or 'p_ba_use_x'
         must also be enabled. Disabling all three raises ValueError during initialization.
         Prediction updates must retain at least one source unless they also disable 'p_ba'.
-        Default (or None) is False.
-
-    p_ba_adj_method : String (or None), optional
-        Type of adjustment method used. Possible methods are ``'zeros'``,
-        ``'train_obs'``, ``'weighted_train_obs'``.
-        Default (or None) is ``'train_obs'``.
-    
-        This defines how to evaluate the estimated regressions in the adjustment procedures:
-    
-        ``'zeros'`` : The values of the (centered) covariates are set to zero.
-    
-        ``'train_obs'`` : Evaluate at the empirical distribution of the centered regressors in
-        the regular round's full outcome sample (used to fill the trees), pooling treatments.
-        This reference is computed before forest chunking and reused in the additional round.
-        The adjustment regression is linear, so averaging over these centered regressors has
-        the same target as 'zeros', apart from numerical rounding.
-    
-        ``'weighted_train_obs'`` : Evaluate on the outcome-sample observations represented by the
-        forest weights in the current forest chunk and estimation round. Weight their regressors
-        by the forest weights across treatments. This makes the evaluation distribution local while
-        removing treatment-control differences in the regressor distribution within leaves.
+        Adjustment regressions use transformed prediction covariates for IATEs and target-weighted
+        means of those transformed covariates for ATEs, GATEs, and allocation values. Aggregate
+        effects are adjusted after aggregating their original forest weights. Retained score
+        models, column definitions, and scaling are shared by estimation and prediction data.
 
     p_ba_use_prop_score : Boolean (or None), optional
-        If True, propensity score is used as regressor. Propensity is estimated with random forest
-        classifier of scikit-learn.
-        Default is True.
+        Use propensity scores as regressors in the bias adjustment. A random forest classifier
+        estimates the treatment probabilities. The first treatment's probability is omitted
+        because the probabilities sum to one.
+        Default (or None) is True.
 
     p_ba_use_prog_score : Boolean (or None), optional
         If True, estimate one prognostic score per treatment arm using the outcome specified by
@@ -1295,6 +1345,9 @@ class ModifiedCausalForest:
 
     p_ba_estimator : String (or None), optional
         Regression estimator for the prognostic scores, used if ``'p_ba_use_prog_score'`` is True.
+        Also used for the construction-sample outcome predictors needed by 'p_ba_se_method=residual'
+        when matching prognostic predictions are unavailable. For combined version inference,
+        residual predictors for a versioned arm use its observed main-treatment/version cells.
         If the outcome has fewer than 10 distinct values in the sample used to fit the scores,
         a random forest classifier is used instead, regardless of this setting.
         Possible choices are scikit-learn's regression methods 'RandomForest', 'RandomForestNminl5',
@@ -1308,8 +1361,10 @@ class ModifiedCausalForest:
         Default (or None) is 'RandomForest'.
 
     p_ba_cv_k : Integer or float (or None), optional
-        Number of folds for ridge-penalty selection and automatic prognostic regression selection
-        in bias adjustment. Automatic prognostic selection caps the count at the number of
+        Number of folds for construction-sample ridge calibration and automatic prognostic
+        regression selection in bias adjustment. Ridge calibration caps the fold count at the
+        available calibration observations per treatment. No penalty CV is run during prediction.
+        Automatic prognostic selection caps the count at the number of
         score-training observations in each treatment group; a single observation uses its outcome
         as the predicted mean. Classifier-based prognostic scores do not use cross-validation.
         Numeric values are rounded to the nearest integer. None or values rounding to fewer than
@@ -1318,22 +1373,92 @@ class ModifiedCausalForest:
 
     p_ba_use_x : Boolean (or None), optional
         If True, use variables specified in 'var_x_name_ba' as regressors.
+        Its default 'all' (or None) selects all forest covariates surviving screening and selection.
         Enabling this through 'new_keywords' requires covariates prepared during training with
         this option enabled. Otherwise, bias-adjustment prediction raises ValueError.
         Default (or None) is False.
 
     p_ba_ridge : Boolean (or None), optional
         If True, use weighted ridge regression for bias adjustment; otherwise use weighted OLS.
-        Ridge selects its penalty by cross-validation using the first outcome in the resolved
-        'var_y_name' list. With local centering, its centered values are used.
-        Selection is repeated for each set of forest weights being adjusted. The resulting
-        adjusted weights are shared across all outcomes. The intercept is not penalized.
+        Ridge calibrates one relative penalty per treatment and estimation round using only
+        the construction sample and the first outcome in the resolved 'var_y_name' list.
+        With local centring, its centred values are used. An internal calibration subset contains
+        25% per treatment, capped at 500 observations per treatment; auxiliary score models use
+        the remaining construction observations. The causal forest and production score models
+        still use the full construction sample. Calibration uses ordinary ridge CV as an
+        approximation to local tuning; it does not reproduce local forest weights.
+        Each final penalty is the stored multiplier times the mean local weighted variance of
+        the varying adjustment columns, with fitting weights normalised to sum to one.
+        The final outcome sample is not used to select the penalty. The adjusted weights are
+        shared across all outcomes, and the intercept is not penalised. Fewer than four
+        calibration observations in a treatment trigger a warning and the fixed multiplier 0.001.
+        Retrain with this option enabled before requesting ridge prediction from an older object
+        or an object trained with OLS adjustment. Feature selection must not use final outcomes:
+        use 'fs_other_sample=True' or disable feature selection.
         Default (or None) is True.
+
+    p_ba_se_method : String (or None), optional
+        Select the analytic standard-error method for bias-adjusted estimates.
+        'weight' (default) applies the MCF weight-based variance calculation to the final
+        adjusted donor weights. 'p_cond_var' and its smoothing options apply. With versions,
+        contrasts account for donor overlap. This method uses the fitted forest and scores.
+        'residual' estimates conditional outcome-noise variance using the final contrast weights
+        and outcome residuals. Auxiliary outcome predictors are fitted on the construction sample
+        by treatment, or by observed treatment/version cell, when analytic inference is requested.
+        Suitable prognostic predictions are reused. With local centring, the residuals use the
+        original outcomes and matching original-outcome predictions. No per-IATE model is fitted.
+        Explicit bootstrap settings take precedence for the corresponding effect.
+        Request 'residual' at training if its auxiliary residuals will be needed later.
+        For main-treatment residual inference after a version fit, train a main-treatment model.
+        Values are case-insensitive. None selects 'weight', including in 'new_keywords'.
 
     p_ba_pos_weights_only : Boolean (or None), optional
         If True, bias adjustment constrains weights to be nonnegative; zero weights are allowed.
-        Only relevant if ``'p_ba'`` is True.
+        With treatment versions, leave this False to preserve signed version-regression weights.
         Default (or None) is False.
+
+    shap_training : Boolean (or None), optional
+        Request grouped Shapley contributions during train() or train_iv(). Set this before
+        training and enable output. Each diagnostic runs only when its model is fitted.
+        Feature selection (fs_yes) explains the first outcome fit before backward removal,
+        local centering (lc_yes) explains each fitted outcome mean, and common support
+        (cs_type > 0) explains each treatment probability before trimming. In IV training,
+        common support uses the instrument and local centering can report both stages.
+        Explanations use held-out predictions and reference rows from the corresponding fit.
+        The TXT and PDF report mean absolute contributions in outcome units for regressions
+        and percentage points for probabilities. CSVs contain signed contributions and
+        observation identifiers. Probability CSVs use the 0 to 1 scale. For each row,
+        adding signed contributions to its reference recovers its fitted prediction.
+        Default (or None) is False.
+
+    shap_groups : Mapping (or None), optional
+        Group definitions shared by training and IATE/LIATE analysis. Each key supplies a table
+        label and each value an original covariate name or a sequence of names. For example,
+        {'Work history': ('months_out_of_work', 'work_experience')} gives one joint contribution
+        if these variables enter the fit. Groups must be disjoint. The default None explains
+        each original covariate separately, as for any covariate omitted from a mapping.
+        Each covariate moves with its dummy columns and fitted recodings. Each fitted model
+        explains the group members it uses, omits empty groups and lists absent covariates.
+
+    shap_max_obs : Integer (or None), optional
+        Maximum held-out observations sampled without replacement for each SHAP diagnostic.
+        Cross-fitted training models share one cap across folds. The table averages absolute
+        contributions over the sampled observations. A larger cap describes more observations
+        and requires more predictions. Supply a positive integer. Default (or None) is 200.
+
+    shap_background_size : Integer (or None), optional
+        Number of training rows sampled without replacement for each model's reference
+        distribution, up to its training sample size. Their mean fitted prediction supplies
+        the reference. As groups are introduced, unrevealed covariates take their values
+        jointly from a reference row. More rows average over more reference values and
+        increase prediction work. Supply a positive integer. Default (or None) is 16.
+
+    shap_permutations : Integer (or None), optional
+        Number of random orders for introducing the covariate groups. A group's contribution
+        averages the prediction change when its covariates are introduced. Larger values
+        reduce Monte Carlo variation and increase prediction work. Sampling uses a fixed
+        seed, and each complete pair uses an order and its reverse. Supply a positive integer.
+        Default (or None) is 16.
 
     post_est_stats : Boolean (or None), optional
         Enable the descriptive IATE analyses performed by :meth:`~ModifiedCausalForest.analyse`.
@@ -1361,8 +1486,7 @@ class ModifiedCausalForest:
         For discrete treatments, correlations between effects and with potential outcomes are
         not filtered. Requires 'post_bin_corr_yes' to be True. A value of 0.1 means 10%.
         At initialization, values in [0, 1] are accepted; None or values outside this range use 0.1.
-        Numeric updates via new_keywords require 0 < value <= 1; zero is rejected.
-        None is not allowed in new_keywords. Default is 0.1 at initialization.
+        Numeric updates via new_keywords require 0 < value <= 1. Passing None restores 0.1.
 
     post_kmeans_yes : Boolean (or None), optional
         Use k-means clustering in :meth:`~ModifiedCausalForest.analyse` to group observations by
@@ -1388,14 +1512,16 @@ class ModifiedCausalForest:
         None selects an automatic grid based on prediction sample size n: c = 5 if n < 10000,
         c = 10 if n > 100000, and c = 5 + round(n / 20000) otherwise.
         The grid is [c-2, c-1, c, c+1, c+2] if c < 7, or [c-4, c-2, c, c+2, c+4] otherwise.
-        Scalars, lists and tuples have the same meaning in new_keywords for predict(), predict_iv()
-        and analyse(). None is not allowed in new_keywords. Default is None at initialization.
+        The same choices apply in 'new_keywords'. Passing None to predict() or predict_iv()
+        restores the automatic grid. In analyse(), the grid uses the prediction sample size
+        recorded with the supplied results. For older results, it uses the row count of their
+        IATE DataFrame.
 
     post_kmeans_max_tries : Integer or float (or None), optional
         Maximum number of iterations per k-means initialization.
         At initialization, numeric values are truncated to an integer, with a minimum of 10.
         Numeric updates via new_keywords are rounded and must be between 1 and 10000 inclusive;
-        values outside this range raise ValueError. None is not allowed in new_keywords.
+        values outside this range raise ValueError.
         Default (or None) is 1000.
 
     post_kmeans_replications : Integer or float (or None), optional
@@ -1403,7 +1529,7 @@ class ModifiedCausalForest:
         At initialization, None or negative values select 10 runs. Nonnegative values are rounded
         to the nearest integer, with a minimum of 1.
         Numeric updates via new_keywords are rounded and must be between 1 and 1000 inclusive;
-        values outside this range raise ValueError. None is not allowed in new_keywords.
+        values outside this range raise ValueError.
         Default (or None) is 10.
 
     post_kmeans_min_size_share : Float (or None), optional
@@ -1412,7 +1538,7 @@ class ModifiedCausalForest:
         updating centroids after each merge. This may reduce the final number of clusters.
         A candidate with fewer than two clusters is excluded from silhouette-based selection.
         At initialization, 0 < value < 33 is accepted; None or values outside this range use 1.
-        Numeric updates via new_keywords require 0 < value <= 33. None is not allowed.
+        Numeric updates via new_keywords require 0 < value <= 33.
         Default (or None) is 1 (%).
 
     post_random_forest_vi : Boolean (or None), optional
@@ -1423,6 +1549,20 @@ class ModifiedCausalForest:
         Unordered features are shuffled jointly with their dummy variables.
         These statistics describe associations with estimated effects.
         Default (or None) is True.
+
+    post_shap : Boolean (or None), optional
+        After predict() or predict_iv(), request grouped SHAP in analyse() for one estimated
+        IATE or LIATE contrast. Enable post_est_stats and post_random_forest_vi and supply
+        the returned IATE data with output enabled. SHAP explains held-out predictions of
+        the auxiliary forest used for permutation importance. The TXT and PDF give mean
+        absolute contributions in outcome units. A CSV records the reference, prediction
+        and signed contributions for each explained row. Default (or None) is False.
+
+    post_shap_effect : String (or None), optional
+        Select the IATE or LIATE column to explain when post_shap=True. Supply the effect
+        column name from the returned iate_data_df. Matching ignores case. Default None
+        selects the first comparison used in the auxiliary-forest analysis. For continuous
+        treatment an explicit effect name can select an additional fitted dose comparison.
 
     post_plots : Boolean (or None), optional
         Save figures from :meth:`~ModifiedCausalForest.analyse`, including sorted effects,
@@ -1436,8 +1576,9 @@ class ModifiedCausalForest:
         Fit regression trees in :meth:`~ModifiedCausalForest.analyse` to describe selected IATEs.
         Trees have maximum depths 2, 3, 4 and 5; they may be shallower.
         For each depth, the standard tree is fitted on a construction subsample. The honest variant
-        keeps its splits and updates terminal-leaf predictions using a separate filling subsample.
-        Leaves without filling observations retain their original predictions.
+        keeps its splits and estimates node means from a separate filling subsample. An empty
+        leaf reports zero filling observations and uses the mean of the nearest ancestor
+        containing filling observations.
         Both variants report R-squared on the same separate 25% test sample.
         Default (or None) is True.
 
@@ -1449,12 +1590,20 @@ class ModifiedCausalForest:
         Default (or None) is 1. Negative values passed to the constructor also use 1.
 
     _int_cuda : Boolean (or None), optional
-        Request experimental CUDA acceleration for supported computations, including matching and
-        IATE estimation. Requires importable PyTorch with CUDA available; otherwise a warning is
-        issued and CUDA is disabled.
-        The IATE GPU path additionally requires '_int_low_memory_predict' and 'p_ba' to be False
-        and the selected IATE worker count to be below 16. Otherwise, IATEs use the CPU.
+        Request experimental CUDA acceleration for eligible matching and IATE calculations.
+        If PyTorch or CUDA is unavailable, a warning is issued and estimation uses the CPU.
+        Both full-weight and low-memory prediction support CUDA for eligible IATEs, including
+        ordinary bias-adjusted IATEs. Joint version and BA estimation uses the CPU for IATEs.
+        In low-memory mode, prediction weights are computed one chunk at a
+        time. The GPUs share the prediction rows of each chunk. Discrete IATEs use the CPU when
+        clustered standard errors are requested and the outcome sample contains repeated cluster
+        IDs.
         Default (or None) is False.
+
+    _int_cuda_devices : Integer (or None), optional
+        Maximum number of GPUs to use when '_int_cuda' is True. None (default) allows all
+        CUDA devices visible to PyTorch. A positive integer limits the number used to the
+        smaller of the requested and available counts. Use 1 to select the current CUDA device.
 
     _int_descriptive_stats : Boolean (or None), optional
         Print descriptive stats if ``'_int_with_output'`` is True.
@@ -1492,7 +1641,9 @@ class ModifiedCausalForest:
         Optional quantile discretization of ordered covariates. None or values below 1 disable it;
         other numeric values are rounded to a target number g of bins before training.
         A covariate is discretized only if it has more than g + 2 distinct training values.
-        Duplicate quantile boundaries can reduce the number of bins. Each bin is represented by
+        Duplicate quantile boundaries can reduce the number of bins. Prediction uses the fitted
+        bins and means. Values exactly on a boundary enter the lower bin, and values outside the
+        training range enter the nearest occupied boundary bin. Each bin is represented by
         its training mean. Prediction reuses the training bins and means; values outside the
         training range use the corresponding outer bin.
         Default is None.
@@ -1523,14 +1674,12 @@ class ModifiedCausalForest:
         Internal variable, change default only if you know what you do.
 
     _int_low_memory_predict : Boolean (or None), optional
-        If True, the memory footprint of the prediction step
-        will be drastically reduced (and computational speed significantly increased) by not keeping
-        the full weight matrix. This will allow for deeper forests and more prediction data points
-        that can reasonably be used when training data is very large. Therefore, the defaults for
-        _int_max_obs_prediction and cf_chunks_maxsize are larger when ``'_int_low_memory_predict'``
-        is True. As of now, this option is incompatible with instrumental variable estimation and
-        the estimation of QIATEs. ``'p_iate_m_ate'`` must also be set to False
-        if ``'_int_low_memory_predict'`` is True.
+        Compute prediction weights in chunks to reduce peak memory. This permits larger
+        prediction samples and deeper forests. The defaults for '_int_max_obs_prediction' and
+        'cf_chunks_maxsize' are larger in this mode. With eligible CUDA IATEs, the next weight
+        chunk is processed once the current chunk's effects have been collected.
+        IV, QIATEs and IATE-minus-ATE require full weights. Set 'p_iate_m_ate=False' for
+        low-memory prediction.
         Default is True.
         Internal variable, change default only if you know what you do.
 
@@ -1540,6 +1689,7 @@ class ModifiedCausalForest:
         None selects 1000 if n_training <= 10000, else max(1000 - sqrt(n_training - 10000), 10).
         n_training is the training sample size after applying '_int_max_obs_training'.
         Explicit finite values >= 1 are retained, including values below 10 or above 1000.
+        A small chunk bounds host weight storage but can leave GPUs with few prediction rows.
         Values in [0.1, 1) also select automatic sizing. With low-memory prediction enabled,
         nonnumeric inputs and values below 0.1 raise ValueError.
         Default is None. Internal variable, change default only if you know what you do.
@@ -1574,8 +1724,12 @@ class ModifiedCausalForest:
         Otherwise, None selects 'ray'.
         This sample size accounts for data reserved for feature selection,
         common support and local centering.
-        On Windows, explicitly selecting 'joblib' raises ValueError during
-        initialization if the initial worker count exceeds 63.
+        On Intel Macs, use Joblib and the conda-forge installation in the README.
+        On Python 3.14 platforms with a Ray wheel, install the optional backend with
+        ``python -m pip install "mcf[ray]==0.12.0"``. Select ``_int_mp_backend='ray'``
+        to request it explicitly. On Python 3.15, use Joblib for multiprocessing.
+        Ray 2.61.0 has no CPython 3.15 wheel.
+        On Windows, use at most 60 workers when explicitly selecting 'joblib'.
         Internal variable, change default only if you know what you do.
 
     _int_mp_batches : Integer, float or string (or None), optional
@@ -1607,14 +1761,13 @@ class ModifiedCausalForest:
         Base directory for temporary files used by the 'joblib' backend.
         Only relevant if _int_mp_use_old_ray is False.
         Strings are converted to Path objects; Path objects are kept.
-        None and other input types use Path.cwd() / 'joblibtemp' at
-        initialization.
+        Omission, None and other input types use Path.cwd() / 'joblibtemp'
+        in the working directory at instance creation.
         Each executor creates a unique subdirectory beneath this directory
         and attempts to remove that subdirectory at shutdown.
         The base directory is removed only if the executor created it and
         it is empty. A directory that already existed is retained.
         Cleanup failures issue warnings and may leave temporary files.
-        Default is Path.cwd() / 'joblibtemp', evaluated at module import.
         Internal variable, change default only if you know what you do.
 
     _int_mp_ray_del : String, tuple or list of strings (or None), optional
@@ -1821,10 +1974,9 @@ class ModifiedCausalForest:
         Internal variable, change default only if you know what you do.
 
     _int_del_forest : Boolean (or None), optional
-        Delete forests from instance. If True, less memory is needed, but
-        the trained instance of the class cannot be reused when calling
-        :meth:`~ModifiedCausalForest.predict` with the same instance again,
-        i.e. the forest has to be retrained when applied again.
+        Release the fitted forests after a successful prediction. The instance must then be
+        retrained for further predictions. The fitted trees stay available until the call
+        succeeds so that a failed prediction can be retried.
         Default (or None) is False.
 
     _int_keep_w0 : Boolean (or None), optional.
@@ -1881,7 +2033,7 @@ class ModifiedCausalForest:
         Parameters used in prediction method.
 
     post_cfg : Instance of PostCfg dataclass
-        Parameters used in analyse method.
+        Analysis options and grouped SHAP settings used in training and analysis.
 
     report : Dictionary
         Provides information for McfOptPolReports to construct reports.
@@ -1915,7 +2067,7 @@ class ModifiedCausalForest:
             var_x_name_balance_test_ord=None, var_x_name_balance_test_unord=None,
             var_x_name_remain_ord=None, var_x_name_remain_unord=None,
             var_x_name_ord=None, var_x_name_unord=None, var_x_name_balance_bgate=None,
-            var_x_name_ba=None, var_x_name_tv=None, var_y_name=None, var_y_tree_name=None,
+            var_x_name_ba='all', var_x_name_tv=None, var_y_name=None, var_y_tree_name=None,
             var_z_name_cont=None, var_z_name_ord=None, var_z_name_unord=None,
             cf_alpha_reg_grid=1, cf_alpha_reg_max=0.15, cf_alpha_reg_min=0.05,
             cf_alpha_reg_type=None,
@@ -1935,7 +2087,7 @@ class ModifiedCausalForest:
             dc_screen_covariates=True,
             fs_rel_vi_threshold_y=0, fs_rel_vi_threshold_d=0, fs_other_sample=True,
             fs_other_sample_share=0.33, fs_yes=False, fs_rel_vi_keep_if='y_or_d_relevant',
-            fs_mse_for_classifier=True,
+            fs_mse_for_classifier=None,
             gen_ate_eff=False, gen_d_type='discrete', gen_gate_eff=False, gen_iate_eff=False,
             gen_mp_parallel=None, gen_qiate_eff=False, gen_outfiletext=None, gen_outpath=None,
             gen_output_type=2, gen_panel_data=False, gen_panel_in_rf=True, gen_weighted=False,
@@ -1948,7 +2100,7 @@ class ModifiedCausalForest:
             lc_cs_cv=True, lc_cs_cv_k=None, lc_cs_share=0.25, lc_estimator='RandomForest',
             lc_yes=True, lc_uncenter_po=True,
             p_ate_no_se_only=False, p_atet=False, p_bgate=False, p_ba=False,
-            p_ba_adj_method='train_obs', p_ba_ridge=True, p_ba_pos_weights_only=False,
+            p_ba_ridge=True, p_ba_pos_weights_only=False, p_ba_se_method='weight',
             p_ba_use_prop_score=True, p_ba_use_prog_score=True, p_ba_use_x=False,
             p_ba_estimator='RandomForest', p_ba_cv_k=None, p_bgate_sample_share=None,
             p_bt_yes=True, p_cbgate=False, p_choice_based_sampling=False, p_choice_based_probs=None,
@@ -1961,19 +2113,23 @@ class ModifiedCausalForest:
             p_qiate_m_opp=False, p_qiate_no_of_quantiles=99, p_qiate_smooth=True,
             p_qiate_smooth_bandwidth=1, p_qiate_bias_adjust=False, p_se_boot_ate=None,
             p_se_boot_gate=None, p_se_boot_iate=None, p_se_boot_qiate=None,
+            shap_training=None, shap_groups=None, shap_max_obs=None,
+            shap_background_size=None, shap_permutations=None,
             post_bin_corr_threshold=0.1, post_bin_corr_yes=True, post_est_stats=True,
             post_kmeans_no_of_groups=None, post_kmeans_max_tries=1_000,
             post_kmeans_min_size_share=None, post_kmeans_replications=10, post_kmeans_single=False,
             post_kmeans_yes=True, post_random_forest_vi=True,
+            post_shap=None, post_shap_effect=None,
             post_relative_to_first_group_only=True, post_plots=True, post_tree=True,
-            _int_cuda=False, _int_del_forest=False, _int_descriptive_stats=True, _int_dpi=500,
+            _int_cuda=False, _int_cuda_devices=None, _int_del_forest=False,
+            _int_descriptive_stats=True, _int_dpi=500,
             _int_fontsize=2, _int_iate_chunk_size=None, _int_keep_w0=False,
             _int_low_memory_predict=True, _int_low_memory_max_chunksize=None,
             _int_max_cats_cont_vars=None, _int_max_save_values=50,  _int_no_filled_plot=20,
             _int_max_obs_training=float('inf'), _int_max_obs_prediction=None,
             _int_max_obs_kmeans=200_000, _int_max_obs_post_rel_graphs=50_000,
             _int_memory_print=False, _int_mp_backend=None, _int_mp_batches='automatic',
-            _int_mp_memmap_min_bytes=4*1024*1024, _int_mp_memmap_dir=Path.cwd() / 'joblibtemp',
+            _int_mp_memmap_min_bytes=4*1024*1024, _int_mp_memmap_dir=None,
             _int_mp_ray_del=('refs',), _int_mp_ray_objstore_multiplier=1, _int_mp_ray_shutdown=None,
             _int_mp_use_old_ray=False, _int_mp_weights_tree_batch=None,
             _int_mp_weights_type=1,
@@ -1981,11 +2137,23 @@ class ModifiedCausalForest:
             _int_replication=False, _int_return_iate_sp=False,
             _int_share_forest_sample=0.5, _int_show_plots=True, _int_verbose=True,
             _int_weight_as_sparse=True, _int_weight_as_sparse_splits=None, _int_with_output=True,
+            **legacy_keywords,
             ):
 
-        self.__version__ = '0.11.0'
+        unknown = legacy_keywords.keys() - SHAP_KEYWORD_ALIASES.keys()
+        if unknown:
+            names = ', '.join(sorted(unknown))
+            raise TypeError(f'Unexpected ModifiedCausalForest keyword(s): {names}')
+        shap_options = resolve_shap_aliases({
+            'shap_training': shap_training, 'shap_groups': shap_groups,
+            'shap_max_obs': shap_max_obs, 'shap_background_size': shap_background_size,
+            'shap_permutations': shap_permutations, **legacy_keywords,
+        })
 
-        self.int_cfg = IntCfg.from_args(cuda=_int_cuda, cython=False,  # Cython turned off for now
+        self.__version__ = __version__
+
+        self.int_cfg = IntCfg.from_args(cuda=_int_cuda, cuda_devices=_int_cuda_devices,
+                                        cython=False,  # Cython turned off for now
                                         del_forest=_int_del_forest,
                                         descriptive_stats=_int_descriptive_stats, dpi=_int_dpi,
                                         fontsize=_int_fontsize,
@@ -2110,11 +2278,12 @@ class ModifiedCausalForest:
                                se_boot_ate=p_se_boot_ate, se_boot_gate=p_se_boot_gate,
                                se_boot_iate=p_se_boot_iate, se_boot_qiate=p_se_boot_qiate,
                                )
-        self.p_ba_cfg = PBiasAdjustmentCfg.from_args(adj_method=p_ba_adj_method,
-                                                     cv_k=p_ba_cv_k, clustering=p_cfg.cluster_std,
+        self.p_ba_cfg = PBiasAdjustmentCfg.from_args(cv_k=p_ba_cv_k,
+                                                     clustering=p_cfg.cluster_std,
                                                      continuous=gen_cfg.d_type == 'continuous',
                                                      estimator=p_ba_estimator,
                                                      ridge=p_ba_ridge,
+                                                     se_method=p_ba_se_method,
                                                      pos_weights_only=p_ba_pos_weights_only,
                                                      qiate=p_cfg.qiate,
                                                      use_prop_score=p_ba_use_prop_score,
@@ -2133,6 +2302,8 @@ class ModifiedCausalForest:
                                           kmeans_single=post_kmeans_single,
                                           kmeans_min_size_share=post_kmeans_min_size_share,
                                           random_forest_vi=post_random_forest_vi,
+                                          shap=post_shap, shap_effect=post_shap_effect,
+                                          **shap_options,
                                           relative_to_first_group_only
                                               =post_relative_to_first_group_only,
                                           plots=post_plots,
@@ -2170,7 +2341,6 @@ class ModifiedCausalForest:
                                              score_type=gen_tv_score_type,
                                              score_version_local=gen_tv_score_version_local,
                                              qiate=p_cfg.qiate,
-                                             p_ba=self.p_ba_cfg.yes,
                                              penalize_version=gen_tv_penalize_version,
                                              specification=gen_tv_specification,
                                              tv_min_subtreat=gen_tv_min_subtreat,
@@ -2195,10 +2365,16 @@ class ModifiedCausalForest:
         self.instance_used_for_prediction = False
 
         inconsistencies(self)        # Checks for illegal parameter combinations.
+        # Training resolves sample-dependent defaults and replaces raw variable roles.
+        self._training_defaults = deepcopy({name: cfg for name, cfg in vars(self).items()
+                                            if name.endswith('_cfg')})
 
     def train(self, data_df, exit_after_commonsupport=False):
         """
         Build the modified causal forest on the training data.
+
+        With shap_training=True and output enabled, report grouped SHAP for each outcome
+        or common-support model fitted in this call.
 
         Parameters
         ----------
@@ -2206,7 +2382,7 @@ class ModifiedCausalForest:
             Data used to compute the causal forest. It must contain information
             about outcomes, treatment, and features.
         
-        exit_after_commonsupport : Boolean, optional
+        exit_after_commonsupport : Boolean (or None), optional
             If True, return the training-result dictionary after common-support processing.
             Data preparation and sample splitting still run, but local centering and
             causal forest training are skipped.
@@ -2214,7 +2390,7 @@ class ModifiedCausalForest:
             :meth:`~ModifiedCausalForest.predict` with 'exit_after_commonsupport=True'.
             If 'cs_type' is 0, common-support processing is skipped and the method
             still returns before forest training.
-            The default is False.
+            None and omission both use False and continue with forest training.
 
         Returns
         -------
@@ -2249,6 +2425,10 @@ class ModifiedCausalForest:
     def train_iv(self, data_df):
         """
         Train the IV modified causal forest on the training data.
+
+        With shap_training=True and output enabled, report grouped SHAP for the fitted
+        feature-selection outcome, common-support instrument probabilities, and enabled
+        local-centering regressions in the first stage and reduced form.
 
         Parameters
         ----------
@@ -2315,21 +2495,19 @@ class ModifiedCausalForest:
             treatment if effects for treatment specific subpopulations are desired as well).
 
         new_keywords: Dictionary (or None). Default is None.
-            Parameters of mcf instance to be changed. The keys in the dictionary are the parameters
-            to be changed when running this method (and all methods that are run subsequently, like
-            analyse or sensitivity), and the values corresponding to the keys are the new value
-            (None is allowed only for ignored variable-name entries; see below).
-            However, not all parameters can differ from those used during training. The following
-            parameters can be changed, and thus specified as keys in this dictionary (some of these
-            will however not influence the results of this method, but of other other used with the
-            same instance):
-            'cs_type' (can only be changed to 0, use only if prediction data are already on common
-                       support);
+            Changes apply to this call and subsequent calls on the instance. An omitted key keeps
+            its current setting. An explicit None restores the constructor default for a supported
+            option, including automatic values and empty selections, subject to the fitted model
+            and the data. For example, {'p_ci_level': None} restores the 0.95 confidence level.
+            Supported keys include the following.
+            'cs_type' (0 skips trimming for data already on common support. None requests the
+                       treatment-type default if supported by the fit),
             'gen_output_type';
             'var_x_name_balance_test_ord',  'var_x_name_balance_test_unord',
             'var_x_name_balance_bgate', 'var_x_name_ba', 'var_z_name_ord', 'var_z_name_unord',
-            'p_ba', 'p_ba_adj_method', 'p_ba_pos_weights_only', 'p_ba_use_x', 'p_ba_use_prop_score',
-            'p_ba_use_prog_score', 'p_ba_ridge', 'p_ate_no_se_only', 'p_atet', 'p_gatet',
+            'p_ba', 'p_ba_pos_weights_only', 'p_ba_use_x', 'p_ba_use_prop_score',
+            'p_ba_use_prog_score', 'p_ba_ridge', 'p_ba_se_method', 'p_ate_no_se_only',
+            'p_atet', 'p_gatet',
             'p_bgate', 'p_cbgate', 'p_iate', 'p_iate_se', 'p_iate_m_ate', 'p_bgate_sample_share',
             'p_gates_minus_previous', 'p_gates_smooth_bandwidth', 'p_gates_smooth',
             'p_gates_smooth_no_evalu_points', 'p_gates_no_evalu_points',
@@ -2341,27 +2519,35 @@ class ModifiedCausalForest:
             'post_bin_corr_threshold', 'post_bin_corr_yes', 'post_est_stats', 'post_kmeans_yes',
             'post_kmeans_no_of_groups', 'post_kmeans_max_tries', 'post_kmeans_min_size_share',
             'post_kmeans_replications', 'post_kmeans_single', 'post_random_forest_vi',
-            'post_relative_to_first_group_only', 'post_plots', 'post_tree'.
+            'post_relative_to_first_group_only', 'post_plots', 'post_tree',
+            'post_shap', 'post_shap_effect', 'shap_groups', 'shap_max_obs',
+            'shap_background_size', 'shap_permutations'.
+            SHAP updates affect subsequent effect analysis. Configure training diagnostics
+            with shap_training before train() or train_iv().
             For 'p_ba', 'p_ba_use_prop_score', 'p_ba_use_prog_score', 'p_qiate', 'p_qiate_se'
-            and 'p_bt_yes', new_keywords accepts only False. Passing True raises ValueError, even
-            if the flag is already enabled on the instance.
-            The additional key 'no_treatment_versions' disables prediction for treatment versions,
-            even if versions were used during training. Its value is currently ignored: any value
-            other than None, including False, triggers this change. None raises ValueError.
-            Omit the key to retain prediction for treatment versions.
-            A dictionary, including {}, is accepted only before the first prediction on an
-            instance already used for training. Otherwise, ValueError is raised.
+            and 'p_bt_yes', explicit False disables the option and explicit True raises ValueError.
+            None restores the default only when the training restrictions allow it.
+            'p_ba_se_method' accepts 'residual', 'weight', or None (meaning 'weight').
+            Residual inference requires the residuals prepared during training; otherwise,
+            retrain. Existing per-effect bootstrap settings take precedence.
+            Omit 'no_treatment_versions' or pass None to keep the current version setting.
+            Pass True to disable treatment versions. For compatibility, every explicit value
+            other than None, including False, also disables them.
+            A dictionary, including {}, is accepted only before the first successful prediction
+            on a trained instance. A failed prediction leaves the previous settings in place.
             For repeated predictions with different settings, create copies
             of the trained instance with copy.deepcopy() before its first prediction.
-            None skips this check.
-            Updates to variable names require a list or tuple of strings, even for one variable.
+            Passing new_keywords=None skips the update.
+            Supply explicit variable names as a list or tuple. None restores the default for an
+            active variable role. The BA covariate list also accepts the string 'all'.
             Names are casefolded and must match the feature lists stored in the trained instance.
             'var_x_name_balance_test_ord' and 'var_z_name_ord' require ordered features;
             'var_x_name_balance_test_unord' and 'var_z_name_unord' require unordered features.
             'var_x_name_balance_bgate' and 'var_x_name_ba' accept either feature type.
             Variable-name entries are checked only when their use is enabled after all updates.
             'var_x_name_ba' requires both 'p_ba' and 'p_ba_use_x'; an active selection must equal
-            the trained set. Changing that set requires retraining.
+            the trained set. 'all' or None selects all surviving forest covariates. Changing
+            the surviving set requires retraining; explicitly named removed features are ignored.
             The balancing-test lists require 'p_bt_yes'. 'var_x_name_balance_bgate' requires
             'p_bgate' and enabled GATEs; CBGATEs do not use this balancing list.
             'p_ate_no_se_only' disables checks of grouping and balancing-variable updates.
@@ -2369,10 +2555,10 @@ class ModifiedCausalForest:
             Dictionary order does not affect which variable-name entries are checked.
             For unordered features, supply original names; the internal '_prime' suffix is added.
 
-        exit_after_commonsupport : Boolean, optional
+        exit_after_commonsupport : Boolean (or None), optional
             If True, stop after common-support processing without estimating effects.
             Return the processed prediction data in 'inputdata_on_support'.
-            The default is False.
+            None and omission both use False and continue with effect estimation.
 
         Returns
         -------
@@ -2385,9 +2571,15 @@ class ModifiedCausalForest:
             estimation is disabled, including their standard errors and effect differences.
             'gate_names_values' is None when all three GATE variants are disabled.
             The dictionary has the following structure:
+            'prediction_metadata': For ordinary discrete treatment effects, the outcome labels,
+                treatment coding, quantiles and GATE reference used for this prediction. None for
+                other designs and omitted if exit_after_commonsupport is True.
             'ate': ATE, 'ate_se': Standard error of ATE. None if exit_after_commonsupport is True.
             'ate_effect_list': List of names of estimated effects. None if exit_after_commonsupport
                 is True.
+            'effect_treatment_map': For treatment-version models, maps each numeric effect code to
+                its original (main treatment, version) pair. Use this lookup to interpret effect
+                comparisons and IATE column names. Pairs follow fitted potential-outcome order.
             'gate': GATE, 'gate_se': SE of GATE. None if exit_after_commonsupport is True.
             'gate_diff': GATE minus ATE. None if exit_after_commonsupport is True.
             'gate_diff_se': Standard error of GATE minus ATE. None if exit_after_commonsupport is
@@ -2462,19 +2654,25 @@ class ModifiedCausalForest:
                 processing when exit_after_commonsupport is True; otherwise None.
 
         """
-        if new_keywords is not None:
-            change_keywords(self, 'unconfound', 'predict', new_keywords)
-
-        self.predict_done = True
-        self.instance_used_for_prediction = True
-
-        results = predict_main(self, data_df, exit_after_commonsupport)
-        if self.int_cfg.mp_use_old_ray:
-            check_ray_shutdown(self.int_cfg.mp_ray_shutdown, self.gen_cfg.mp_parallel)
+        with prediction_state(self) as working:
+            if new_keywords is not None:
+                change_keywords(working, 'unconfound', 'predict', new_keywords)
+            results = predict_main(working, data_df, exit_after_commonsupport)
+            if working.int_cfg.mp_use_old_ray:
+                check_ray_shutdown(working.int_cfg.mp_ray_shutdown, working.gen_cfg.mp_parallel)
+            working.predict_done = True
+            working.instance_used_for_prediction = True
 
         return results
 
-    def predict_different_allocations(self, data_df, allocations_df):
+    def predict_different_allocations(self: 'ModifiedCausalForest',
+                                      data_df: DataFrame,
+                                      allocations_df: DataFrame | None = None, *,
+                                      allocation_probabilities: dict[str, DataFrame] | None = None,
+                                      observed_outcomes: DataFrame | None = None,
+                                      observed_policy_masks: DataFrame | None = None,
+                                      regional_prediction_variance: bool = False,
+                                      ) -> dict[str, Any]:
         """
         Predict average potential outcomes for different allocations.
 
@@ -2488,54 +2686,136 @@ class ModifiedCausalForest:
             treatment if effects for treatment specific subpopulations are desired as well).
 
         allocations_df : DataFrame or None
-            Required argument. Pass None to skip evaluating supplied allocations;
-            'alloc_df' in the returned dictionary is then None.
-            Otherwise, each column specifies an allocation, with one treatment
+            Optional deterministic policies. Each column specifies an allocation, with one treatment
             code per observation. Match the number and row order of observations
             in data_df. Rows are matched by position; index labels are ignored.
             Use the trained model's treatment codes, after any recoding performed
             during training.
+            With treatment versions, use consecutive integer codes from 0 to K - 1,
+            where K counts all main-treatment/version pairs. Main treatments and their
+            versions follow the order in self.gen_tv_cfg.d_dict. The returned
+            'allocation_treatment_map' identifies each code's (main treatment, version) pair.
+            Allocations from OptimalPolicyVersions use this convention when its
+            policyscores_dict follows the same main-treatment and version-score order.
+
+        allocation_probabilities : dict[str, DataFrame] or None, optional
+            Named stochastic policies for ordinary discrete treatments. Each DataFrame must
+            have the same rows, in the same positional order, as data_df; index labels are ignored.
+            Columns must equal the trained treatment codes in self.gen_cfg.d_values, in that order.
+            Entries must be finite and nonnegative, and each row must sum to one. Small rounding
+            deviations within the numerical tolerance are normalized. Policy names are converted
+            to lowercase and must be distinct from deterministic policy names and data columns.
+            Evaluates the expected value of the treatment lottery without simulating assignments.
+            Supply allocations_df=None to evaluate only probability policies. Default is None.
+
+        observed_outcomes : DataFrame or None, optional
+            Original-scale outcomes for an independent prediction sample. Columns must match
+            the original trained outcome names in order, before local-centering suffixes.
+            Rows match data_df by position; index labels are ignored. Values must be finite
+            wherever any observed_policy_masks column is True. Unused rows may contain NaN.
+            Supply all available outcomes: finite values also determine the residual centering
+            used for observed-outcome SEs. Default is None.
+
+        observed_policy_masks : DataFrame or None, optional
+            Boolean columns naming policies; True uses that row's observed outcome instead of
+            its modeled outcome. A name may also appear in allocations_df or
+            allocation_probabilities, which supplies the policy on False rows. A policy supplied
+            only here must have an all-True mask, representing the actual observed policy.
+            Deterministic codes on True rows are ignored and may be missing. Masks must have
+            the same row count and positional order as data_df, without missing values.
+            Requires observed_outcomes. Ordinary discrete treatments only; observations must
+            be independent across the forest-training and prediction samples. Default is None.
+
+        regional_prediction_variance : bool, optional
+            Return the variance due to independent sampling of prediction covariates for one
+            constant deterministic treatment and one outcome, as used by regional certification.
+            Requires ordinary treatments and independent observations. The additional result
+            'regional_prediction_variance' is separate from the conditional variance in 'alloc_df'.
+            It is unavailable (NaN) with fewer than two retained observations. Delete-groups use
+            the supplied unique IDs. With missing, generated or nonunique IDs, grouping follows
+            prediction row order. Default is False.
 
         Returns
         -------
         results : Dictionary
             Dictionary with the following entries:
-            'ate': Array of average treatment effects comparing allocations in which
-                everyone receives the same treatment.
-            'ate_se': Array of standard errors corresponding to 'ate'.
-            'ate_effect_list': Treatment comparisons in the order used by 'ate'.
-            'alloc_df': DataFrame containing estimates and their variances for the
-                supplied allocations and all pairwise differences between them.
-                Rows are 'est' and 'var'; columns are named '<outcome>_<allocation>'
-                or '<outcome>_<allocation1>_m_<allocation2>', where each difference
-                is allocation1 minus allocation2.
-                None if allocations_df is None.
 
+            * ``ate``: Array of average treatment effects comparing allocations in which
+              everyone receives the same treatment.
+            * ``ate_se``: Array of standard errors corresponding to ``ate``.
+            * ``ate_effect_list``: Treatment comparisons in the order used by ``ate``.
+            * ``alloc_df``: DataFrame containing estimates and their variances for the
+              supplied allocations and all pairwise differences between them.
+              Rows are ``est`` and ``var``; columns are named ``<outcome>_<allocation>``
+              or ``<outcome>_<allocation1>_m_<allocation2>``, where each difference
+              is allocation1 minus allocation2.
+              None if no deterministic, probability, or observed-outcome policies are supplied.
+            * ``retained_positions``: Integer array of zero-based row positions in input data_df,
+              after cleaning and common-support restrictions, in the order evaluated.
+            * ``retained_ids``: DataFrame of retained configured ID columns, or None if unavailable.
+              Generated IDs, when needed, follow the normal prediction-data preparation rules.
+            * ``n_input``, ``n_retained``: Observation counts before and after those restrictions.
+            * ``allocation_treatment_map``: Maps consecutive allocation codes to the original
+              (main treatment, version) pairs for treatment-version models. None otherwise.
+            * ``effect_treatment_map``: For treatment-version models, maps the codes used in
+              ``ate_effect_list`` to the same pairs. Use ``allocation_treatment_map`` for policies.
+
+            Version policy values combine subgroup-specific version regressions using the
+            allocation shares. With bias adjustment, each cell uses the transformed covariates
+            of the prediction rows assigned to that version. Inference uses each policy's final
+            donor weights, including their overlap. The maximum-weight-share bound applies to
+            each combined policy vector.
+
+            For ordinary treatments, optional bias adjustment corrects each policy's
+            treatment-specific weights before combining them. Its target distribution follows
+            the existing ATE/GATE convention, weighted by that policy's treatment probabilities.
+            Inference uses the combined weights, including policy-difference covariance.
+            Local-centering predictions are added back without a separate first-stage variance.
+            Observed-outcome hybrids preserve the modeled and observed population shares;
+            centering predictions are restored only for their modeled contribution. Their SEs
+            combine independent training-outcome and prediction-outcome contributions, conditional
+            on prediction covariates and fitted policies. The observed contribution uses an
+            analytic HC1 residual variance: observed Y minus its local-centering prediction,
+            centered over all finite supplied outcomes; without local centering, sample-centered
+            Y is the proxy. The same residuals are used for all policies and their differences,
+            so shared observed contributions cancel. This observed variance is added once after
+            forest-fold aggregation, also when forest SEs use bootstrap. No extra uncertainty for
+            estimated centering functions or prediction-covariate sampling is added.
             The output directory is stored in self.gen_cfg.outpath.
 
         Raises
         ------
         NotImplementedError
-            If allocations_df is not None and any of the following applies:
-            treatments are continuous, 'p_choice_based_sampling' is True,
-            or 'gen_weighted' is True.
+            If policies are supplied and treatments are continuous, 'p_choice_based_sampling'
+            is True, or 'gen_weighted' is True. Probability policies do not support treatment
+            versions. Observed-outcome policies also do not support treatment versions or
+            clustered observations.
+        ValueError
+            If probabilities, policy names, row counts, column order, observed outcomes, or
+            observed masks are invalid. Observed-outcome policies require lc_uncenter_po=True
+            when local centering is enabled.
 
         """
-        self.predict_different_allocations_done = True
-
-        results, self.gen_cfg.outpath = predict_different_allocations_main(self,
-                                                                           data_df, allocations_df
-                                                                           )
-        if self.int_cfg.mp_use_old_ray:
-            check_ray_shutdown(self.int_cfg.mp_ray_shutdown, self.gen_cfg.mp_parallel)
+        with prediction_state(self) as working:
+            results, working.gen_cfg.outpath = predict_different_allocations_main(
+                working, data_df, allocations_df, allocation_probabilities=allocation_probabilities,
+                observed_outcomes=observed_outcomes, observed_policy_masks=observed_policy_masks,
+                regional_prediction_variance=regional_prediction_variance,
+                )
+            if working.int_cfg.mp_use_old_ray:
+                check_ray_shutdown(working.int_cfg.mp_ray_shutdown, working.gen_cfg.mp_parallel)
+            working.predict_different_allocations_done = True
 
         return results
 
     def predict_iv(self, data_df, new_keywords=None):
         """
-        Compute all effects for instrument mcf (possibly in 2 differnt ways).
+        Estimate effects using the fitted first-stage and reduced-form forests.
 
         :meth:`~ModifiedCausalForest.train_iv` method must be run beforehand.
+        Treatment-specific reference populations use the observed treatment in the prediction
+        data. The instrument may be omitted at prediction. Stage means and local effects average
+        over each reference population using its survey and choice-based weights when enabled.
 
         Parameters
         ----------
@@ -2544,20 +2824,19 @@ class ModifiedCausalForest:
             treatment if effects for treatment specific subpopulations are desired as well).
 
         new_keywords: Dictionary (or None). Default is None.
-            Parameters of mcf instance to be changed. The keys in the dictionary are the parameters
-            to be changed when running this method (and all methods that are run subsequently, like
-            analyse or sensitivity), and the values corresponding to the keys are the new value
-            (None is allowed only for ignored variable-name entries; see below).
-            However, not all parameters can differ from those
-            used during training. The following parameters can be changed, and thus specified as
-            keys in this dictionary:
+            Changes apply to this call and subsequent calls on the instance. An omitted key keeps
+            its current setting. An explicit None restores the constructor default for a supported
+            option, including automatic values and empty selections, subject to the fitted model
+            and the data. For example, {'p_ci_level': None} restores the 0.95 confidence level.
+            Supported keys include the following.
             'gen_output_type',
-            'cs_type' (can only be changed to 0, use only if prediction data are already on common
-                       support);
+            'cs_type' (0 skips trimming for data already on common support. None requests the
+                       treatment-type default if supported by the fit),
             'var_x_name_balance_test_ord',  'var_x_name_balance_test_unord',
             'var_x_name_balance_bgate', 'var_x_name_ba', 'var_z_name_ord', 'var_z_name_unord',
-            'p_ba', 'p_ba_adj_method', 'p_ba_pos_weights_only', 'p_ba_use_x', 'p_ba_use_prop_score',
-            'p_ba_use_prog_score', 'p_ba_ridge', 'p_ate_no_se_only', 'p_atet', 'p_gatet',
+            'p_ba', 'p_ba_pos_weights_only', 'p_ba_use_x', 'p_ba_use_prop_score',
+            'p_ba_use_prog_score', 'p_ba_ridge', 'p_ba_se_method', 'p_ate_no_se_only',
+            'p_atet', 'p_gatet',
             'p_bgate', 'p_cbgate', 'p_iate', 'p_iate_se', 'p_iate_m_ate', 'p_bgate_sample_share',
             'p_gates_minus_previous', 'p_gates_smooth_bandwidth', 'p_gates_smooth',
             'p_gates_smooth_no_evalu_points', 'p_gates_no_evalu_points', 'p_qiate', 'p_qiate_se',
@@ -2569,23 +2848,34 @@ class ModifiedCausalForest:
             'post_bin_corr_threshold', 'post_bin_corr_yes', 'post_est_stats',
             'post_kmeans_yes', 'post_kmeans_no_of_groups', 'post_kmeans_max_tries',
             'post_kmeans_min_size_share', 'post_kmeans_replications', 'post_kmeans_single',
-            'post_random_forest_vi', 'post_relative_to_first_group_only', 'post_plots', 'post_tree'.
+            'post_random_forest_vi', 'post_relative_to_first_group_only', 'post_plots', 'post_tree',
+            'post_shap', 'post_shap_effect', 'shap_groups', 'shap_max_obs',
+            'shap_background_size', 'shap_permutations'.
+            SHAP updates affect subsequent effect analysis. Configure training diagnostics
+            with shap_training before train() or train_iv().
             For 'p_ba', 'p_ba_use_prop_score', 'p_ba_use_prog_score', 'p_qiate', 'p_qiate_se'
-            and 'p_bt_yes', new_keywords accepts only False. Passing True raises ValueError, even
-            if the flag is already enabled on the instance.
-            A dictionary, including {}, is accepted only before the first prediction on an
-            instance already used for training. Otherwise, ValueError is raised.
+            and 'p_bt_yes', explicit False disables the option and explicit True raises ValueError.
+            None restores the default only when the training restrictions allow it.
+            'p_ba_se_method' accepts 'residual', 'weight', or None (meaning 'weight').
+            Residual inference requires the residuals prepared during training; otherwise,
+            retrain. Both IV stages use the selected method with their own outcome residuals.
+            A missing or incompatible required cache is reported before prediction starts, so a
+            corrected request can reuse the fitted instance. Per-effect bootstraps take precedence.
+            A dictionary, including {}, is accepted only before the first successful prediction
+            on a trained instance. A failed prediction leaves the previous settings in place.
             For repeated predictions with different settings, create copies
             of the trained instance with copy.deepcopy() before its first prediction.
-            None skips this check.
-            Updates to variable names require a list or tuple of strings, even for one variable.
+            Passing new_keywords=None skips the update.
+            Supply explicit variable names as a list or tuple. None restores the default for an
+            active variable role. The BA covariate list also accepts the string 'all'.
             Names are casefolded and must match the feature lists stored in the trained instance.
             'var_x_name_balance_test_ord' and 'var_z_name_ord' require ordered features;
             'var_x_name_balance_test_unord' and 'var_z_name_unord' require unordered features.
             'var_x_name_balance_bgate' and 'var_x_name_ba' accept either feature type.
             Variable-name entries are checked only when their use is enabled after all updates.
             'var_x_name_ba' requires both 'p_ba' and 'p_ba_use_x'; an active selection must equal
-            the trained set. Changing that set requires retraining.
+            the trained set. 'all' or None selects all surviving forest covariates. Changing
+            the surviving set requires retraining; explicitly named removed features are ignored.
             The balancing-test lists require 'p_bt_yes'. 'var_x_name_balance_bgate' requires
             'p_bgate' and enabled GATEs; CBGATEs do not use this balancing list.
             'p_ate_no_se_only' disables checks of grouping and balancing-variable updates.
@@ -2597,7 +2887,15 @@ class ModifiedCausalForest:
         -------
         results_global : Dictionary.
             Contains the results. This dictionary has the following structure:
-            'ate': LATE, 'ate_se': Standard error of LATE,
+            'ate': Global LATE for each outcome and reference population.
+            'ate_se': Joint delta-method standard error for each global LATE. Contributions
+                from both stages and all contributing forest chunks and rounds are combined for
+                each physical donor or cluster. The forest weights, nuisance model fits and
+                prediction sample are held fixed. The multiplier bootstrap uses the same unit
+                for both stages. With outcome-based inference, each contributing instrument
+                arm in each forest needs at least two independent units to estimate dispersion.
+                An unavailable standard error is returned as NaN.
+            'ate_se_target': 'joint_fixed_forest_weights'.
             'ate_effect_list': List of names of estimated effects,
             'ate_1st': ATE 1st stage, 'ate_1st_se': Standard error of ATE (1st)
             'ate 1st_effect_list': List of names of estimated effects (1st),
@@ -2659,8 +2957,8 @@ class ModifiedCausalForest:
 
         results_local : Dictionary.
             Empty if 'local' is not selected in 'p_iv_aggregation_method'.
-            Otherwise, contains the keys listed for results_global and the additional
-            key 'cbgate_se'.
+            Otherwise, contains the keys listed for results_global except 'ate_se_target',
+            and the additional key 'cbgate_se'.
             'ate' and 'ate_se' contain LATE and its standard error from local aggregation.
             Group effects also use local aggregation:
             'gate': LGATE,
@@ -2673,25 +2971,26 @@ class ModifiedCausalForest:
             The remaining entries have the same meaning as in results_global.
 
         """
-        if new_keywords is not None:
-            change_keywords(self, 'iv', 'predict', new_keywords)
+        with prediction_state(self, iv=True) as working:
+            check_iv_forest_chunks(working)
+            if new_keywords is not None:
+                donor_layout = change_keywords(working, 'iv', 'predict', new_keywords)
+            else:
+                donor_layout = prepare_iv_inference(working)
 
-        self.predict_iv_done = True
-        self.instance_used_for_prediction = True
+            data_df, rnd_reduce, txt_red = check_reduce_dataframe(
+                data_df, title='Prediction', max_obs=working.int_cfg.max_obs_prediction,
+                seed=124535, ignore_index=True,
+                )
+            if rnd_reduce and working.gen_cfg.with_output:
+                print_mcf(working.gen_cfg, txt_red, summary=True)
 
-        # Reduce sample size to upper limit
-        data_df, rnd_reduce, txt_red = check_reduce_dataframe(
-            data_df,
-            title='Prediction', max_obs=self.int_cfg.max_obs_prediction,
-            seed=124535, ignore_index=True,
-            )
-        if rnd_reduce and self.gen_cfg.with_output:
-            print_mcf(self.gen_cfg, txt_red, summary=True)
-
-        results_global, results_local = predict_iv_main(self, data_df)
-
-        if self.int_cfg.mp_use_old_ray:
-            check_ray_shutdown(self.int_cfg.mp_ray_shutdown, self.gen_cfg.mp_parallel)
+            results_global, results_local = predict_iv_main(working, data_df,
+                                                            donor_layout=donor_layout)
+            if working.int_cfg.mp_use_old_ray:
+                check_ray_shutdown(working.int_cfg.mp_ray_shutdown, working.gen_cfg.mp_parallel)
+            working.predict_iv_done = True
+            working.instance_used_for_prediction = True
 
         return results_global, results_local
 
@@ -2711,19 +3010,17 @@ class ModifiedCausalForest:
             and regression-tree analyses use LIATEs only.
         
         new_keywords: Dictionary (or None). Default is None.
-            Parameters of mcf instance to be changed. The keys in the dictionary are the parameters
-            to be changed when running this method (and all methods that are run subsequently, like
-            analyse or sensitivity), and the values corresponding to the keys are the new value
-            (None is allowed only for ignored variable-name entries; see below).
-            However, not all parameters can differ from those
-            used during training. The following parameters can be changed, and thus specified as
-            keys in this dictionary (some of these will however not influence the results of this
-            method, but of other other used with the same instance):
+            Changes apply to this call and subsequent calls on the instance. An omitted key keeps
+            its current setting. An explicit None restores the constructor default for a supported
+            option, including automatic values and empty selections, subject to the fitted model
+            and the data. For example, {'p_ci_level': None} restores the 0.95 confidence level.
+            Supported keys include the following.
             'gen_output_type';
             'var_x_name_balance_test_ord',  'var_x_name_balance_test_unord',
             'var_x_name_balance_bgate', 'var_x_name_ba', 'var_z_name_ord', 'var_z_name_unord',
-            'p_ba', 'p_ba_adj_method', 'p_ba_pos_weights_only', 'p_ba_use_x', 'p_ba_use_prop_score',
-            'p_ba_use_prog_score', 'p_ba_ridge', 'p_ate_no_se_only', 'p_atet', 'p_gatet',
+            'p_ba', 'p_ba_pos_weights_only', 'p_ba_use_x', 'p_ba_use_prop_score',
+            'p_ba_use_prog_score', 'p_ba_ridge', 'p_ba_se_method', 'p_ate_no_se_only',
+            'p_atet', 'p_gatet',
             'p_bgate', 'p_cbgate', 'p_iate', 'p_iate_se', 'p_iate_m_ate', 'p_bgate_sample_share',
             'p_gates_minus_previous', 'p_gates_smooth_bandwidth', 'p_gates_smooth',
             'p_gates_smooth_no_evalu_points', 'p_gates_no_evalu_points', 'p_qiate', 'p_qiate_se',
@@ -2735,30 +3032,47 @@ class ModifiedCausalForest:
             'post_bin_corr_threshold', 'post_bin_corr_yes', 'post_est_stats', 'post_kmeans_yes',
             'post_kmeans_no_of_groups', 'post_kmeans_max_tries', 'post_kmeans_min_size_share',
             'post_kmeans_replications', 'post_kmeans_single', 'post_random_forest_vi',
-            'post_relative_to_first_group_only', 'post_plots', 'post_tree'.
+            'post_relative_to_first_group_only', 'post_plots', 'post_tree',
+            'post_shap', 'post_shap_effect', 'shap_groups', 'shap_max_obs',
+            'shap_background_size', 'shap_permutations'.
+            SHAP updates affect subsequent effect analysis. Configure training diagnostics
+            with shap_training before train() or train_iv().
             For 'p_ba', 'p_ba_use_prop_score', 'p_ba_use_prog_score', 'p_qiate', 'p_qiate_se'
-            and 'p_bt_yes', new_keywords accepts only False. Passing True raises ValueError, even
-            if the flag is already enabled on the instance.
-            Updates to variable names require a list or tuple of strings, even for one variable.
+            and 'p_bt_yes', explicit False disables the option and explicit True raises ValueError.
+            None restores the default only when the training restrictions allow it.
+            'p_ba_se_method' accepts 'residual', 'weight', or None (meaning 'weight').
+            Residual inference requires the residuals prepared during training; otherwise,
+            retrain. Existing per-effect bootstrap settings take precedence.
+            Supply explicit variable names as a list or tuple. None restores the default for an
+            active variable role. The BA covariate list also accepts the string 'all'.
             Names are casefolded and must match the feature lists stored in the trained instance.
             'var_x_name_balance_test_ord' and 'var_z_name_ord' require ordered features;
             'var_x_name_balance_test_unord' and 'var_z_name_unord' require unordered features.
             'var_x_name_balance_bgate' and 'var_x_name_ba' accept either feature type.
             Variable-name entries are checked only when their use is enabled after all updates.
             'var_x_name_ba' requires both 'p_ba' and 'p_ba_use_x'; an active selection must equal
-            the trained set. Changing that set requires retraining.
+            the trained set. 'all' or None selects all surviving forest covariates. Changing
+            the surviving set requires retraining; explicitly named removed features are ignored.
             The balancing-test lists require 'p_bt_yes'. 'var_x_name_balance_bgate' requires
             'p_bgate' and enabled GATEs; CBGATEs do not use this balancing list.
             'p_ate_no_se_only' disables checks of grouping and balancing-variable updates.
             Inactive entries, including None, are ignored and the stored lists are retained.
             Dictionary order does not affect which variable-name entries are checked.
             For unordered features, supply original names; the internal '_prime' suffix is added.
-            'cs_type' is also accepted, but only with value 0. 'p_iv_aggregation_method' is accepted
-            only if predict_iv() has set self.predict_iv_done to True; otherwise, ValueError is
-            raised. These settings persist on the instance. They do not rerun common-support checks
-            or recompute the supplied effects when analyse() is called.
+            For 'cs_type', 0 skips trimming and None requests the treatment-type default if the
+            fitted model supports it. 'p_iv_aggregation_method' requires previous IV prediction.
+            These updates persist on the instance. The supplied effects remain those estimated
+            by the original prediction. Omit 'no_treatment_versions' or pass None to retain the
+            current version setting. True, or any other non-None value, disables versions.
+            To restore the automatic k-means grid, pass
+            {'post_kmeans_no_of_groups': None}. Its size uses the original prediction sample size
+            recorded with the results, or the IATE row count for results without that information.
             A dictionary, including {}, requires an instance already used for prediction by
-            predict() or predict_iv(); otherwise, ValueError is raised. None skips this check.
+            predict() or predict_iv(). Passing new_keywords=None skips the update.
+
+        When 'post_shap' is True the signed contributions appear in 'iate_grouped_shap_N.csv',
+        with N the analysis run number. The 'iate_row_position' column gives the zero-based
+        row position in the supplied results['iate_data_df'].
             
         Raises
         ------
@@ -2802,8 +3116,10 @@ class ModifiedCausalForest:
         Parameters
         ----------
         train_df : DataFrame.
-            Data with real outcomes, treatments, and covariates. Data will be transformed to
-            compute sensitivity indicators.
+            Raw data with the original outcomes, treatments and covariates. Each placebo forest
+            refits its own preprocessing and local centring on its simulated training sample.
+            The fitted forest and its prediction settings remain available for subsequent calls.
+            Models saved before the training defaults were stored use their resolved tuning values.
 
         predict_df : DataFrame or None
             Required argument. Prediction sample for sensitivity estimation.
@@ -2818,7 +3134,9 @@ class ModifiedCausalForest:
             results are to be used.
             Otherwise, supply the output of :meth:`~ModifiedCausalForest.predict`.
             If it contains an 'iate_data_df' DataFrame and 'iate_names_dic',
-            that DataFrame replaces predict_df and enables IATE computation.
+            that DataFrame defines the target rows and enables IATE computation.
+            If it lacks raw covariates needed for refitting, supply the original prediction data
+            in predict_df. The original filtering is replayed and its rows checked against results.
             Common-support trimming is then disabled for the placebo estimations,
             and original and placebo IATEs are compared when output is enabled.
             A result dictionary without IATEs does not affect the analysis.
@@ -2896,8 +3214,10 @@ class ModifiedCausalForest:
             ATEs and available GATE, BGATE and CBGATE estimates, including their
             differences, are averaged across replications. Their standard errors
             are also averaged arithmetically.
-            If IATEs are computed, 'iate_data_df' contains averages across
-            replications for observation identifiers present in every replication.
+            When IATEs are requested, 'iate_data_df' is returned even in silent mode. Its index
+            gives zero-based positions in the chosen prediction sample for rows retained in every
+            replication. Identifiers and covariates come from the first matched frame. Estimated
+            columns, 'iate' and any 'iate_se' are averaged across replications in that row order.
             Other entries are taken from the first replication.
 
         Raises

@@ -10,7 +10,7 @@ Michael Lechner & SEW Causal Machine Learning Team
 Swiss Institute for Empirical Economics Research
 University of St. Gallen, Switzerland
 
-Version: 0.11.0
+Version: 0.12.0
 
 Restrict one prediction sample to common support under several training samples.
 Each iteration retains only rows accepted by all support checks so far.

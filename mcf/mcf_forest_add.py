@@ -105,7 +105,8 @@ def rnd_variable_for_split(x_ind_pos: NDArray[np.integer] | list[int],
 def match_cont(d_grid: NDArray[Any],
                y_nn: NDArray[np.floating],
                grid_values: NDArray[Any],
-               rng: np.random.Generator,
+               rng: np.random.Generator, *,
+               draws: NDArray[np.floating] | None = None,
                ) -> NDArray[Any]:
     """
     Select suitable match in case of continuous treatment.
@@ -119,6 +120,7 @@ def match_cont(d_grid: NDArray[Any],
     grid_values : Numpy array.
         Values (midpoints) used to generate discretised treatment
     rng : Default random number generator object
+    draws : Optional fixed uniform draws for paired OOB permutation comparisons.
 
     Returns
     -------
@@ -129,8 +131,11 @@ def match_cont(d_grid: NDArray[Any],
     min_d_grid, max_d_grid = np.min(d_grid), np.max(d_grid)
     col_no_min = np.argmin(np.abs(grid-min_d_grid))
     col_no_max = np.argmin(np.abs(grid-max_d_grid))
-    indices = np.arange(col_no_min, col_no_max + 1)
-    nn_indices = rng.choice(indices, size=d_grid.shape[0])
+    if draws is None:
+        indices = np.arange(col_no_min, col_no_max + 1)
+        nn_indices = rng.choice(indices, size=d_grid.shape[0])
+    else:
+        nn_indices = col_no_min + (draws * (col_no_max - col_no_min + 1)).astype(np.intp)
     y_nn_sel = select_one_row_element(y_nn[:, 1:], nn_indices)
     y_nn_red = np.concatenate((y_nn[:, 0].reshape(-1, 1), y_nn_sel), axis=1)
 
@@ -222,7 +227,7 @@ def describe_forest(forest: list[list[Any]],
     txt += ('\nIf the initial search finds no admissible split, retry all variables'
             ' and all supported thresholds before stopping.'
             )
-    txt += ('\nApproximately constant outcomes stop splitting unless a treatment penalty'
+    txt += ('\nExactly constant outcomes stop splitting unless a treatment penalty'
             ' is active in the node objective.'
             )
     txt += '\n------------------- Estimated trees ----------------------------'
@@ -953,7 +958,10 @@ def save_forests_in_cf_cfg(forest_dic: dict,
     if fold == 0 and reg_round:
         no_of_rounds = 2 if eff_any else 1
         forest_list = [[None] * no_of_rounds for _ in range(no_folds)]
-    forest_list[fold][0 if reg_round else 1] = deepcopy(forest_dic)
+    # Completed score models and feature definitions are used read-only.
+    feature_map = forest_dic.get('ba_feature_map')
+    score_memo = {} if feature_map is None else {id(feature_map): feature_map}
+    forest_list[fold][0 if reg_round else 1] = deepcopy(forest_dic, memo=score_memo)
 
     return forest_list
 

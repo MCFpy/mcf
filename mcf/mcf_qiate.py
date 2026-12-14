@@ -9,7 +9,8 @@ Contains additional functions needed for computing the QIATE.
 -*- coding: utf-8 -*-
 """
 
-from itertools import compress
+from collections.abc import Iterator
+from dataclasses import dataclass
 from os import remove
 from pathlib import Path
 from textwrap import fill
@@ -24,7 +25,7 @@ try:
 except (ImportError, OSError):
     ray = None
 import pandas as pd
-from scipy.stats import norm
+from scipy.stats import norm, rankdata
 from scipy.interpolate import PchipInterpolator
 try:
     from tqdm.auto import tqdm
@@ -35,13 +36,13 @@ from mcf import mcf_ate
 from mcf import mcf_estimation as mcf_est
 from mcf import mcf_general_sys as mcf_sys
 from mcf import mcf_print_stats as mcf_ps
+from mcf import mcf_version_inference as mcf_vi
 from mcf import mcfoptp_parallel_backend_ray_classical as mcf_ray
 from mcf.mcf_estimation_generic import bandwidth_nw_rule_of_thumb
 from mcf.mcf_estimation_generic import kernel_proc
 from mcf.mcf_general import (bound_norm_weights, bound_norm_weights_not_one, progress_clean_memory,
                              tqdm_setup,
                              )
-from mcf.mcf_weight import sparse_row_indices_weights
 from mcf.mcfoptp_parallel_backend_forest_executor import (forest_executor_with_shared,
                                                           map_task_batches,
                                                           )
@@ -53,23 +54,48 @@ if TYPE_CHECKING:
     from mcf.mcf_init_predict import PCfg
 
 
+type QiateVariances = NDArray[Any] | list[mcf_vi.VersionVariance]
+
+
+type QiateWeights = tuple[NDArray[np.floating], NDArray[np.floating]]
+type QiatePotentials = tuple[NDArray[np.floating], NDArray[np.floating] | mcf_vi.VersionVariance]
+type QiateLevelWeights = tuple[QiatePotentials | None, NDArray[np.floating]]
+type QuantileGroup = tuple[tuple[int, float], ...]
+type QiateResult = tuple[int, QiatePotentials, QiatePotentials | None, QiatePotentials | None]
+
+
+@dataclass
+class QiateData:
+    """Read-only prediction inputs shared by quantile workers."""
+
+    y: NDArray[Any]
+    clusters: NDArray[Any] | None
+    w_train: NDArray[Any] | None
+    d_pred: NDArray[Any] | None
+    w_pred: NDArray[Any] | None
+    weights: Any
+    ranks: NDArray[np.floating]
+    comparisons: dict
+    bandwidth: float | None
+    kernel: str | None
+    gen_cfg: 'GenCfg'
+    int_cfg: 'IntCfg'
+    p_cfg: 'PCfg'
+    iv: bool
+
+
 def qiate_est(mcf_: 'ModifiedCausalForest',
               data_df: pd.DataFrame,
               weights_dic: dict,
               y_pot: NDArray[Any], *,
-              y_pot_var: NDArray | None = None,
+              y_pot_var: mcf_vi.Variance = None,
               with_output: bool = True,
               iv: bool = False,
-              ) -> tuple[NDArray[Any], NDArray[Any] | None,
-                         NDArray[Any], NDArray[Any] | None,
-                         NDArray[Any], NDArray[Any] | None,
-                         dict,
-                         str
-                         ]:
+              ) -> tuple[NDArray[Any], QiateVariances, NDArray[Any] | None, QiateVariances | None,
+                         NDArray[Any] | None, QiateVariances | None, dict, str]:
     """Estimate QIATEs and their standard errors."""
     gen_cfg, int_cfg = mcf_.gen_cfg, mcf_.int_cfg
-    p_cfg, var_cfg, p_ba_cfg = mcf_.p_cfg, mcf_.var_cfg, mcf_.p_ba_cfg
-    zero_tol = int_cfg.zero_tol
+    p_cfg, var_cfg = mcf_.p_cfg, mcf_.var_cfg
     output_yes = gen_cfg.with_output and gen_cfg.verbose and with_output
     use_tqdm, output_clean = tqdm_setup(tqdm, output_yes)
 
@@ -85,11 +111,10 @@ def qiate_est(mcf_: 'ModifiedCausalForest',
                                                                gen_cfg, p_cfg, var_cfg,
                                                                ate=False, need_count=False,
                                                                )
-    n_y, no_of_out = len(y_dat), len(var_cfg.y_name)
+    no_of_out = len(var_cfg.y_name)
 
-    no_of_treat, t_probs = gen_cfg.no_of_treat, p_cfg.choice_based_probs
+    no_of_treat = gen_cfg.no_of_treat
     treat_comp_label = get_comparison_labels(no_of_treat, gen_cfg.d_values)
-    i_d_val = np.arange(no_of_treat)
 
     # Define dictionary that relates the respective treatment comparison and
     # outcome variable to the order for this particular IATE (
@@ -108,335 +133,42 @@ def qiate_est(mcf_: 'ModifiedCausalForest',
     no_of_q_values = len(q_values)
     (y_pot, y_pot_var, y_pot_mmed, y_pot_mmed_var, y_pot_mopp, y_pot_mopp_var
      ) = initialise_pot_qiate(no_of_q_values, len(iate_q_key_dic), no_of_out)
-    # 3rd dimension of y_pot contains both POs of QIATE for respective
-    # comparisons
-    w_qiate, w_qiate_unc, w_censored, _ = initialise_weights_qiate(no_of_q_values,
-                                                                   len(iate_q_key_dic), n_y,
-                                                                   no_of_out,
-                                                                   )
+    if p_cfg.cluster_std and p_cfg.qiate_se:
+        # Each quantile worker returns the marginal variances and its paired contrasts.
+        y_pot_var = list(y_pot_var)
+        y_pot_mmed_var = list(y_pot_mmed_var)
+        y_pot_mopp_var = list(y_pot_mopp_var)
     # Optimisations concerning the use of the weights matrix and ray.
     files_to_delete, _, weights_all, maxworkers, txt = optimize_initialize_mp_qiate(weights_all,
                                                                                     gen_cfg,
                                                                                     int_cfg,
                                                                                     with_output
                                                                                     )
-    # Define some tuples needed for QIATE-potential outcome computation
-    data = (y_dat, cl_dat, w_dat, d_p, w_p,)
-    iate_q = (iate_q_np, iate_q_key_dic,)
-    dics = (gen_cfg, int_cfg, p_cfg, p_ba_cfg,)
-    parameters = (i_d_val, t_probs, no_of_out, bandwidth_nw, kernel_nw, p_cfg.qiate_m_mqiate,
-                  p_cfg.qiate_m_opp,
-                  )
-    # Types and dimension of important variables
-    # - QIATE Weights (for potential outcomes):
-    # -- w_qiate, w_qiate_unc: 5D arrays (no_of_qval,no_of_comp,2,n_y,no_of_out)
-    # -- w_censored: 4D array            (no_of_qval, no_of_comp, 2, no_of_out))
-    # -- w_median: 4D array              (no_of_comparisons, 2, n_y, no_of_out)
-    # Potential outcomes
-    # - y_pot, y_pot_var, y_pot_mmed, y_pot_mmed_var
-    # -- 4D array:                 (no_of_qval, no_of_comparisons, 2, no_of_out)
-
-    # 1st step-(i): Compute weights of median (if needed; no multiprocessing)
-    if p_cfg.qiate_m_mqiate or p_cfg.qiate_m_opp:
-        parameters_diff = (*parameters[:5], False, False)
-        w_qiate_0, w_qiate_unc_0 = w_qiate[0].copy(), w_qiate_unc[0].copy()
-        w_censored_0 = w_censored[0].copy()
-        qiate_weights_q = (w_qiate_0, w_qiate_unc_0, w_censored_0, None, None)
-    else:
-        qiate_weights_q = parameters_diff = None
-    # 1st step-(ii): Compute weights of quantile difference
+    # Construct each quantile's forest weights once. Reflected quantiles share one worker.
+    data = QiateData(y_dat, cl_dat, w_dat, d_p, w_p, weights_all, iate_q_np, iate_q_key_dic,
+                     bandwidth_nw, kernel_nw, gen_cfg, int_cfg, p_cfg, iv)
+    median = None
     if p_cfg.qiate_m_mqiate:
-        _, _, _, _, _, _, _, w_median, _, _ = qiate_q(0.5, 0, data, weights_all,
-                                                      iate_q=iate_q,
-                                                      qiate_weights_q=qiate_weights_q,
-                                                      pot_q=None, dics=dics,
-                                                      parameters=parameters_diff,
-                                                      iv=iv, weights_only=True, zero_tol=zero_tol,
-                                                      )
-    else:
-        y_pot_mmed = y_pot_mmed_var = w_median = None
-
-    # Compute weights to get quantile differences later on
-    w_mopp_list = [None] * no_of_q_values
-
-    if maxworkers > 1:
-        w_qiate_dim = w_qiate[0].shape
-        w_qiate_unc_dim = w_qiate_unc[0].shape
-        w_censored_dim = w_censored[0].shape
-
-    kw_args = {'iate_q': iate_q, 'pot_q': None,  'dics': dics, 'parameters': parameters_diff,
-               'iv': iv, 'weights_only': True, 'zero_tol': zero_tol,
-               }
-    if p_cfg.qiate_m_opp:
-        if maxworkers == 1:
-            for q_idx, q_value in enumerate(q_values):
-                qiate_weights_q = w_qiate[q_idx], w_qiate_unc[q_idx], w_censored[q_idx], None, None
-                (_, _, _, _, _, _, _, w_mopp_list[q_idx], _, _
-                 ) = qiate_q(q_value, q_idx, data, weights_all,
-                             **kw_args,
-                             qiate_weights_q=qiate_weights_q,
-                             )
-        else:
-            if int_cfg.mp_use_old_ray:
-                if ray is None or ray_qiate_mp is None:
-                    raise ImportError('int_cfg.mp_use_old_ray=True, but ray is not installed. '
-                                      'Install ray or use the new backend with '
-                                      'mp_use_old_ray=False.'
-                                      )
-                data_ref = mcf_ray.ray_put_all(data)
-                still_running = [ray_qiate_mp.remote(q_value, q_idx, data_ref, weights_all,
-                                                     **kw_args,
-                                                     qiate_weights_q=(w_qiate_dim, w_qiate_unc_dim,
-                                                                      w_censored_dim, None, None),
-                                                     )
-                                 for q_idx, q_value in enumerate(q_values)
-                                 ]
-                idx = 1
-                w_qiate0 = w_qiate.copy()
-                w_qiate_unc0 = w_qiate_unc.copy()
-                w_censored0 = w_censored.copy()
-                pbar = tqdm(total=no_of_q_values,
-                            desc='QIATE weights') if use_tqdm else None
-                try:
-                    while len(still_running) > 0:
-                        finished, still_running = ray.wait(still_running, num_returns=1)
-                        finished_res = ray.get(finished)
-                        for results_fut_idx in finished_res:
-                            q_idx = results_fut_idx[8]
-                            w_qiate0, w_qiate_unc0, w_censored0 = assign_w_q(
-                                w_qiate0, w_qiate_unc0, w_censored0,
-                                results_fut_idx, q_idx,
-                                )
-                            w_mopp_list[q_idx] = w_qiate_unc0[q_idx].copy()
-                            if pbar is not None:
-                                pbar.update()
-                            progress_clean_memory(output=output_clean,
-                                                  current_idx=idx,
-                                                  total=no_of_q_values,
-                                                  )
-                            idx += 1
-                finally:
-                    if pbar is not None:
-                        pbar.close()
-            else:
-                ray_err_txt = 'Ray does not start in QIATE estimation.'
-                fail_txt = 'Failed to make executor in QIATE estimation.'
-                with forest_executor_with_shared(int_cfg=int_cfg, maxworkers=maxworkers,
-                                                 shared_obj=data, shared_name='qiate_data',
-                                                 ray_err_txt=ray_err_txt, fail_txt=fail_txt,
-                                                 ) as (executor, data_handle, maxworkers):
-                    tasks = [TaskSpec(func=qiate_mp_backend,
-                                      kwargs={'q_value': q_value,
-                                              'q_idx': q_idx,
-                                              'data': data_handle,
-                                              'weights_all': weights_all,
-                                              'kw_args': kw_args,
-                                              'qiate_weights_q': (w_qiate_dim, w_qiate_unc_dim,
-                                                                  w_censored_dim, None, None,),
-                                              },
-                                      name=f'qiate_{q_idx}',
-                                      )
-                             for q_idx, q_value in enumerate(q_values)
-                             ]
-                    idx = 1
-                    w_qiate0 = w_qiate.copy()
-                    w_qiate_unc0 = w_qiate_unc.copy()
-                    w_censored0 = w_censored.copy()
-
-                    result_iter = map_task_batches(executor=executor,
-                                                   tasks=tasks,
-                                                   int_cfg=int_cfg,
-                                                   maxworkers=maxworkers,
-                                                   min_worker_waves=(
-                                                       4 if int_cfg.mp_backend == 'joblib' else 1
-                                                       ),
-                                                   )
-                    if use_tqdm:
-                        result_iter = tqdm(result_iter, total=len(q_values), desc='QIATE weights')
-
-                    for results_fut_idx in result_iter:
-                        q_idx = results_fut_idx[8]
-                        w_qiate0, w_qiate_unc0, w_censored0 = assign_w_q(w_qiate0, w_qiate_unc0,
-                                                                         w_censored0,
-                                                                         results_fut_idx, q_idx,
-                                                                         )
-                        w_mopp_list[q_idx] = w_qiate_unc0[q_idx].copy()
-
-                        progress_clean_memory(output=output_clean,
-                                              current_idx=idx, total=len(q_values),
-                                              )
-                        idx += 1
-
-            del w_qiate0, w_qiate_unc0, w_censored0
-    else:
+        includes_median = np.any(np.isclose(q_values, 0.5, rtol=0, atol=np.finfo(float).eps))
+        median = qiate_level_weights(0.5, data, compute_level=bool(includes_median))
+    if median is None:
+        y_pot_mmed = y_pot_mmed_var = None
+    if not p_cfg.qiate_m_opp:
         y_pot_mopp = y_pot_mopp_var = None
 
-    # 2nd step: All quantiles and all effects (i)
-    kw_args = {'iate_q': iate_q, 'dics': dics, 'parameters': parameters, 'iv': iv,
-               'zero_tol': zero_tol,
-               }
-    if maxworkers == 1:
-        for q_idx, q_value in enumerate(q_values):
-            q_idx_opp = no_of_q_values - 1 - q_idx
-            qiate_weights_q = (w_qiate[q_idx], w_qiate_unc[q_idx], w_censored[q_idx], w_median,
-                               w_mopp_list[q_idx_opp],
-                               )
-            if p_cfg.qiate_m_mqiate:
-                y_pot_mmed_q_idx = y_pot_mmed[q_idx]
-                y_pot_mmed_var_q_idx = y_pot_mmed_var[q_idx]
-            else:
-                y_pot_mmed_q_idx = y_pot_mmed_var_q_idx = None
-
-            if p_cfg.qiate_m_opp:
-                y_pot_mopp_q_idx = y_pot_mopp[q_idx]
-                y_pot_mopp_var_q_idx = y_pot_mopp_var[q_idx]
-            else:
-                y_pot_mopp_q_idx = y_pot_mopp_var_q_idx = None
-
-            pot_q = (y_pot[q_idx], y_pot_var[q_idx],
-                     y_pot_mmed_q_idx, y_pot_mmed_var_q_idx,
-                     y_pot_mopp_q_idx, y_pot_mopp_var_q_idx
-                     )
-            results_fut_q = qiate_q(q_value, q_idx, data, weights_all,
-                                    qiate_weights_q=qiate_weights_q, pot_q=pot_q,
-                                    **kw_args,
-                                    )
-            y_pot, y_pot_var, y_pot_mmed, y_pot_mmed_var, y_pot_mopp, y_pot_mopp_var = assign_pot_q(
-                 y_pot, y_pot_var,
-                 y_pot_mmed=y_pot_mmed, y_pot_mmed_var=y_pot_mmed_var, y_pot_mopp=y_pot_mopp,
-                 y_pot_mopp_var=y_pot_mopp_var, results_fut_q=results_fut_q, q_idx=q_idx,
-                 qiate_m_mqiate=p_cfg.qiate_m_mqiate, qiate_m_opp=p_cfg.qiate_m_opp,
-                 )
-            w_qiate, w_qiate_unc, w_censored = assign_w_q(w_qiate, w_qiate_unc, w_censored,
-                                                          results_fut_q, q_idx,
-                                                          )
-    else:
-        y_pot_dim, y_pot_var_dim = y_pot[0].shape, y_pot_var[0].shape
-        if y_pot_mmed is None:
-            y_pot_mmed_dim = y_pot_mmed_var_dim = None
-        else:
-            y_pot_mmed_dim = y_pot_mmed[0].shape
-            y_pot_mmed_var_dim = y_pot_mmed_var[0].shape
-        if y_pot_mopp is None:
-            y_pot_mopp_dim = y_pot_mopp_var_dim = None
-        else:
-            y_pot_mopp_dim = y_pot_mopp[0].shape
-            y_pot_mopp_var_dim = y_pot_mopp_var[0].shape
-
-        if int_cfg.mp_use_old_ray:
-            if ray is None or ray_qiate_mp is None:
-                raise ImportError('int_cfg.mp_use_old_ray=True, but ray is not installed. '
-                                  'Install ray or use the new backend with mp_use_old_ray=False.'
-                                  )
-            data_ref = mcf_ray.ray_put_all(data)
-
-            pot_q = (y_pot_dim, y_pot_var_dim, y_pot_mmed_dim, y_pot_mmed_var_dim, y_pot_mopp_dim,
-                     y_pot_mopp_var_dim,
-                     )
-            still_running = [ray_qiate_mp.remote(q_value, q_idx, data_ref, weights_all,
-                                                 pot_q=pot_q,
-                                                 qiate_weights_q=(w_qiate_dim, w_qiate_unc_dim,
-                                                                  w_censored_dim, w_median,
-                                                                  w_mopp_list[no_of_q_values - 1
-                                                                              - q_idx],
-                                                                  ),
-                                                 weights_only=False,
-                                                 **kw_args,
-                                                 )
-                             for q_idx, q_value in enumerate(q_values)
-                             ]
-            idx = 1
-            pbar = tqdm(total=no_of_q_values, desc='QIATE') if use_tqdm else None
-            try:
-                while len(still_running) > 0:
-                    finished, still_running = ray.wait(still_running, num_returns=1)
-                    finished_res = ray.get(finished)
-                    for results_fut_idx in finished_res:
-                        q_idx = results_fut_idx[8]
-                        (y_pot, y_pot_var, y_pot_mmed, y_pot_mmed_var,
-                         y_pot_mopp, y_pot_mopp_var) = assign_pot_q(
-                             y_pot, y_pot_var,
-                             y_pot_mmed=y_pot_mmed,
-                             y_pot_mmed_var=y_pot_mmed_var,
-                             y_pot_mopp=y_pot_mopp,
-                             y_pot_mopp_var=y_pot_mopp_var,
-                             results_fut_q=results_fut_idx,
-                             q_idx=q_idx,
-                             qiate_m_mqiate=p_cfg.qiate_m_mqiate,
-                             qiate_m_opp=p_cfg.qiate_m_opp,
-                             )
-                        w_qiate, w_qiate_unc, w_censored = assign_w_q(
-                            w_qiate, w_qiate_unc, w_censored,
-                            results_fut_idx, q_idx,
-                            )
-                        if pbar is not None:
-                            pbar.update()
-                        progress_clean_memory(output=output_clean,
-                                              current_idx=idx,
-                                              total=no_of_q_values,
-                                              )
-                        idx += 1
-            finally:
-                if pbar is not None:
-                    pbar.close()
-            *_, finished_res, finished = mcf_ray.ray_del_refs(f1=finished_res, f2=finished,
-                                                              mp_ray_del=int_cfg.mp_ray_del,
-                                                              )
-        else:
-            ray_err_txt='Ray does not start in full QIATE estimation.'
-            fail_txt='Failed to make executor in full QIATE estimation.'
-            with forest_executor_with_shared(int_cfg=int_cfg,
-                                             maxworkers=maxworkers,
-                                             shared_obj=data,
-                                             shared_name='qiate_full_data',
-                                             ray_err_txt=ray_err_txt, fail_txt=fail_txt,
-                                             ) as (executor, data_handle, maxworkers):
-                tasks = [TaskSpec(func=qiate_mp_full_backend,
-                                  kwargs={'q_value': q_value,
-                                          'q_idx': q_idx,
-                                          'data': data_handle,
-                                          'weights_all': weights_all,
-                                          'qiate_weights_q': (w_qiate_dim, w_qiate_unc_dim,
-                                                              w_censored_dim, w_median,
-                                                              w_mopp_list[no_of_q_values-1-q_idx],),
-                                          'pot_q': (y_pot_dim, y_pot_var_dim, y_pot_mmed_dim,
-                                                    y_pot_mmed_var_dim, y_pot_mopp_dim,
-                                                    y_pot_mopp_var_dim,),
-                                          'kw_args': kw_args,
-                                          },
-                                  name=f'qiate_full_{q_idx}',
-                                  )
-                         for q_idx, q_value in enumerate(q_values)
-                         ]
-                idx = 1
-                result_iter = map_task_batches(executor=executor,
-                                               tasks=tasks,
-                                               int_cfg=int_cfg,
-                                               maxworkers=maxworkers,
-                                               min_worker_waves=(4 if int_cfg.mp_backend == 'joblib'
-                                                                 else 1
-                                                                 ),
-                                               )
-                if use_tqdm:
-                    result_iter = tqdm(result_iter, total=len(q_values), desc='QIATE')
-
-                for results_fut_idx in result_iter:
-                    q_idx = results_fut_idx[8]
-                    (y_pot, y_pot_var, y_pot_mmed, y_pot_mmed_var, y_pot_mopp, y_pot_mopp_var,
-                     ) = assign_pot_q(y_pot, y_pot_var,
-                                      y_pot_mmed=y_pot_mmed, y_pot_mmed_var=y_pot_mmed_var,
-                                      y_pot_mopp=y_pot_mopp, y_pot_mopp_var=y_pot_mopp_var,
-                                      results_fut_q=results_fut_idx, q_idx=q_idx,
-                                      qiate_m_mqiate=p_cfg.qiate_m_mqiate,
-                                      qiate_m_opp=p_cfg.qiate_m_opp,
-                                      )
-                    w_qiate, w_qiate_unc, w_censored = assign_w_q(w_qiate, w_qiate_unc, w_censored,
-                                                                  results_fut_idx, q_idx,
-                                                                  )
-                    progress_clean_memory(output=output_clean,
-                                          current_idx=idx, total=no_of_q_values,
-                                          )
-                    idx += 1
+    groups = qiate_groups(q_values, p_cfg.qiate_m_opp)
+    batches = qiate_results(groups, data, median, maxworkers)
+    if use_tqdm:
+        batches = tqdm(batches, total=len(groups), desc='QIATE')
+    for count, batch in enumerate(batches, 1):
+        for idx, level, minus_median, minus_opposite in batch:
+            y_pot[idx], y_pot_var[idx] = level
+            if minus_median is not None:
+                y_pot_mmed[idx], y_pot_mmed_var[idx] = minus_median
+            if minus_opposite is not None:
+                y_pot_mopp[idx], y_pot_mopp_var[idx] = minus_opposite
+        if maxworkers > 1:
+            progress_clean_memory(output=output_clean, current_idx=count, total=len(groups))
 
     if files_to_delete:  # delete temporary files
         for file in files_to_delete:
@@ -456,339 +188,227 @@ def qiate_est(mcf_: 'ModifiedCausalForest',
             )
 
 
-def qiate_mp_backend(*, q_value: Any,
-                     q_idx: int,
-                     data: Any,
-                     weights_all: Any,
-                     kw_args: dict[str, Any],
-                     qiate_weights_q: tuple[Any, Any, Any, Any, Any],
-                     ) -> Any:
-    """Backend-agnostic wrapper for one QIATE task."""
-    return qiate_q(q_value, q_idx, data, weights_all,
-                   **kw_args,
-                   qiate_weights_q=qiate_weights_q,
-                   multi_ray=True,
-                   )
+def qiate_groups(q_values: NDArray[np.floating], opposite: bool) -> list[QuantileGroup]:
+    """Pair each requested quantile with its reflection when a contrast requires it."""
+    if not opposite:
+        return [((i, q),) for i, q in enumerate(q_values)]
+    groups = []
+    paired = set()
+    for i, q in enumerate(q_values):
+        if i in paired:
+            continue
+        # Public quantile grids are symmetric. Allow roundoff in q + (1 - q).
+        j = len(q_values) - 1 - i
+        if not np.isclose(q_values[j], 1 - q, rtol=0, atol=4 * np.finfo(float).eps):
+            raise ValueError('Opposite-quantile comparisons require a symmetric quantile grid.')
+        paired.add(j)
+        groups.append(((i, q),) if i == j else ((i, q), (j, q_values[j])))
+    return groups
 
 
-def qiate_mp_full_backend(*, q_value: Any,
-                          q_idx: int,
-                          data: Any,
-                          weights_all: Any,
-                          qiate_weights_q: tuple[Any, Any, Any, Any, Any],
-                          pot_q: tuple[Any, Any, Any, Any, Any, Any],
-                          kw_args: dict[str, Any],
-                          ) -> Any:
-    """Backend-agnostic wrapper for one full QIATE task."""
-    return qiate_q(q_value, q_idx, data, weights_all, qiate_weights_q=qiate_weights_q, pot_q=pot_q,
-                   weights_only=False, **kw_args, multi_ray=True,
-                   )
-
-
-# @ray.remote
-def _ray_qiate_mp_impl(q_value: list[float] | NDArray[np.floating | float],
-                       q_value_idx: Any,
-                       data: tuple[NDArray[Any], ...],
-                       weights_all: Any, *,
-                       iate_q: tuple[NDArray[Any], dict],
-                       qiate_weights_q: tuple[Any, ...],
-                       pot_q: tuple[Any, ...],
-                       dics: tuple[dict, ...],
-                       parameters: tuple[Any],
-                       iv: bool = False,
-                       weights_only: bool = False,
-                       zero_tol: float = 1e-10,
-                       ) -> tuple[Any]:
-    """Make function compatible with Ray."""
-    return qiate_q(q_value, q_value_idx, data, weights_all,
-                   iate_q=iate_q, qiate_weights_q=qiate_weights_q, pot_q=pot_q, dics=dics,
-                   parameters=parameters, multi_ray=True, iv=iv, weights_only=weights_only,
-                   zero_tol=zero_tol,
-                   )
-
-
-ray_qiate_mp = ray.remote(_ray_qiate_mp_impl) if ray is not None else None
-
-
-def qiate_q(q_value: list[float] | NDArray[np.floating | float],
-            q_value_idx: Any,
-            data: tuple[NDArray[Any], ...],
-            weights_all: Any, *,
-            iate_q: tuple[NDArray[Any], dict],
-            qiate_weights_q: tuple[Any, ...],
-            pot_q: tuple[Any, ...],
-            dics: tuple[dict, ...],
-            parameters: tuple[Any],
-            multi_ray: bool = False,
-            iv: bool = False,
-            weights_only: bool = False,
-            zero_tol: float = 1e-10,
-            ) -> tuple[Any, Any, Any, Any, Any, Any,
-                       NDArray[Any], NDArray[Any], Any, NDArray[Any],
-                       ]:
-    """Compute QIATEs and their variances."""
-    # Unpack variables
-    y_dat, cl_dat, w_dat, d_p, w_p = data
-    iate_q_np, iate_q_key_dic = iate_q
-    gen_cfg, int_cfg, p_cfg, p_ba_cfg = dics
-    sum_tol = int_cfg.sum_tol
-    i_d_val, t_probs, no_of_out, bandw_q, kernel, qiate_m_mqiate, qiate_m_opp = parameters
-    y_pot_q = y_pot_var_q = y_pot_mmed_q = y_pot_mmed_var_q = None
-    y_pot_mopp_q = y_pot_mopp_var_q = None
-    if multi_ray:  # Needed because object is otherwise 'read_only'
-        w_qiate_q_dim, w_qiate_unc_q_dim, w_censored_q_dim, w_median, w_opp = qiate_weights_q
-        w_qiate_q = np.zeros(w_qiate_q_dim)
-        w_qiate_unc_q = np.zeros(w_qiate_unc_q_dim)
-        w_censored_q = np.zeros(w_censored_q_dim)
-        if not weights_only:
-            (y_pot_q_dim, y_pot_var_q_dim, y_pot_mmed_q_dim, y_pot_mmed_var_q_dim, y_pot_mopp_q_dim,
-             y_pot_mopp_var_q_dim,) = pot_q
-            y_pot_q = np.zeros(y_pot_q_dim)
-            y_pot_var_q = np.zeros(y_pot_var_q_dim)
-
-            if y_pot_mmed_q_dim is None:
-                y_pot_mmed_q = y_pot_mmed_var_q = None
-            else:
-                y_pot_mmed_q = np.zeros(y_pot_mmed_q_dim)
-                y_pot_mmed_var_q = np.zeros(y_pot_mmed_var_q_dim)
-
-            if y_pot_mopp_q_dim is None:
-                y_pot_mopp_q = y_pot_mopp_var_q = None
-            else:
-                y_pot_mopp_q = np.zeros(y_pot_mopp_q_dim)
-                y_pot_mopp_var_q = np.zeros(y_pot_mopp_var_q_dim)
-
+def qiate_results(groups: list[QuantileGroup], data: QiateData,
+                  median: QiateLevelWeights | None, maxworkers: int) -> Iterator[list[QiateResult]]:
+    """Run the same quantile calculations in serial or on the configured parallel backend."""
+    # Expose arrays individually to backends that share large arrays through memory maps.
+    inputs = vars(data)
+    if maxworkers == 1:
+        for group in groups:
+            yield qiate_group(group, inputs, median)
+    elif data.int_cfg.mp_use_old_ray:
+        data_ref, median_ref = mcf_ray.ray_put_all(inputs, median)
+        pending = [ray_qiate_mp.remote(group, data_ref, median_ref) for group in groups]
+        while pending:
+            finished, pending = ray.wait(pending, num_returns=1)
+            yield ray.get(finished[0])
     else:
-        w_qiate_q, w_qiate_unc_q, w_censored_q, w_median, w_opp = qiate_weights_q
+        with forest_executor_with_shared(int_cfg=data.int_cfg, maxworkers=maxworkers,
+                                         shared_obj=inputs, shared_name='qiate_data',
+                                         ray_err_txt='Ray does not start in QIATE estimation.',
+                                         fail_txt='Failed to make executor in QIATE estimation.'
+                                         ) as (executor, data_handle, maxworkers):
+            median_handle = (executor.put_shared(median, name='qiate_median')
+                             if median is not None else None)
+            tasks = [TaskSpec(func=qiate_group, args=(group, data_handle, median_handle),
+                              name=f'qiate_{group[0][0]}') for group in groups]
+            yield from map_task_batches(executor=executor, tasks=tasks, int_cfg=data.int_cfg,
+                                        maxworkers=maxworkers,
+                                        min_worker_waves=4 if data.int_cfg.mp_backend == 'joblib'
+                                        else 1)
 
-        if not weights_only:
-            (y_pot_q, y_pot_var_q, y_pot_mmed_q, y_pot_mmed_var_q, y_pot_mopp_q, y_pot_mopp_var_q
-             ) = pot_q
 
-    # Define frequently used variables
-    d_values = gen_cfg.d_values
-    no_of_comp, n_y = len(iate_q_key_dic), len(y_dat)
+def qiate_group(group: QuantileGroup, inputs: dict[str, Any],
+                median: QiateLevelWeights | None) -> list[QiateResult]:
+    """Estimate levels and requested comparisons from one set of weights per quantile."""
+    data = QiateData(**inputs)
+    levels = [median if median is not None and abs(q - 0.5) <= np.finfo(float).eps
+              else qiate_level_weights(q, data) for _, q in group]
+    results = []
+    for pos, (idx, _) in enumerate(group):
+        level, uncapped = levels[pos]
+        minus_median = (qiate_potentials(uncapped, data, reference=median[1])
+                        if median is not None else None)
+        minus_opposite = (qiate_potentials(uncapped, data, reference=levels[-1 - pos][1])
+                          if data.p_cfg.qiate_m_opp else None)
+        results.append((idx, level, minus_median, minus_opposite))
+    return results
 
-    weights_q, relevant_data_q, w_q = get_w_rel_q(
-        iate_q_np, iate_q_key_dic, q_value, weights_all,
-        bandwidth=bandw_q, kernel_str=kernel, no_of_outcomes=no_of_out,
-        w_is_csr=int_cfg.weight_as_sparse, zero_tol=int_cfg.zero_tol,
-        )
-    if gen_cfg.weighted:
-        w_p_q = [[w_p[relevant_data_q[comparison][out_idx]]
-                  for out_idx in range(no_of_out)]
-                 for comparison in range(no_of_comp)]
+
+ray_qiate_mp = ray.remote(qiate_group) if ray is not None else None
+
+
+def qiate_level_weights(quantile: float, data: QiateData, *,
+                        compute_level: bool = True) -> QiateLevelWeights:
+    """Evaluate the level immediately and retain only uncapped weights for contrasts."""
+    capped, uncapped = qiate_weights(quantile, data, cap_weights=compute_level)
+    level = qiate_potentials(capped, data) if compute_level else None
+    return level, uncapped
+
+
+def qiate_weights(q_value: float, data: QiateData, *, cap_weights: bool = True) -> QiateWeights:
+    """Aggregate and normalise donor weights for each comparison, treatment arm and outcome."""
+    gen_cfg, int_cfg, p_cfg = data.gen_cfg, data.int_cfg, data.p_cfg
+    no_of_comp, no_of_out = len(data.comparisons), data.y.shape[1]
+    shape = (no_of_comp, 2, len(data.y), no_of_out)
+    uncapped = np.zeros(shape)
+    capped = np.empty_like(uncapped) if cap_weights and p_cfg.max_weight_share < 1 else uncapped
+    forest = data.weights
+    if ray is not None and isinstance(forest, ray.ObjectRef):
+        forest = ray.get(forest)
+    if int_cfg.weight_as_sparse:
+        forest = [matrix.tocsr(copy=False) for matrix in forest]
+    kernel = 1 if data.kernel == 'epanechikov' else 2
     if p_cfg.choice_based_sampling:
-        if d_p is None:
+        if data.d_pred is None:
             raise ValueError('Choice-based sampling requires prediction treatments d_p.')
-        d_p_main = np.asarray(d_p)
-        if d_p_main.ndim > 1:
-            d_p_main = d_p_main[:, 0]
+        main_d = np.asarray(data.d_pred).reshape(len(data.d_pred), -1)[:, 0]
 
-        d_p_q = [[d_p_main[relevant_data_q[comparison][out_idx]]
-                  for out_idx in range(no_of_out)] for comparison in range(no_of_comp)
-                 ]
-    else:
-        d_p_q = None
-    # Types and dimension of important variables
-    # - QIATE Weights (for potential outcomes):
-    # -- w_qiate_q, w_qiate_unc_q: 4D arr (no_of_comparisons, 2, n_y, no_of_out)
-    # -- w_censored_q: 3D array           (no_of_comparisons, 2, no_of_out)
-    # -- w_median: 4D array               (no_of_comparisons, 2, n_y, no_of_out)
-    # -- w_opp: 4D array                  (no_of_comparisons, 2, n_y, no_of_out)
-    # Potential outcomes
-    # - y_pot_q, y_pot_var_q, y_pot_mmed_q, y_pot_mmed_var_q
-    # -- 3D array:                        (no_of_comparisons, 2, no_of_out)
+    for outcome in range(no_of_out):
+        for comp, first, second in data.comparisons.values():
+            selected, factors = qiate_rank_selection(data.ranks[:, comp, outcome], q_value,
+                                                     data.bandwidth, kernel, int_cfg.zero_tol)
+            if gen_cfg.weighted:
+                sample_weights = data.w_pred[selected].reshape(-1)
+            if p_cfg.choice_based_sampling:
+                # Prediction treatments have already been encoded in gen_cfg.d_values.
+                positions = np.searchsorted(gen_cfg.d_values, main_d[selected])
+                if (np.any(positions >= gen_cfg.no_of_treat)
+                        or not np.array_equal(np.asarray(gen_cfg.d_values)[positions],
+                                              main_d[selected])):
+                    raise ValueError('Prediction treatments do not match the fitted treatments.')
+                choice_probs = np.asarray(p_cfg.choice_based_probs)[positions]
 
-    # Weights: weights_q, relevant_data_q, w_q
-    # Type: List (no_of_comparisons) of Lists (no_of_outcomes) of objects
-    # - object of weights_q: List of 2 2D arrays (relevant n_p x n_y) (if crs)
-    # - array of relevant_data_q: 1D of Boolean (all n_p elements)
-    # - w_q:  1D of float (relevant n_p obs) - kernel weights in n_p
-
-    # Step 1: Aggregate weights
-    for out_idx in range(no_of_out):               # Outcomes
-        for comp_idx in range(no_of_comp):         # Comparisons
-            if int_cfg.weight_as_sparse:
-                n_x = weights_q[comp_idx][out_idx][0].shape[0]
-            else:
-                n_x = len(weights_q[comp_idx][out_idx])
-            for n_idx in range(n_x):               # relevant n_p observations
-                for t_idx in range(2):             # Both relevant treatments
-                    w_q_add = np.zeros((n_y))
+            for arm, treatment in enumerate((first, second)):
+                row = uncapped[comp, arm, :, outcome]
+                if int_cfg.weight_as_sparse:
+                    matrix = forest[treatment]
+                for i, pred_idx in enumerate(selected):
                     if int_cfg.weight_as_sparse:
-                        w_mat = weights_q[comp_idx][out_idx][t_idx]
-                        w_index, w_i = sparse_row_indices_weights(w_mat, n_idx)
-                    else:  # Ind weights > 0
-                        w_index = weights_q[comp_idx][out_idx][n_idx][t_idx][0].copy()
-                        w_i = weights_q[comp_idx][out_idx][n_idx][t_idx][1].copy()
-                    if gen_cfg.weighted:
-                        w_i = w_i * w_dat[w_index].reshape(-1)
-                    w_i_sum = np.sum(w_i)
-                    if abs(w_i_sum) > zero_tol and not 1-sum_tol < w_i_sum < 1+sum_tol:
-                        w_i = w_i / w_i_sum
-                    if gen_cfg.weighted:
-                        w_i = w_i * w_p_q[comp_idx][out_idx][n_idx]
-                    w_i = w_i * w_q[comp_idx][out_idx][n_idx]
-                    if p_cfg.choice_based_sampling:
-                        d_value = d_p_q[comp_idx][out_idx][n_idx]
-                        i_pos = i_d_val[np.isclose(d_value, d_values, atol=zero_tol, rtol=zero_tol)]
-                        if i_pos.size != 1:
-                            raise ValueError('Could not uniquely identify treatment '
-                                             f'{d_value!r} in d_values.'
-                                             )
-                        w_q_add[w_index] = w_i * t_probs[int(i_pos[0])]
+                        # These views are read-only here, including for shared worker inputs.
+                        start, stop = matrix.indptr[pred_idx], matrix.indptr[pred_idx + 1]
+                        idx, weights = matrix.indices[start:stop], matrix.data[start:stop]
                     else:
-                        w_q_add[w_index] = w_i.copy()
-                    w_qiate_q[comp_idx, t_idx, :, out_idx] += w_q_add
+                        idx, weights = forest[pred_idx][treatment]
+                    if gen_cfg.weighted:
+                        weights = weights * data.w_train[idx].reshape(-1)
+                    total = np.sum(weights)
+                    if (abs(total) > int_cfg.zero_tol
+                            and not 1-int_cfg.sum_tol < total < 1+int_cfg.sum_tol):
+                        weights = weights / total
+                    if gen_cfg.weighted:
+                        weights = weights * sample_weights[i]
+                    weights = weights * factors[i]
+                    if p_cfg.choice_based_sampling:
+                        weights = weights * choice_probs[i]
+                    row[idx] += weights
 
-    # Step 2: Get potential outcomes for particular q_value
-            sum_w_qiate_q = np.sum(w_qiate_q, axis=2)
-            # regression bias adjustment is unsupported for QIATE.
-            for t_idx in range(2):
-                w_median_ = w_median[comp_idx, t_idx, :, out_idx] if w_median is not None else None
-                w_opp_ = w_opp[comp_idx, t_idx, :, out_idx] if w_opp is not None else None
-
-                (w_qiate_q[comp_idx, t_idx, :, out_idx], w_diff_med, w_diff_opp,
-                 w_censored_q[comp_idx, t_idx, out_idx], w_qiate_unc_q[comp_idx, t_idx, :, out_idx]
-                 ) = w_qiate_func(sum_w_qiate_q[comp_idx, t_idx, out_idx],
-                                  w_qiate_q[comp_idx, t_idx, :, out_idx],
-                                  w_censored_q[comp_idx, t_idx, out_idx],
-                                  w_mmed=w_median_, w_mopp=w_opp_,
-                                  compute_w_diff_med=qiate_m_mqiate,
-                                  compute_w_diff_opp=qiate_m_opp,
-                                  max_weight_share=p_cfg.max_weight_share,
-                                  iv=iv, zero_tol=int_cfg.zero_tol, sum_tol=int_cfg.sum_tol,
-                                  p_ba_yes=p_ba_cfg.yes,
-                                  )
-                if not weights_only:
-                    ret = mcf_est.weight_var(
-                        w_qiate_q[comp_idx, t_idx, :, out_idx],
-                        y_dat[:, out_idx], cl_dat, p_cfg,
-                        residual_dat=None, bootstrap=p_cfg.se_boot_qiate,
-                        keep_all=int_cfg.keep_w0, se_yes=p_cfg.qiate_se,
-                        normalize=not iv,
-                        zero_tol=int_cfg.zero_tol, sum_tol = int_cfg.sum_tol,
-                        seed=123345, min_obs=5,
-                        )
-                    y_pot_q[comp_idx, t_idx, out_idx] = ret[0]
-                    if p_cfg.qiate_se:
-                        y_pot_var_q[comp_idx, t_idx, out_idx] = ret[1]
-
-                    if qiate_m_mqiate:
-                        ret2 = mcf_est.weight_var(w_diff_med, y_dat[:, out_idx], cl_dat, p_cfg,
-                                                  residual_dat=None, normalize=False,
-                                                  bootstrap=p_cfg.se_boot_qiate,
-                                                  keep_all=int_cfg.keep_w0,
-                                                  se_yes=p_cfg.qiate_se,
-                                                  zero_tol=int_cfg.zero_tol,
-                                                  sum_tol=int_cfg.sum_tol, seed=123345, min_obs=5,
-                                                  )
-                        y_pot_mmed_q[comp_idx, t_idx, out_idx] = ret2[0]
-                        if p_cfg.qiate_se:
-                            y_pot_mmed_var_q[comp_idx, t_idx, out_idx] = ret2[1]
-
-                    if qiate_m_opp:
-                        ret2 = mcf_est.weight_var(w_diff_opp, y_dat[:, out_idx], cl_dat, p_cfg,
-                                                  residual_dat=None, normalize=False,
-                                                  bootstrap=p_cfg.se_boot_qiate,
-                                                  keep_all=int_cfg.keep_w0, se_yes=p_cfg.qiate_se,
-                                                  zero_tol=int_cfg.zero_tol,
-                                                  sum_tol=int_cfg.sum_tol, seed=123345, min_obs=5,
-                                                  )
-                        y_pot_mopp_q[comp_idx, t_idx, out_idx] = ret2[0]
-                        if p_cfg.qiate_se:
-                            y_pot_mopp_var_q[comp_idx, t_idx, out_idx] = ret2[1]
-
-    if weights_only:
-        return (None, None, None, None, None, None, w_qiate_q, w_qiate_unc_q, q_value_idx,
-                w_censored_q
-                )
-    if y_pot_mmed_var_q is not None:
-        y_pot_mmed_var_q[np.abs(y_pot_mmed_q) < int_cfg.zero_tol] = 0
-    if y_pot_mopp_var_q is not None:
-        y_pot_mopp_var_q[np.abs(y_pot_mopp_q) < int_cfg.zero_tol] = 0
-
-    return (y_pot_q, y_pot_var_q, y_pot_mmed_q, y_pot_mmed_var_q, y_pot_mopp_q, y_pot_mopp_var_q,
-            w_qiate_q, w_qiate_unc_q, q_value_idx, w_censored_q
-            )
+    totals = np.sum(uncapped, axis=2)
+    for comp, arm, outcome in np.ndindex(totals.shape):
+        row = uncapped[comp, arm, :, outcome]
+        total = totals[comp, arm, outcome]
+        if total > int_cfg.sum_tol and not 1-int_cfg.sum_tol < total < 1+int_cfg.sum_tol:
+            row /= total
+        if capped is not uncapped:
+            if data.iv:
+                limited, _, _ = bound_norm_weights_not_one(row, p_cfg.max_weight_share,
+                                                           zero_tol=int_cfg.zero_tol,
+                                                           sum_tol=int_cfg.sum_tol)
+            else:
+                limited, _, _ = bound_norm_weights(row, max_weight_share=p_cfg.max_weight_share,
+                                                   zero_tol=int_cfg.zero_tol,
+                                                   sum_tol=int_cfg.sum_tol)
+            capped[comp, arm, :, outcome] = limited
+    return capped, uncapped
 
 
-def assign_pot_q(y_pot: NDArray[any],
-                 y_pot_var: NDArray[any] | None, *,
-                 y_pot_mmed: NDArray[any],
-                 y_pot_mmed_var: NDArray[any] | None,
-                 y_pot_mopp: NDArray[any],
-                 y_pot_mopp_var: NDArray[any] | None,
-                 results_fut_q: Any,
-                 q_idx: int,
-                 qiate_m_mqiate: NDArray[any] | None,
-                 qiate_m_opp: NDArray[any] | None,
-                 ) -> tuple[NDArray[any], NDArray[any] | None,
-                            NDArray[any], NDArray[any] | None,
-                            NDArray[any], NDArray[any] | None,
-                            ]:
-    """Reduce repetetive code."""
-    y_pot[q_idx] = results_fut_q[0]
-    y_pot_var[q_idx] = results_fut_q[1]
-    if qiate_m_mqiate:
-        y_pot_mmed[q_idx] = results_fut_q[2]
-        y_pot_mmed_var[q_idx] = results_fut_q[3]
-    if qiate_m_opp:
-        y_pot_mopp[q_idx] = results_fut_q[4]
-        y_pot_mopp_var[q_idx] = results_fut_q[5]
+def qiate_potentials(weights: NDArray[np.floating], data: QiateData, *,
+                     reference: NDArray[np.floating] | None = None) -> QiatePotentials:
+    """Evaluate one quantile or its difference from a reference on the same donor rows."""
+    p_cfg, int_cfg = data.p_cfg, data.int_cfg
+    potentials = np.empty((weights.shape[0], 2, data.y.shape[1]))
+    variances = np.zeros_like(potentials)
+    for comp, arm, outcome in np.ndindex(potentials.shape):
+        row = weights[comp, arm, :, outcome]
+        reference_row = None
+        if reference is not None:
+            reference_row = reference[comp, arm, :, outcome]
+            row = row - reference_row
+        point, variance, _ = mcf_est.weight_var(
+            row, data.y[:, outcome], data.clusters, p_cfg,
+            normalize=reference is None and not data.iv,
+            w_reference=None if data.iv else reference_row, unit_reference=True,
+            bootstrap=p_cfg.se_boot_qiate, keep_all=int_cfg.keep_w0, se_yes=p_cfg.qiate_se,
+            zero_tol=int_cfg.zero_tol, sum_tol=int_cfg.sum_tol)
+        potentials[comp, arm, outcome] = point
+        if p_cfg.qiate_se:
+            variances[comp, arm, outcome] = variance
 
-    return y_pot, y_pot_var, y_pot_mmed, y_pot_mmed_var, y_pot_mopp, y_pot_mopp_var
-
-
-def assign_w_q(w_qiate: NDArray[Any],
-               w_qiate_unc: NDArray[Any],
-               w_censored: NDArray[Any],
-               results_fut_q: Any,
-               q_idx: int,
-               ) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any]]:
-    """Reduce repetetive code."""
-    w_qiate[q_idx] = results_fut_q[6]
-    w_qiate_unc[q_idx] = results_fut_q[7]
-    w_censored[q_idx] = results_fut_q[9]
-
-    return w_qiate, w_qiate_unc, w_censored
+    if data.clusters is not None and p_cfg.qiate_se:
+        variances = qiate_cluster_variance(variances, weights, data.y,
+                                           mcf_vi.cluster_index(data.clusters), p_cfg, int_cfg,
+                                           reference=reference, iv=data.iv)
+    return potentials, variances
 
 
-def w_qiate_func(sum_w_qiate: NDArray[Any],
-                 w_qiate_q: NDArray[Any],
-                 w_censored_q: NDArray[Any], *,
-                 w_mmed: NDArray[Any],
-                 w_mopp: NDArray[Any],
-                 compute_w_diff_med: bool,
-                 compute_w_diff_opp: bool,
-                 max_weight_share: float | np.floating,
-                 iv: bool = False,
-                 zero_tol: float = 1e-10,
-                 sum_tol: float = 1e-8,
-                 p_ba_yes: bool = False,
-                 ) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any]]:
-    """Compute weights for discrete case."""
-    if (not 1-sum_tol < sum_w_qiate < 1+sum_tol) and (sum_w_qiate > sum_tol):
-        w_qiate_q = w_qiate_q / sum_w_qiate
-    w_qiate_unc_q = w_qiate_q
+def qiate_cluster_variance(marginals: NDArray[np.floating],
+                           weights: NDArray[np.floating],
+                           outcomes: NDArray[np.floating],
+                           clusters: mcf_vi.ClusterIndex,
+                           p_cfg: 'PCfg',
+                           int_cfg: 'IntCfg', *,
+                           reference: NDArray[np.floating] | None = None,
+                           iv: bool = False,
+                           ) -> mcf_vi.VersionVariance:
+    """Match the two arms within clusters using each outcome's own quantile weights."""
+    result = mcf_vi.wrap(marginals, True)
+    for out_idx in range(outcomes.shape[1]):
+        out = slice(out_idx, out_idx + 1)
+        pair = mcf_vi.cluster_variance(
+            marginals[:, :, out], weights[:, :, :, out_idx], outcomes[:, out], clusters, p_cfg,
+            reference=None if reference is None else reference[:, :, :, out_idx],
+            bootstrap=p_cfg.se_boot_qiate, keep_all=int_cfg.keep_w0,
+            zero_tol=int_cfg.zero_tol, sum_tol=int_cfg.sum_tol, normalize=not iv)
+        mcf_vi.assign(result, (slice(None), slice(None), out), pair)
+    return result
 
-    if max_weight_share < 1:
-        if iv:
-            w_qiate_q, _, w_censored_q = bound_norm_weights_not_one(w_qiate_q, max_weight_share,
-                                                                    zero_tol=zero_tol,
-                                                                    sum_tol=sum_tol,
-                                                                    )
-        else:
-            w_qiate_q, _, w_censored_q = bound_norm_weights(w_qiate_q,
-                                                            max_weight_share=max_weight_share,
-                                                            zero_tol=zero_tol, sum_tol=sum_tol,
-                                                            negative_weights_possible=p_ba_yes,
-                                                            )
-    w_diff_med = w_qiate_unc_q - w_mmed if compute_w_diff_med else None
-    w_diff_opp = w_qiate_unc_q - w_mopp if compute_w_diff_opp else None
 
-    return w_qiate_q, w_diff_med, w_diff_opp, w_censored_q, w_qiate_unc_q
+def qiate_rank_selection(ranks: NDArray[np.floating], quantile: float | np.floating,
+                         bandwidth: float | np.floating | None, kernel: int,
+                         zero_tol: float) -> tuple[NDArray[np.intp], NDArray[np.floating]]:
+    """Select prediction rows for one outcome and comparison, in their original order."""
+    distance = ranks - np.quantile(ranks, quantile)
+    if bandwidth is not None:
+        weights = kernel_proc(distance / bandwidth, kernel)
+        selected = np.flatnonzero(weights > zero_tol)
+        if selected.size:
+            weights = weights[selected]
+            return selected, weights / np.sum(weights) * len(weights)
+
+    # Select every tie at the closest rank, using the lower rank for equidistant values.
+    distance = np.abs(distance)
+    closest = np.min(ranks[distance == np.min(distance)])
+    selected = np.flatnonzero(ranks == closest)
+    weights = np.ones(len(selected))
+    return selected, weights / np.sum(weights) * len(weights)
 
 
 def get_w_rel_q(iate_q_np: NDArray[Any],
@@ -797,14 +417,14 @@ def get_w_rel_q(iate_q_np: NDArray[Any],
                 weights_all_ref: Any, *,
                 no_of_outcomes: int = 1,
                 bandwidth: float | np.floating | None = 1,
-                kernel_str: str = 'epanechikov',
+                kernel_str: str | None = 'epanechikov',
                 w_is_csr: bool = False,
                 zero_tol: float = 1e-10,
                 ) -> tuple[list[list[Any]],
                            list[list[NDArray[np.bool_]]],
                            list[list[NDArray[Any]]]
                            ]:
-    """Get relevant observations and their weights."""
+    """Return selected forest rows, masks and kernel weights for each comparison and outcome."""
     # Get neighbouring observation (comparison specific)
     no_of_comparisons = len(iate_q_key_dic)
     weights = [[None for _ in range(no_of_outcomes)] for _ in range(no_of_comparisons)]
@@ -821,63 +441,19 @@ def get_w_rel_q(iate_q_np: NDArray[Any],
     for value in iate_q_key_dic.values():   # Treatment comparisons
         for out_idx in range(no_of_outcomes):
             order_dat = iate_q_np[:, value[0], out_idx]
-            quantil = np.quantile(order_dat, q_val)
-
-            arg = order_dat - quantil
-            if bandwidth is None:
-                # If no smoothing use observations closest to quantil
-                w_q_val = np.zeros_like(arg)
-                no_closest = 1
-                for _ in range(no_closest):
-                    idx = np.argmin(abs(arg))
-                    w_q_val[idx] = 1
-                    arg[idx] += 1e100
-            else:
-                w_q_val = kernel_proc(arg / bandwidth, kernel)
-
-            relevant_data_points = w_q_val > zero_tol
-
-            if not np.any(relevant_data_points):
-                closest_idx = int(np.argmin(np.abs(arg)))
-                w_q_val = np.zeros_like(arg)
-                w_q_val[closest_idx] = 1.0
-                relevant_data_points = w_q_val > zero_tol
-
-            w_q_val = w_q_val[relevant_data_points]
-            w_q_val = w_q_val / np.sum(w_q_val) * len(w_q_val)
-
+            selected, factors = qiate_rank_selection(order_dat, q_val, bandwidth, kernel, zero_tol)
             if w_is_csr:
-                weights[value[0]][out_idx] = [weights_all[t_idx][relevant_data_points, :]
-                                              for t_idx in value[1:]
-                                              ]
+                weights[value[0]][out_idx] = [weights_all[t_idx][selected, :]
+                                              for t_idx in value[1:]]
             else:
-                # Remove n_p data that are not needed
-                reduce_n = list(
-                    compress(weights_all, relevant_data_points))
-                # Remove all treatments not relevant for comparison
-                n_x = len(reduce_n)
-                weights[value[0]][out_idx] = [[reduce_n[n_idx][t_idx]
-                                               for t_idx in value[1:]]
-                                              for n_idx in range(n_x)
-                                              ]
-            w_q[value[0]][out_idx] = w_q_val.copy()
-            relevant_data[value[0]][out_idx] = relevant_data_points.copy()
+                weights[value[0]][out_idx] = [[weights_all[i][t_idx] for t_idx in value[1:]]
+                                              for i in selected]
+            mask = np.zeros(len(order_dat), dtype=bool)
+            mask[selected] = True
+            w_q[value[0]][out_idx] = factors
+            relevant_data[value[0]][out_idx] = mask
 
     return weights, relevant_data, w_q
-
-
-def initialise_weights_qiate(no_of_qval: int,
-                             no_of_comparisons: int,
-                             n_y: int,
-                             no_of_out: int,
-                             ) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any]]:
-    """Initialize weights."""
-    w_qiate = np.zeros((no_of_qval, no_of_comparisons, 2, n_y, no_of_out))
-    w_qiate_unc = np.zeros_like(w_qiate)
-    w_censored = np.zeros((no_of_qval, no_of_comparisons, 2, no_of_out))
-    w_median = np.zeros((no_of_comparisons, 2, n_y, no_of_out))
-
-    return w_qiate, w_qiate_unc, w_censored, w_median
 
 
 def initialise_pot_qiate(no_of_qval: int,
@@ -993,12 +569,14 @@ def get_comparison_labels(no_of_treat: int,
 
 
 def get_iate_order(y_pot: NDArray[Any],
-                   y_pot_var: NDArray[Any] | None,
+                   y_pot_var: mcf_vi.Variance,
                    no_of_treat: int,
                    no_of_out: int,
                    p_cfg: 'PCfg',
                    ) -> tuple[NDArray[Any], dict]:
     """Compute the position for IATE and also a key to find it later."""
+    if p_cfg.qiate_bias_adjust and y_pot_var is None:
+        raise ValueError('QIATE rank adjustment requires IATE standard errors.')
     obs = len(y_pot)
     quantile_key_dic = {}
     quantile_np = np.empty((obs, round(no_of_treat * (no_of_treat - 1) / 2), no_of_out))
@@ -1010,10 +588,15 @@ def get_iate_order(y_pot: NDArray[Any],
             key_str = str1 + str(t2_idx)
             for o_idx in range(no_of_out):
                 iate = y_pot[:, t2_idx, o_idx] - y_pot[:, t1_idx, o_idx]
-                quantile_np[:, running_idx, o_idx] = (np.argsort(np.argsort(iate)) + 0.5) / obs
+                ranks = rankdata(iate, method='average', nan_policy='raise')
+                quantile_np[:, running_idx, o_idx] = (ranks - 0.5) / obs
 
                 if p_cfg.qiate_bias_adjust:
-                    iate_se = np.sqrt(y_pot_var[:, t2_idx, o_idx] + y_pot_var[:, t1_idx, o_idx])
+                    variance = mcf_vi.take(y_pot_var, (slice(None), slice(None), o_idx))
+                    iate_var = mcf_vi.pair_variance(variance, t1_idx, t2_idx, axis=1)
+                    if np.any(iate_var < 0):
+                        raise ValueError('QIATE rank adjustment requires nonnegative variances.')
+                    iate_se = np.sqrt(iate_var)
                     quantile_np[:, running_idx, o_idx] = bias_adjust_qiate(
                         quantile_np[:, running_idx, o_idx], iate, iate_se,
                         draws=p_cfg.qiate_bias_adjust_draws,
@@ -1087,26 +670,21 @@ def bias_adjust_value(iate_np: NDArray[Any],
                       iate_se_np: NDArray[Any],
                       tolerance_0_1: float | np.floating = 1e-10,
                       ) -> NDArray[Any]:
-    """Bias adjustment of IATE keeping quantile position."""
-    obs = len(iate_np)
-    bias = norm.ppf(iate_quantile_np.clip(min=tolerance_0_1, max=1 - tolerance_0_1),
-                    loc=np.zeros(obs),
-                    scale=iate_se_np,
-                    )
-    iate_bias_adjust_np = iate_np - bias
-
-    return iate_bias_adjust_np
+    """Subtract the normal-quantile displacement at each IATE's observed rank."""
+    if not np.isfinite(iate_se_np).all() or np.any(iate_se_np < 0):
+        raise ValueError('QIATE rank adjustment requires finite, nonnegative IATE standard errors.')
+    quantiles = np.clip(iate_quantile_np, tolerance_0_1, 1 - tolerance_0_1)
+    return iate_np - iate_se_np * norm.ppf(quantiles)
 
 
 def switch_ranks(iate_bias_adjust_np: NDArray[Any],
                  iate_np: NDArray[Any],
                  ) -> NDArray[Any]:
-    """Find quantiles of bias adjusted IATEs in old distribution of IATEs."""
-    iate_bias_adjust_np_sorted = np.sort(iate_bias_adjust_np)
-    indices = np.searchsorted(iate_bias_adjust_np_sorted, iate_np, side='right')
-    quantile_iate_adj_np = (indices + 0.5) / len(iate_np)
-
-    return quantile_iate_adj_np
+    """Locate original IATEs in the corrected distribution, assigning half mass to ties."""
+    corrected = np.sort(iate_bias_adjust_np)
+    below = np.searchsorted(corrected, iate_np, side='left')
+    below_or_equal = np.searchsorted(corrected, iate_np, side='right')
+    return (below + below_or_equal) / (2 * len(corrected))
 
 
 def simex_diff_rank_adjustment(iate_est_rank: NDArray[Any],
@@ -1231,6 +809,7 @@ def qiate_effects_print(mcf_: 'ModifiedCausalForest',
     warnings.filterwarnings('error', category=RuntimeWarning)
     try:
         for o_idx in range(no_of_out):
+            outcome_key = (slice(None), slice(None), o_idx)
             if gen_cfg.with_output:
                 txt += '\n' + '-' * 100 + f'\nOutcome variable: {var_cfg.y_name[o_idx]}      '
                 txt += 'Reference population: All'
@@ -1241,8 +820,9 @@ def qiate_effects_print(mcf_: 'ModifiedCausalForest',
             ret_qiate_mopp = [None for _ in range(no_of_qval)] if m_opp_yes else None
 
             for q_idx, _ in enumerate(q_values):
+                variance = mcf_vi.take(y_pot_var[q_idx], outcome_key)
                 ret = mcf_est.effect_from_potential(y_pot[q_idx][:, :, o_idx],
-                                                    y_pot_var[q_idx][:, :, o_idx],
+                                                    variance,
                                                     gen_cfg.d_values, continuous=continuous,
                                                     sequential=True, sequential_dic=seq_dic,
                                                     se_yes=p_cfg.qiate_se
@@ -1253,8 +833,9 @@ def qiate_effects_print(mcf_: 'ModifiedCausalForest',
                     qiate_se[q_idx, o_idx, :] = ret[1]
 
                 if m_med_yes:
+                    variance = mcf_vi.take(y_pot_m_med_var[q_idx], outcome_key)
                     ret = mcf_est.effect_from_potential(y_pot_m_med[q_idx][:, :, o_idx],
-                                                        y_pot_m_med_var[q_idx][:, :, o_idx],
+                                                        variance,
                                                         gen_cfg.d_values, continuous=continuous,
                                                         sequential=True, sequential_dic=seq_dic,
                                                         se_yes=p_cfg.qiate_se,
@@ -1265,8 +846,9 @@ def qiate_effects_print(mcf_: 'ModifiedCausalForest',
                         qiate_mmed_se[q_idx, o_idx, :] = ret[1]
 
                 if m_opp_yes:
+                    variance = mcf_vi.take(y_pot_m_opp_var[q_idx], outcome_key)
                     ret = mcf_est.effect_from_potential(y_pot_m_opp[q_idx][:, :, o_idx],
-                                                        y_pot_m_opp_var[q_idx][:, :, o_idx],
+                                                        variance,
                                                         gen_cfg.d_values, continuous=continuous,
                                                         sequential=True, sequential_dic=seq_dic,
                                                         se_yes=p_cfg.qiate_se,

@@ -12,6 +12,7 @@ import numpy as np
 import pandas as pd
 
 if TYPE_CHECKING:
+    from mcf.optpolicy_evaluation import PolicyTreeWelfareImportance
     from mcf.optpolicy_main import OptimalPolicy, OptimalPolicyVersions
 
 
@@ -125,7 +126,9 @@ def opt_allocation(opt_o: dict, empty_lines_end: int) -> str:
     return txt + '\n' * empty_lines_end
 
 
-def opt_evaluation(opt_o: 'OptimalPolicy') -> tuple[str, list[tuple[str, pd.DataFrame]]]:
+def opt_evaluation(opt_o: 'OptimalPolicy',
+                   ) -> tuple[str, list[tuple[str, pd.DataFrame,
+                                             'PolicyTreeWelfareImportance | None']]]:
     """Text evaluation part of description."""
     def results_dic_to_df(results_dic):
         treat_values = ['Share of ' + str(s) + ' in %' for s in opt_o.gen_cfg.d_values]
@@ -182,7 +185,8 @@ def opt_evaluation(opt_o: 'OptimalPolicy') -> tuple[str, list[tuple[str, pd.Data
             'treatment costs, respectively.'
             )
         table_df = results_dic_to_df(evalu[1])
-        txt_table_list.append((txt, table_df))
+        welfare_importance = evalu[2] if len(evalu) > 2 else None
+        txt_table_list.append((txt, table_df, welfare_importance))
 
     return general_txt, txt_table_list
 

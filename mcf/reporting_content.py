@@ -14,6 +14,8 @@ import numpy as np
 import pandas as pd
 from scipy.stats import t
 
+from mcf.mcf_estimation import compute_inference
+from mcf.mcf_print_stats import version_display_labels
 from mcf.optpolicy_main import OptimalPolicyVersions
 
 if TYPE_CHECKING:
@@ -166,9 +168,13 @@ def general(rep_o: 'McfOptPolReport') -> str:
                     'reversing the role of the two samples used to build the forest and to '
                     'populate it with the outcome information. The resulting two effects are '
                     'averaged to obtain a more precise estimator. '
-                    '\nInference in this case is conservative as standard errors are obtained from '
-                    'the average variances of the two estimation runs.'
                     )
+            if rep_o.mcf_o.gen_cfg.iv:
+                txt += ('\nThe IV stage estimates pool the two requested rounds. The global LATE '
+                        'table describes inference for their ratio.')
+            else:
+                txt += ('\nInference in this case is conservative as standard errors are obtained '
+                        'from the average variances of the two estimation runs.')
     if rep_o.sens_o is not None:
         txt += ('\n\nSENSITIVITY'
                 + '\nSensitivity analysis is currently experimental and not (yet) documented here.'
@@ -515,6 +521,15 @@ def mcf_ate_proc(mcf_o: 'ModifiedCausalForest',
                                          iv_global=False
                                          )  # List:One Table per outcome
     table_note = results_table_note(p_cfg.atet, alloc)
+    if iv and global_iv and not p_cfg.ate_no_se_only:
+        se_target = mcf_o.report['mcf_pred_results_global'].get('ate_se_target')
+        if se_target == 'joint_fixed_forest_weights':
+            table_note += (' For global complier effects, standard errors and tests include the '
+                           'estimated first stage and its covariance with the reduced form. '
+                           'Inference conditions on the fitted weights and prediction sample.')
+        elif se_target == 'conditional_on_fitted_first_stage':
+            table_note += (' For global complier effects, the standard errors and tests hold the '
+                           'fitted first-stage effect fixed.')
 
     return txt, tables_results, tables_results_extra, table_note + '\n' * empty_lines_end
 
@@ -559,15 +574,23 @@ def build_ate_table(mcf_o: 'ModifiedCausalForest',
     else:
         dic = mcf_o.report['mcf_pred_results']
     ate, ate_se = dic['ate'], dic['ate_se']
-    ate_effect_list = [str(row[0]) + ' vs ' + str(row[1])
-                       for row in dic['ate_effect_list']]
+    version_map = dic.get('effect_treatment_map')
+    if version_map:
+        _, labels = version_display_labels(version_map)
+        ate_effect_list = [f'{labels[str(left)]} vs {labels[str(right)]}'
+                           for left, right in dic['ate_effect_list']]
+    else:
+        ate_effect_list = [f'{left} vs {right}' for left, right in dic['ate_effect_list']]
     # 3D numpy arrays, outcome, treatment population, 3rd element compariosn
     table_list = []
     for o_idx in range(ate.shape[0]):
         ate_1d = ate[o_idx, 0, :].reshape(-1, 1)
         ate_se_1d = ate_se[o_idx, 0, :].reshape(-1, 1)
-        t_val = np.abs(ate_1d / ate_se_1d)
-        p_val = t.sf(t_val, 1000000) * 2
+        if iv_global and dic.get('ate_se_target') == 'joint_fixed_forest_weights':
+            _, t_val, p_val = compute_inference(ate_1d, np.square(ate_se_1d))
+        else:
+            t_val = np.abs(ate_1d / ate_se_1d)
+            p_val = t.sf(t_val, 1000000) * 2
         p_stars = [p_star_string(float(val)) for val in p_val.ravel()]
         ate_1d = np.round(ate_1d, 3)
         ate_se_1d = np.round(ate_se_1d, 3)
@@ -591,6 +614,41 @@ def p_star_string(p_val: float) -> str:
     stars = ['****', ' ***', '  **', '   *', '    ']
 
     return stars[bisect(cuts, p_val)]
+
+
+def ba_inference_text(mcf_o: 'ModifiedCausalForest', *, alloc: bool = False) -> str:
+    """Describe the actual variance method for each requested bias-adjusted effect."""
+    ba_cfg, p_cfg = mcf_o.p_ba_cfg, mcf_o.p_cfg
+    if not ba_cfg.yes:
+        return ''
+    if p_cfg.ate_no_se_only and not alloc:
+        return '\nStandard errors were not requested.'
+    residual = getattr(ba_cfg, 'se_method', 'weight') == 'residual'
+    effect_settings = [('Policy values' if alloc else 'ATE', p_cfg.se_boot_ate)]
+    if not alloc:
+        if p_cfg.gate or p_cfg.bgate or p_cfg.cbgate:
+            effect_settings.append(('GATEs', p_cfg.se_boot_gate))
+        if p_cfg.iate and p_cfg.iate_se:
+            effect_settings.append(('IATEs', p_cfg.se_boot_iate))
+    methods = []
+    residual_used = False
+    for effect, bootstrap in effect_settings:
+        if bootstrap and bootstrap > 1:
+            method = f'bootstrap ({bootstrap} replications)'
+        elif residual:
+            method = 'auxiliary-residual variance'
+            residual_used = True
+        else:
+            method = 'existing weight-based variance'
+        methods.append(f'{effect}: {method}')
+    txt = '\nBias-adjusted inference. ' + '; '.join(methods) + '.'
+    if residual_used:
+        group = 'treatment-version' if mcf_o.gen_tv_cfg.yes else 'treatment'
+        txt += ('\nAnalytic variances combine squared final contrast weights with squared '
+                f'residuals from {group}-specific outcome predictors fitted on the construction '
+                'sample. Residuals are reused across prediction targets. This estimates the '
+                'conditional outcome-noise component.')
+    return txt
 
 
 def mcf_results(mcf_o: 'ModifiedCausalForest',
@@ -622,9 +680,10 @@ def mcf_results(mcf_o: 'ModifiedCausalForest',
         if iv:
             txt += ('LIATE when local IV aggregation is used. This produces LGATEs and '
                     'averaged local complier effects. '
-                    '\nGlobal IV aggregation divides reduced-form weights by the aggregate '
-                    'first-stage effect within each forest fold. The resulting global LATE '
-                    'need not equal the average LIATE, even without weight truncation.'
+                    '\nFor each reference population, global IV aggregation pools the reduced-'
+                    'form and first-stage effects across forest chunks and estimation rounds. '
+                    'Their ratio gives the global LATE. It can differ from the averaged local '
+                    'complier effect when individual first stages differ.'
                     )
         else:
             txt += ('IATE. Thus a high internal consistency is preserved in the sense that IATEs '
@@ -648,18 +707,34 @@ def mcf_results(mcf_o: 'ModifiedCausalForest',
         probs = ', '.join(str(prob) for prob in p_cfg.choice_based_probs)
         txt += f'\nChoice-based sampling by treatment uses probabilities {probs}.'
     txt += '\n' * 2 + 'INFERENCE'
-    txt += ('\nInference is based on the weight matrix. Bootstrap inference, when enabled '
-            'for an effect type, estimates variance from repeated resampling. '
-            'For the standard analytical variance estimator, '
-            )
-    if not p_cfg.cond_var:
-        txt += 'the unconditional variance of weighted outcomes is used.'
-    else:
-        txt += 'conditional moments are estimated using '
-        if p_cfg.knn:
-            txt += 'k-nearest neighbours.'
+    joint_late = iv and (mcf_o.report.get('mcf_pred_results_global', {}).get('ate_se_target')
+                         == 'joint_fixed_forest_weights')
+    if joint_late and not p_cfg.ate_no_se_only:
+        txt += ('\nFor the global LATE, donor contributions to both estimated stages are pooled '
+                'across chunks and estimation rounds. Inference conditions on the fitted weights, '
+                'nuisance models and prediction sample.')
+        if p_cfg.se_boot_ate > 1:
+            txt += (' The multiplier bootstrap assigns one random sign per donor or cluster '
+                    'in each replication.')
         else:
-            txt += 'Nadaraya-Watson kernel regression.'
+            txt += ' The joint variance uses the squared donor or cluster contributions.'
+        txt += '\nInference for the separate stages and local effects follows.'
+    ba_text = ba_inference_text(mcf_o, alloc=alloc)
+    if ba_text:
+        txt += ba_text
+    else:
+        txt += ('\nInference is based on the weight matrix. Bootstrap inference, when enabled '
+                'for an effect type, estimates variance from repeated resampling. '
+                'For the standard analytical variance estimator, '
+                )
+        if not p_cfg.cond_var:
+            txt += 'the unconditional variance of weighted outcomes is used.'
+        else:
+            txt += 'conditional moments are estimated using '
+            if p_cfg.knn:
+                txt += 'k-nearest neighbours.'
+            else:
+                txt += 'Nadaraya-Watson kernel regression.'
     if p_cfg.cluster_std:
         txt += ('\nStandard errors are clustered. '
                 f'Cluster variable: {", ".join(mcf_o.var_cfg.cluster_name)}. '
@@ -682,7 +757,12 @@ def mcf_prediction(mcf_o: 'ModifiedCausalForest', empty_lines_end: int) -> str:
            f'{"cores" if mcf_o.gen_cfg.mp_parallel > 1 else "core"}.'
            )
     if mcf_o.int_cfg.cuda and mcf_o.p_cfg.iate:
-        txt += '\nGPU may be used for predicting IATEs.'
+        if mcf_o.gen_tv_cfg.yes and mcf_o.p_ba_cfg.yes:
+            txt += '\nBias-adjusted treatment-version IATEs were computed on the CPU.'
+        else:
+            txt += '\nCUDA is enabled for eligible IATE predictions.'
+        if mcf_o.low_mem_cfg.yes and not (mcf_o.gen_tv_cfg.yes and mcf_o.p_ba_cfg.yes):
+            txt += ' The selected GPUs process the prediction rows of each weight chunk.'
 
     return txt + '\n' * empty_lines_end
 
@@ -881,6 +961,15 @@ def mcf_common_support(mcf_o: 'ModifiedCausalForest',
         share_del = mcf_o.report['cs_t_share_deleted']
         obs_keep = mcf_o.report['cs_t_obs_remain']
         txt += '\n' * 2 + 'RESULTS'
+        if not mcf_o.lc_cfg.cs_cv:
+            holdout = mcf_o.report.get('cs_t_obs_holdout')
+            if holdout is None:
+                # Older fits recorded a single share for the holdout and off-support rows.
+                txt += (f'\nShare held out or off support: {share_del:5.2%}'
+                        '\nThe saved fit does not distinguish these two groups.'
+                        f'\nNumber of observations remaining: {obs_keep:5}')
+                return txt + '\n' * empty_lines_end
+            txt += f'\nObservations held out for propensity estimation: {holdout}'
     else:
         if alloc and 'alloc_cs_p_share_deleted' in mcf_o.report:
             share_del = mcf_o.report['alloc_cs_p_share_deleted']
@@ -888,7 +977,7 @@ def mcf_common_support(mcf_o: 'ModifiedCausalForest',
         else:
             share_del = mcf_o.report['cs_p_share_deleted']
             obs_keep = mcf_o.report['cs_p_obs_remain']
-    txt += (f'\nShare of observations deleted: {share_del:5.2%}'
+    txt += (f'\nShare of eligible observations off support: {share_del:5.2%}'
             f'\nNumber of observations remaining: {obs_keep:5}')
     if share_del > 0.1:
         txt += ('\nWARNING: Check output files whether the distribution of the '
@@ -908,6 +997,9 @@ def mcf_feature_selection(mcf_o: 'ModifiedCausalForest',
             )
     if mcf_o.fs_cfg.rel_vi_keep_if != 'y_relevant':
         txt += 'and the propensity score (classifier). '
+        if mcf_o.gen_cfg.d_type == 'continuous':
+            txt += ('The treatment classifier predicts membership in the fitted nearest-neighbour '
+                    'dose cells, with a separate cell for zero dose. ')
     txt += 'Out-of-sample fit is measured by R2 for regressions and '
     if mcf_o.fs_cfg.mse_for_classifier:
         txt += 'negative mean squared error of predicted class probabilities for classifiers. '
@@ -1004,8 +1096,8 @@ def mcf_training(mcf_o: 'ModifiedCausalForest', empty_lines_end: int) -> str:
            f'{"cores" if mcf_o.gen_cfg.mp_parallel > 1 else "core"}.'
            )
     if mcf_o.int_cfg.cuda:
-        txt += ('\nCUDA is enabled. Matching may use the GPU, depending on the sample size '
-                'and the number of matching variables.'
+        txt += ('\nCUDA is enabled for matching when the sample size and the number of '
+                'matching variables meet the GPU criteria.'
                 )
 
     return txt + '\n' * empty_lines_end

@@ -10,7 +10,7 @@ Michael Lechner & SEW Causal Machine Learning Team
 Swiss Institute for Empirical Economic Research
 University of St. Gallen, Switzerland
 
-Version: 0.11.0
+Version: 0.12.0
 
 Comprehensive configuration example for ModifiedCausalForest.
 Comments summarise the current API; see the API for full validation rules.
@@ -64,8 +64,8 @@ if PREDDATA_IS_TRAINDATA:
     prediction_df = training_df.copy()
 
 # ------------------ Parameters of ModifiedCausalForest ---------------------------------------
-# Values below are passed explicitly to the constructor. None usually selects an automatic or
-# default setting, but is not always equivalent to omitting a keyword (see FS_MSE_FOR_CLASSIFIER).
+# Each optional keyword below uses its class default when set to None. Some defaults depend on
+# the data or other options. Specify the variable names needed for the requested estimation.
 # Variable names are case-insensitive; do not use columns differing only in capitalization.
 
 # Output paths
@@ -76,7 +76,7 @@ GEN_OUTPATH = Path.cwd() / 'example/output'
 
 # Base name of the detailed .txt and _Summary.txt files. None selects 'txtFileWithOutput'.
 # Existing files with these names are deleted on initialization.
-GEN_OUTFILETEXT = 'mcf.py.0.11.0'
+GEN_OUTFILETEXT = 'mcf.py.0.12.0'
 
 # Variables for training and prediction
 # -------------------------------------
@@ -134,9 +134,12 @@ VAR_Z_NAME_UNORD = name_dict['x_name_unord'][:2]
 # if available. Requires P_BGATE=True.
 VAR_X_NAME_BALANCE_BGATE = name_dict['x_name_ord'][3:5]
 
-# Training features used directly in bias adjustment when P_BA and P_BA_USE_X are True. The active
-# set must be specified before training.
-VAR_X_NAME_BA = None
+# Training features used directly in bias adjustment when P_BA and P_BA_USE_X are True.
+# 'all' (default), or None, uses all forest features surviving screening and feature selection.
+# Alternatively, specify a name, list, or tuple; only its surviving variables are used. ['all']
+# selects a feature literally named 'all'. BA selections do not protect features from removal.
+# Separate always-in/retain settings still apply. Many features/dummy columns increase cost.
+VAR_X_NAME_BA = 'all'
 
 # Ordered/unordered features protected from screening and feature selection. These lists do not
 # add new features.
@@ -314,9 +317,8 @@ FS_REL_VI_THRESHOLD_D = None
 # Protected features remain.
 FS_REL_VI_KEEP_IF = None
 
-# True uses negative MSE of class probabilities for classifier importance; False or explicit None
-# uses accuracy. Omitting this keyword defaults to True, so the explicit None below selects
-# accuracy.
+# None (default) or True scores classifier importance using negative MSE of class probabilities.
+# False selects classification accuracy.
 FS_MSE_FOR_CLASSIFIER = None
 
 # Shared local-centering and common-support settings
@@ -570,9 +572,11 @@ P_QIATE_BIAS_ADJUST = None
 
 # Bias adjustment with forest weights (experimental)
 # --------------------------------------------------
-# Enable bias adjustment (default False). Requires at least one score/covariate source.
-# Incompatible with continuous treatments, treatment versions, sampling weights, clustered/panel
-# inference and QIATEs.
+# Bias adjustment is off by default. Set P_BA=True before training to use both propensity and
+# prognostic scores. Direct covariates enter only if P_BA_USE_X=True.
+# With versions, the adjustment preserves the fitted version-regression moments. BA slopes follow
+# GEN_TV_SPECIFICATION. Aggregate targets use transformed prediction features in the target group.
+# Continuous treatments, sampling weights, clustered/panel inference and QIATEs are unsupported.
 P_BA = None
 
 # Use random-forest propensity scores as adjustment regressors. Default True.
@@ -582,20 +586,20 @@ P_BA_USE_PROP_SCORE = None
 # scores serve all outcomes. Default True.
 P_BA_USE_PROG_SCORE = None
 
-# Use the training features in VAR_X_NAME_BA directly as adjustment regressors. Default False; the
-# active set must be fixed before training.
+# Use the training features in VAR_X_NAME_BA directly as adjustment regressors. Default False;
+# VAR_X_NAME_BA='all' or None uses all surviving forest features. The set is fixed during training.
 P_BA_USE_X = None
 
 # Use weighted ridge regression (default True); False uses weighted OLS.
 P_BA_RIDGE = None
 
-# Evaluation target: 'train_obs' (default, including None) uses the regular round's full filling-
-# sample distribution; 'zeros' uses centred-regressor zeros; 'weighted_train_obs' uses forest-
-# weighted filling rows in the current chunk and round.
-P_BA_ADJ_METHOD = None
-
-# Restrict adjusted weights to nonnegative values, including zero. Default False.
+# Restrict adjusted weights to nonnegative values. Use False (default) with treatment versions.
 P_BA_POS_WEIGHTS_ONLY = None
+
+# Default 'weight' uses MCF inference on the final adjusted donor weights. 'residual' uses
+# construction-sample outcome predictors to estimate conditional outcome-noise variance.
+# An explicit bootstrap setting takes precedence for that effect.
+P_BA_SE_METHOD = None
 
 # Prognostic-score estimator (default 'RandomForest'). For regression outcomes, 'automatic'
 # selects by treatment-specific cross-validated MSE. Outcomes with fewer than 10 distinct values
@@ -605,6 +609,40 @@ P_BA_ESTIMATOR = None
 # Folds for bias-adjustment cross-validation. Automatic defaults by training size match
 # LC_CS_CV_K: 5 / 4 / 3 / 2.
 P_BA_CV_K = None
+
+# SHAP during training
+# --------------------
+# None selects False. Set True before train() or train_iv() to explain held-out predictions of
+# the models fitted by the enabled training procedures. FS_YES explains the first screening
+# outcome model. LC_YES explains each local-centering outcome mean. CS_TYPE > 0 explains each
+# treatment (or IV instrument) probability before trimming. SHAP reuses each existing fit.
+# Requires output. Tables show mean absolute contributions in outcome units for regressions or
+# percentage points for probabilities. Each CSV row gives signed contributions that add to the
+# fitted prediction minus its reference. Probability CSVs use the 0 to 1 scale.
+SHAP_TRAINING = None
+
+# SHAP settings shared by training and post-estimation analysis
+# ------------------------------------------------------------
+# None explains each original covariate separately. A mapping gives a user-defined table label
+# to a group of original covariate names, e.g. {'Continuous features': ('x_cont0', 'x_cont1')}.
+# Each unlisted covariate forms its own group. Dummy columns and recodings of a covariate move
+# together. Groups must be disjoint. Each fit explains the group members it uses, omits
+# empty groups and lists the requested covariates absent from that fit.
+SHAP_GROUPS = None
+
+# None selects up to 200 held-out rows per diagnostic. The cap is shared across cross-fitting
+# folds. A larger positive integer covers more evaluation rows and requires more predictions.
+SHAP_MAX_OBS = None
+
+# None selects up to 16 training rows per fitted model as a reference. Their average prediction
+# is the baseline, and hidden groups take their values jointly from each reference row.
+# A larger positive integer averages over more reference rows and requires more predictions.
+SHAP_BACKGROUND_SIZE = None
+
+# None selects 16 sampled orders of the covariate groups. SHAP averages the prediction change
+# as each group enters across these orders and reference rows. Increasing the number of orders
+# reduces Monte Carlo variation and requires more predictions. Use a positive integer.
+SHAP_PERMUTATIONS = None
 
 # Analysis of estimated individual effects
 # ----------------------------------------
@@ -650,6 +688,17 @@ POST_KMEANS_MIN_SIZE_SHARE = None
 # Random-forest importance for predicting IATEs from features. Describes associations with
 # estimated effects. Default True.
 POST_RANDOM_FOREST_VI = None
+
+# None selects False. Set True to explain one IATE or LIATE contrast in analyse() after
+# prediction. SHAP uses held-out predictions of the auxiliary forest used for permutation
+# importance. Requires POST_EST_STATS, POST_RANDOM_FOREST_VI, output and the returned IATE data.
+# Tables report mean absolute contributions. A CSV contains each row's signed contributions
+# and reference prediction in outcome units.
+POST_SHAP = None
+
+# None selects the first contrast analysed. To explain another contrast, set its IATE or LIATE
+# column name from the prediction results. This selector applies only when POST_SHAP is enabled.
+POST_SHAP_EFFECT = None
 
 # Describe IATEs using standard and honest regression trees of depths 2 through 5. Default True.
 POST_TREE = None
@@ -703,8 +752,8 @@ _INT_MP_BACKEND = None
 # removes the size threshold.
 _INT_MP_MEMMAP_MIN_BYTES = None
 
-# Base directory for joblib temporary files. None uses Path.cwd() / 'joblibtemp'. Executors clean
-# up their own subdirectories; an existing base directory is retained.
+# Base directory for joblib temporary files. The default is 'joblibtemp' under the working
+# directory at construction time. Executors clean their own subdirectories.
 _INT_MP_MEMMAP_DIR = None
 
 # Requested maximum task batches, or 'automatic'/None (default). Actual batching depends on task
@@ -720,10 +769,14 @@ _INT_LOW_MEMORY_PREDICT = None
 # training size grows; explicit values >=1 are accepted.
 _INT_LOW_MEMORY_MAX_CHUNKSIZE = None
 
-# Request experimental GPU support. Default False; unavailable PyTorch/CUDA disables it with a
-# warning. IATE GPU computation also needs full weights, no bias adjustment and fewer than 16
-# selected IATE workers.
+# Request experimental CUDA acceleration for eligible matching and IATEs. Default False.
+# With low-memory prediction, GPUs split the rows of each weight chunk. Eligible bias-adjusted
+# IATEs also support CUDA. If CUDA is unavailable, estimation uses the CPU.
 _INT_CUDA = None
+
+# Maximum number of visible CUDA GPUs to use. None allows all, 1 uses the current GPU, and
+# 2 uses up to two. Takes effect only when _INT_CUDA=True.
+_INT_CUDA_DEVICES = None
 
 # Use one scikit-learn worker in feature selection, support checks, local centering and
 # sensitivity propensity forests. Does not disable MCF parallel computations or all auxiliary
@@ -890,6 +943,11 @@ params = {'cf_alpha_reg_grid': CF_ALPHA_REG_GRID,
           'lc_cs_cv': LC_CS_CV, 'lc_cs_cv_k': LC_CS_CV_K, 'lc_cs_share': LC_CS_SHARE,
           'lc_estimator': LC_ESTIMATOR, 'lc_uncenter_po': LC_UNCENTER_PO, 'lc_yes': LC_YES,
 
+          'shap_training': SHAP_TRAINING,
+          'shap_groups': SHAP_GROUPS, 'shap_max_obs': SHAP_MAX_OBS,
+          'shap_background_size': SHAP_BACKGROUND_SIZE,
+          'shap_permutations': SHAP_PERMUTATIONS,
+
           'post_bin_corr_threshold': POST_BIN_CORR_THRESHOLD,
           'post_bin_corr_yes': POST_BIN_CORR_YES, 'post_est_stats': POST_EST_STATS,
           'post_kmeans_no_of_groups': POST_KMEANS_NO_OF_GROUPS,
@@ -898,6 +956,7 @@ params = {'cf_alpha_reg_grid': CF_ALPHA_REG_GRID,
           'post_kmeans_single': POST_KMEANS_SINGLE,
           'post_kmeans_min_size_share': POST_KMEANS_MIN_SIZE_SHARE,
           'post_random_forest_vi': POST_RANDOM_FOREST_VI,
+          'post_shap': POST_SHAP, 'post_shap_effect': POST_SHAP_EFFECT,
           'post_relative_to_first_group_only': POST_RELATIVE_TO_FIRST_GROUP_ONLY,
           'post_plots': POST_PLOTS, 'post_tree': POST_TREE,
 
@@ -922,7 +981,7 @@ params = {'cf_alpha_reg_grid': CF_ALPHA_REG_GRID,
           'p_se_boot_gate': P_SE_BOOT_GATE, 'p_se_boot_iate': P_SE_BOOT_IATE,
           'p_se_boot_qiate': P_SE_BOOT_QIATE, 'p_ba': P_BA,
 
-          'p_ba_adj_method': P_BA_ADJ_METHOD, 'p_ba_pos_weights_only': P_BA_POS_WEIGHTS_ONLY,
+          'p_ba_pos_weights_only': P_BA_POS_WEIGHTS_ONLY, 'p_ba_se_method': P_BA_SE_METHOD,
           'p_ba_use_prop_score': P_BA_USE_PROP_SCORE, 'p_ba_use_prog_score': P_BA_USE_PROG_SCORE,
           'p_ba_use_x': P_BA_USE_X, 'p_ba_estimator': P_BA_ESTIMATOR, 'p_ba_cv_k': P_BA_CV_K,
           'p_ba_ridge': P_BA_RIDGE,
@@ -940,7 +999,8 @@ params = {'cf_alpha_reg_grid': CF_ALPHA_REG_GRID,
           'var_z_name_cont': VAR_Z_NAME_CONT, 'var_z_name_ord': VAR_Z_NAME_ORD,
           'var_z_name_unord': VAR_Z_NAME_UNORD,
 
-          '_int_cuda': _INT_CUDA, '_int_del_forest': _INT_DEL_FOREST,
+          '_int_cuda': _INT_CUDA, '_int_cuda_devices': _INT_CUDA_DEVICES,
+          '_int_del_forest': _INT_DEL_FOREST,
           '_int_descriptive_stats': _INT_DESCRIPTIVE_STATS, '_int_dpi': _INT_DPI,
           '_int_fontsize': _INT_FONTSIZE, '_int_iate_chunk_size': _INT_IATE_CHUNK_SIZE,
           '_int_keep_w0': _INT_KEEP_W0,
@@ -981,14 +1041,17 @@ params_sensitivity = {'sens_cbgate': SENS_CBGATE, 'sens_bgate': SENS_BGATE, 'sen
 # Demonstrate supported keyword updates on a separate, trained copy.
 # Pass new_keywords to its first predict() call; even {} is rejected after that first call.
 # Updates persist on the instance and therefore also apply to its subsequent analyse() call.
-# Use explicit values. None is accepted only for ignored, inactive variable-name lists.
-# The flags p_ba, p_ba_use_prop_score, p_ba_use_prog_score, p_qiate, p_qiate_se and p_bt_yes
-# can only be disabled through new_keywords; enable them before training when needed.
+# This dictionary illustrates every supported update. Omit a key to keep its fitted setting.
+# An explicit None requests the class default, including automatic values and empty selections.
+# Training restrictions still apply. For active var_x_name_ba, 'all' or None selects all
+# surviving forest features and must match the trained set.
+# For p_ba, p_ba_use_prop_score, p_ba_use_prog_score, p_qiate, p_qiate_se and p_bt_yes,
+# use False to disable or None to restore a supported default. Set True before fitting if needed.
 
 params_predict_analysis_2nd_round = {
     # Use trained features in list/tuple form, with their original ordered/unordered roles.
     # Screening and feature selection may remove features; those cannot be selected here.
-    # var_x_name_ba below is ignored because bias adjustment/direct covariates are disabled.
+    # The two balance-test lists and the BA list are inactive under the flags below.
     'var_x_name_balance_test_ord': name_dict['x_name_ord'][:1],
     'var_x_name_balance_test_unord': name_dict['x_name_unord'][:1],
     'var_x_name_balance_bgate': name_dict['x_name_ord'][3:6],
@@ -996,10 +1059,17 @@ params_predict_analysis_2nd_round = {
     'var_z_name_ord': name_dict['x_name_ord'][-3:],
     'var_z_name_unord': name_dict['x_name_unord'][:1],
 
-    # 'cs_type': 0,  # Use only after restricting prediction data to common support.
+    # Conditional updates, omitted for this ordinary predict() call:
+    # 'cs_type': 0,  # Skip trimming only for prediction data already on common support.
+    # 'p_iv_aggregation_method': 'local',  # For predict_iv() on an IV-trained instance.
+    # 'no_treatment_versions': True,  # Request pooled prediction from a version-trained fit.
 
-    'p_ba': False, 'p_ba_adj_method': 'zeros', 'p_ba_pos_weights_only': False, 'p_ba_use_x': False,
-    'p_ba_use_prop_score': False, 'p_ba_use_prog_score': False,
+    # This prediction deliberately disables BA. For the score switches, None keeps the default
+    # True. A score disabled before training must stay disabled.
+    'p_ba': False, 'p_ba_pos_weights_only': False, 'p_ba_use_x': False,
+    'p_ba_use_prop_score': False if P_BA_USE_PROP_SCORE is False else None,
+    'p_ba_use_prog_score': False if P_BA_USE_PROG_SCORE is False else None,
+    'p_ba_ridge': True, 'p_ba_se_method': P_BA_SE_METHOD,  # None selects 'weight'.
     'p_ate_no_se_only': False, 'p_atet': True, 'p_gatet': False,
 
     'p_bgate': True, 'p_cbgate': True, 'p_iate': True, 'p_iate_se': True, 'p_iate_m_ate': False,
@@ -1018,10 +1088,16 @@ params_predict_analysis_2nd_round = {
     'post_bin_corr_threshold': 0.1, 'post_bin_corr_yes': True, 'post_est_stats': True,
     'post_kmeans_yes': False, 'post_kmeans_no_of_groups': 5, 'post_kmeans_max_tries': 10,
     'post_kmeans_min_size_share': 0.1, 'post_kmeans_replications': 100, 'post_kmeans_single': False,
-    'post_random_forest_vi': False, 'post_relative_to_first_group_only': True, 'post_plots': False,
-    'post_tree': False,
+    # Reuse the auxiliary-forest and effect-analysis SHAP choices from the constructor.
+    # shap_training is set before fitting and cannot be updated here.
+    'post_random_forest_vi': POST_RANDOM_FOREST_VI,
+    'post_shap': POST_SHAP, 'post_shap_effect': POST_SHAP_EFFECT,
+    'shap_groups': SHAP_GROUPS, 'shap_max_obs': SHAP_MAX_OBS,
+    'shap_background_size': SHAP_BACKGROUND_SIZE, 'shap_permutations': SHAP_PERMUTATIONS,
+    'post_relative_to_first_group_only': True, 'post_plots': False, 'post_tree': False,
     }
-if NO_TREATMENTS == 2:  # Valid specification depends on number of treatments
+# Illustrative relative weights, used only when p_choice_based_sampling is True.
+if NO_TREATMENTS == 2:
     params_predict_analysis_2nd_round['p_choice_based_probs'] = (0.3, 0.7)
 elif NO_TREATMENTS == 3:
     params_predict_analysis_2nd_round['p_choice_based_probs'] = (0.1, 0.2, 0.7)

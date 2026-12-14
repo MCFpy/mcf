@@ -15,7 +15,7 @@ import pandas as pd
 from sklearn.cluster import KMeans
 
 from mcf import mcf_print_stats as mcf_ps
-from mcf.mcf_general import remove_duplicates, unique_list
+from mcf.mcf_general import unique_list
 from mcf.mcf_estimation_generic import cramers_v
 
 if TYPE_CHECKING:
@@ -104,15 +104,10 @@ def check_if_variation(fair_scores_np: NDArray[Any],
 
 def change_variable_names_fair(var_cfg: 'VarCfg',
                                fairscore_name: list | tuple,
-                               ) -> dict:
+                               ) -> 'VarCfg':
     """Change variable names to account for fair scores."""
     var_cfg = deepcopy(var_cfg)
-    if var_cfg.polscore_desc_name is not None:
-        var_cfg.polscore_desc_name.extend(var_cfg.polscore_name.copy())
-    else:
-        var_cfg.polscore_desc_name = var_cfg.polscore_name.copy()
-    # Remove duplicates from list without changing order
-    var_cfg.polscore_desc_name = remove_duplicates(var_cfg.polscore_desc_name)
+    var_cfg.set_adjusted_scores(list(fairscore_name))
 
     if var_cfg.vi_x_name is not None and var_cfg.protected_ord_name is not None:
         var_cfg.vi_x_name.extend(var_cfg.protected_ord_name)
@@ -128,8 +123,6 @@ def change_variable_names_fair(var_cfg: 'VarCfg',
         var_cfg.vi_x_name = unique_list(var_cfg.vi_x_name)
     if var_cfg.vi_to_dummy_name is not None:
         var_cfg.vi_to_dummy_name = unique_list(var_cfg.vi_to_dummy_name)
-
-    var_cfg.polscore_name = fairscore_name
 
     return var_cfg
 

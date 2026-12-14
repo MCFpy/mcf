@@ -7,7 +7,9 @@ Provide functions for the evaluation of allocations.
 
 @author: MLechner
 """
-from copy import deepcopy
+from collections.abc import Mapping, Sequence
+from copy import copy, deepcopy
+from dataclasses import dataclass
 from typing import Any, TYPE_CHECKING
 
 import numpy as np
@@ -22,10 +24,35 @@ from mcf import mcf_variable_importance as mcf_vi
 from mcf.mcf_estimation_generic import bayes_factor, cramers_v
 
 from mcf.optpolicy_data import var_available
+from mcf.optpolicy_fair import fair_adjust_data_for_pred
+from mcf.optpolicy_pt import pred_policy_allocation, prepare_policy_tree_prediction
 
 if TYPE_CHECKING:
     from mcf.optpolicy_main import OptimalPolicy
     from mcf.optpolicy_init import GenCfg
+
+
+WelfareImportanceGroups = Mapping[str, Sequence[str] | str]
+
+
+@dataclass(slots=True, frozen=True)
+class PolicyTreeWelfareImportance:
+    """Welfare sensitivity of a fixed policy tree to permuting its inputs."""
+
+    title: str
+    description: str
+    table: pd.DataFrame | None = None
+    baseline_net_welfare: float | None = None
+
+    def display_table(self) -> pd.DataFrame | None:
+        """Format the numeric columns for both reports."""
+        if self.table is None:
+            return None
+        table = self.table.drop(columns='Decision variables')
+        for column in ('Net welfare after shuffle', 'Net welfare loss'):
+            table[column] = table[column].map('{:.6g}'.format)
+        table['Changed treatment (%)'] = table['Changed treatment (%)'].map('{:.2f}'.format)
+        return table
 
 
 def evaluate_fct(optp_: 'OptimalPolicy',
@@ -70,12 +97,16 @@ def evaluate_fct(optp_: 'OptimalPolicy',
         scores = None
 
     if polscore_desc_ok:
-        scores_add = data_df[var_cfg.polscore_desc_name].to_numpy(copy=True)
-        no_of_vars = np.int16(np.around(scores_add.shape[1] / gen_cfg.no_of_treat))
-        scores_add_idx = np.int16(np.reshape(np.arange(scores_add.shape[1]),
-                                             (no_of_vars, gen_cfg.no_of_treat)
-                                             )
-                                  )
+        scores_add = data_df[var_cfg.polscore_desc_name].to_numpy(dtype=float, copy=False)
+        n_treat = gen_cfg.no_of_treat
+        n_blocks = scores_add.shape[1] // n_treat
+        scores_add = scores_add.reshape(len(data_df), n_blocks, n_treat)
+        score_labels = []
+        for block, name in enumerate(var_cfg.polscore_desc_name[::n_treat], start=1):
+            label = name + 'alloc'
+            if label in score_labels:
+                label = f'{label} (block {block})'
+            score_labels.append(label)
     else:
         scores_add = None
 
@@ -160,14 +191,8 @@ def evaluate_fct(optp_: 'OptimalPolicy',
                 score_sel_new_df = score_sel_net_df = None
 
             if polscore_desc_ok:
-                scores_add_sel = np.zeros((len(scores_add_), no_of_vars))
-                score_all_sel_name = []
-                for idx, val_idx in enumerate(scores_add_idx):
-                    scores_add_k = scores_add_[:, val_idx]
-                    scores_add_sel[:, idx] = scores_add_k[
-                        np.arange(len_scores), indices_]
-                    score_all_sel_name.append(var_cfg.polscore_desc_name[val_idx[0]]+'alloc')
-                score_add_df = pd.DataFrame(scores_add_sel, columns=score_all_sel_name)
+                selected = scores_add_[np.arange(len_scores), :, indices_]
+                score_add_df = pd.DataFrame(selected, columns=score_labels)
             else:
                 score_add_df = None
             desc_new_var_df_ = score_add_df if polscore_desc_ok else None
@@ -570,12 +595,12 @@ def variable_importance(optp_: 'OptimalPolicy',
     if not var_available(x_name, list(data_df.columns), needed='nice_to_have'):
         if x_name:
             missing = [name for name in x_name if name not in data_df.columns]
-            txt = ('Variable importance is not computed for this evaluation. '
+            txt = ('Allocation-prediction importance is unavailable. '
                    f'Missing features: {", ".join(missing)}.'
                    )
         else:
-            txt = ('Variable importance is not computed for this evaluation because '
-                   'no features were specified for variable importance.'
+            txt = ('Allocation-prediction importance requires predictors in var_vi_x_name '
+                   'or var_vi_to_dummy_name.'
                    )
         mcf_ps.print_mcf(optp_.gen_cfg, txt, summary=True)
         return
@@ -584,7 +609,7 @@ def variable_importance(optp_: 'OptimalPolicy',
         if alloc_name in ('random', 'RANDOM'):
             continue
         txt = ('\n' * 2 + '-' * 100 + '\n'
-               + f'Variable importance statistic for {alloc_name} '
+               + f'Variable importance for predicting the {alloc_name} allocation '
                )
         if isinstance(data_title, str) and len(data_title) > 0:
             txt += f'({data_title})'
@@ -592,8 +617,8 @@ def variable_importance(optp_: 'OptimalPolicy',
         mcf_ps.print_mcf(optp_.gen_cfg, txt, summary=True)
         d_df = allocation_df[alloc_name]
         if d_df.nunique(dropna=False) < 2:
-            txt = ('Variable importance is not computed because all observations are '
-                   'allocated to the same treatment.'
+            txt = ('Allocation-prediction importance requires variation in treatment. '
+                   'This rule assigns everyone to the same treatment.'
                    )
             mcf_ps.print_mcf(optp_.gen_cfg, txt, summary=True)
             continue
@@ -629,6 +654,137 @@ def variable_importance(optp_: 'OptimalPolicy',
                                          unordered_dummy_names=dummy_names, gen_cfg=optp_.gen_cfg,
                                          summary=True, classification=True,
                                          )
+
+
+def _welfare_importance_groups(groups: WelfareImportanceGroups | None,
+                               split_names: tuple[str, ...],
+                               decision_names: set[str],
+                               ) -> dict[str, tuple[str, ...]]:
+    """Resolve each named group on the decision variables of the fitted tree."""
+    if groups is None:
+        return {name: (name,) for name in split_names}
+    if not isinstance(groups, Mapping):
+        raise TypeError('welfare_vi_groups must map group labels to decision variable names.')
+    resolved = {}
+    for label, names in groups.items():
+        if not isinstance(label, str) or not label.strip():
+            raise ValueError('Each welfare importance group needs a nonempty string label.')
+        if isinstance(names, str):
+            names = (names,)
+        if (not isinstance(names, Sequence) or not names
+                or not all(isinstance(name, str) and name.strip() for name in names)):
+            raise ValueError(f'Welfare importance group {label!r} needs decision variable names.')
+        names = tuple(dict.fromkeys(name.casefold() for name in names))
+        unknown = set(names) - decision_names
+        if unknown:
+            raise ValueError(f'Unknown decision variables in welfare importance group {label!r}: '
+                             f'{", ".join(sorted(unknown))}. Use the fitted decision names.')
+        resolved[label] = names
+    return resolved
+
+
+def policy_tree_welfare_importance(optp_: 'OptimalPolicy', data_df: pd.DataFrame, *,
+                                   score_names: list[str] | None,
+                                   groups: WelfareImportanceGroups | None,
+                                   repetitions: int, seed: int, data_title: str,
+                                   ) -> PolicyTreeWelfareImportance:
+    """Score permuted tree allocations against the original rows' net policy scores."""
+    title = 'Policy-tree variable importance by net welfare'
+    if data_title:
+        title += f' ({data_title})'
+    tree = optp_.pt_cfg.policy_tree
+    if not tree:
+        return PolicyTreeWelfareImportance(title, 'A fitted policy tree is required.')
+    split_names = tuple(dict.fromkeys(node[5] for node in tree if node[5] is not None))
+    decision_names = set(optp_.var_x_type)
+    decision_names.update(optp_.var_cfg.x_ord_name or ())
+    decision_names.update(optp_.var_cfg.x_unord_name or ())
+    groups = _welfare_importance_groups(groups, split_names, decision_names)
+    if not groups:
+        explanation = ('The fitted tree has no decision-variable splits. Its assignments '
+                       'are invariant to shuffling.' if not split_names
+                       else 'An empty set of groups was requested.')
+        return PolicyTreeWelfareImportance(title, explanation)
+    if score_names is None or len(score_names) != optp_.gen_cfg.no_of_treat:
+        return PolicyTreeWelfareImportance(
+            title, 'This diagnostic requires a complete set of evaluation scores by treatment.')
+    if len(data_df) < 2:
+        return PolicyTreeWelfareImportance(title, 'At least two evaluation rows are required.')
+
+    try:
+        score_data = data_df[score_names]
+        scores = score_data.to_numpy(dtype=float, copy=False)
+        tree_df = data_df
+        if (optp_.fair_cfg.solvefair_used
+                and any(name not in tree_df.columns for name in split_names)):
+            gen_cfg = copy(optp_.gen_cfg)
+            gen_cfg.with_output = gen_cfg.print_to_terminal = gen_cfg.print_to_file = False
+            tree_df, _, _ = fair_adjust_data_for_pred(
+                copy(optp_.fair_cfg), gen_cfg, optp_.var_cfg,
+                tree_df.reset_index(drop=True), False)
+        tree_df = prepare_policy_tree_prediction(optp_, tree_df, required_names=split_names)
+    except (KeyError, ValueError, TypeError) as exc:
+        return PolicyTreeWelfareImportance(title, f'Evaluation inputs are unavailable. {exc}')
+
+    costs = np.asarray(optp_.other_cfg.costs_of_treat, dtype=float)
+    if not np.isfinite(scores).all() or not np.isfinite(costs).all():
+        return PolicyTreeWelfareImportance(
+            title, 'Finite evaluation scores and treatment costs are required.')
+
+    baseline = pred_policy_allocation(optp_, tree_df, with_details=False)[0]
+    positions = np.arange(len(tree_df))
+    baseline_gross = scores[positions, baseline]
+    baseline_costs = costs[baseline]
+    baseline_net = float(np.mean(baseline_gross - baseline_costs))
+    if (all(pd.api.types.is_integer_dtype(dtype) for dtype in score_data.dtypes)
+            and (scores.max() >= 2**53 or scores.min() <= -2**53)):
+        # A large common score level can hide a one-unit welfare loss in float64.
+        # Form each row's treatment contrast in Python integers before averaging.
+        scores = score_data.to_numpy(dtype=object)
+        baseline_gross = scores[positions, baseline]
+    group_rows = []
+    for label, names in groups.items():
+        active_names = frozenset(names).intersection(split_names)
+        welfare_loss = changed_share = 0.0
+        if active_names:
+            # Use the same sequence of donor orders for each group.
+            rng = np.random.default_rng(seed)
+            for _ in range(repetitions):
+                assigned = pred_policy_allocation(
+                    optp_, tree_df, with_details=False,
+                    permutation=(active_names, rng.permutation(len(tree_df))))[0]
+                difference = np.asarray(baseline_gross - scores[positions, assigned], dtype=float)
+                difference -= baseline_costs - costs[assigned]
+                welfare_loss += float(np.mean(difference))
+                changed_share += float(np.mean(assigned != baseline))
+        welfare_loss /= repetitions
+        group_rows.append((label, ', '.join(names), baseline_net - welfare_loss, welfare_loss,
+                           changed_share * 100 / repetitions))
+
+    table = pd.DataFrame(group_rows, columns=[
+        'Variable or group', 'Decision variables', 'Net welfare after shuffle',
+        'Net welfare loss', 'Changed treatment (%)',
+        ]).set_index('Variable or group').sort_values('Net welfare loss', ascending=False,
+                                                     kind='stable')
+    description = (
+        f'Unshuffled net welfare was {baseline_net:.6g} per observation '
+        f'across {len(tree_df):,} evaluation rows. The table averages {repetitions} '
+        f'shuffles per group (seed {seed}). Variables in a group share one donor row order. '
+        'The fitted tree routes the shuffled inputs. Each original observation is scored '
+        'under its resulting treatment using the original evaluation scores less treatment '
+        'costs. Net welfare loss is the unshuffled value minus the shuffled value, per '
+        'observation. A negative loss indicates higher welfare after shuffling. '
+        'Changed treatment is the percentage of observations assigned a different treatment. '
+        'Each group is shuffled separately. The losses can overlap and need not add up.'
+        )
+    if optp_.other_cfg.restricted:
+        description += (' The fitted leaf treatments determine assignments. Shuffling can '
+                        'change treatment shares and whether they satisfy the specified limits.')
+    group_definitions = [f'{label} = {names}' for label, names in
+                         table['Decision variables'].items() if label != names]
+    if group_definitions:
+        description += '\nGroup definitions\n' + '\n'.join(group_definitions)
+    return PolicyTreeWelfareImportance(title, description, table, baseline_net)
 
 
 def value_to_index_dic_fct(values_np: NDArray[Any]):

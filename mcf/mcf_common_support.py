@@ -7,11 +7,12 @@ Created on Thu May 11 16:30:11 2023
 # -*- coding: utf-8 -*-
 """
 from copy import deepcopy
+from functools import partial
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
 
 import numpy as np
-from numpy.typing import NDArray
+from numpy.typing import DTypeLike, NDArray
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 import matplotlib.pyplot as plt
@@ -25,12 +26,23 @@ from mcf import mcf_general as mcf_gp
 from mcf import mcf_general_sys as mcf_sys
 from mcf import mcf_print_stats as mcf_ps
 from mcf.mcf_estimation import predict_proba_aligned
+from mcf.mcf_training_shap import TrainingShap, class_events, training_shap_enabled
 from mcf.mcf_variable_importance import print_variable_importance
 
 if TYPE_CHECKING:
     from mcf.mcf_main import ModifiedCausalForest
     from mcf.mcf_init import GenCfg
     from mcf.mcf_init_train import CsCfg
+
+
+def _support_probabilities(classif: RandomForestClassifier, x: NDArray[Any], *,
+                           values: list[int | float] | NDArray[Any], dtype: DTypeLike,
+                           zero_tol: float,
+                           ) -> NDArray[np.floating]:
+    """Predict all support probabilities in their fitted order and normalise per row."""
+    probabilities = predict_proba_aligned(classif, x, values, dtype=dtype, zero_tol=zero_tol)
+    probabilities /= probabilities.sum(axis=1, keepdims=True)
+    return probabilities
 
 
 def common_support_p_score(mcf_: 'ModifiedCausalForest',
@@ -51,9 +63,7 @@ def common_support_p_score(mcf_: 'ModifiedCausalForest',
     probs_df = None
     d_name, d_values, no_of_treat = mcf_data.get_treat_info(mcf_)  # Only main treatments
     x_name, x_type = mcf_gp.get_key_values_in_list(var_x_type)
-    len1 = 0 if tree_df is None else len(tree_df)
-    len2 = 0 if fill_y_df is None else len(fill_y_df)
-    obs = len1 + len2
+    obs_holdout = 0
     names_unordered = [x_name[j] for j, val in enumerate(x_type) if val > 0]
     txt_cs = 'Propensity score estimation' if p_score_only else 'Common support analysis'
     if gen_cfg.with_output and gen_cfg.verbose:
@@ -78,6 +88,7 @@ def common_support_p_score(mcf_: 'ModifiedCausalForest',
                                                            random_state=42
                                                            )
             data_cs_df = pd.concat([tree_cs_df, fill_y_cs_df], axis=0)
+            obs_holdout = len(data_cs_df)
             x_cs_df, _ = mcf_data.get_x_data(data_cs_df, x_name)
             d_cs_np = mcf_gp.to_numpy_big_data(data_cs_df[d_name], int_cfg.obs_bigdata).ravel()
         x_fy_df, _ = mcf_data.get_x_data(fill_y_mcf_df, x_name)
@@ -87,6 +98,8 @@ def common_support_p_score(mcf_: 'ModifiedCausalForest',
     txt = ''
     file_list_jpeg = file_list_d_jpeg = None
     if train:
+        shap = None
+        shap_enabled = not p_score_only and training_shap_enabled(mcf_)
         if names_unordered:  # List is not empty
             x_fy_df, _ = mcf_data.dummies_for_unord(
                 x_fy_df, names_unordered, data_train_dict=data_train_dic)
@@ -131,6 +144,10 @@ def common_support_p_score(mcf_: 'ModifiedCausalForest',
             pred_mcf_np = np.empty((len(index), no_of_treat))
             pred_fy_np_fold = np.zeros((len(x_fy_np), no_of_treat))
             forests = []
+            if shap_enabled:
+                ids = tree_mcf_df[mcf_.var_cfg.id_name[0]].to_numpy(copy=False)
+                shap = TrainingShap.from_estimator(mcf_, x_mcf_df.columns.tolist(),
+                                                   dummy_names, ids)
             for fold_pred in range(lc_cfg.cs_cv_k):
                 fold_train = [x for idx, x in enumerate(index_folds) if idx != fold_pred]
                 index_train = np.hstack(fold_train)
@@ -147,14 +164,20 @@ def common_support_p_score(mcf_: 'ModifiedCausalForest',
                                                          dtype=pred_fy_np_fold.dtype,
                                                          zero_tol=int_cfg.zero_tol,
                                                          )
+                if shap is not None:
+                    predictor = partial(_support_probabilities, classif, values=d_values,
+                                        dtype=pred_mcf_np.dtype, zero_tol=int_cfg.zero_tol)
+                    shap.explain(predictor, x_pred, x_train, positions=index_pred,
+                                 fold=fold_pred + 1)
                 if gen_cfg.with_output and gen_cfg.verbose and int_cfg.memory_print:
                     mcf_sys.print_mememory_statistics(gen_cfg, 'Training: ' + txt_cs + ' during CV')
             pred_cs_np, d_cs_np = pred_mcf_np, d_tree_mcf_np  # To get cut-offs
             pred_fy_np = pred_fy_np_fold / lc_cfg.cs_cv_k
         else:
-            x_train, x_test, d_train, d_test = train_test_split(x_cs_np, d_cs_np, test_size=0.25,
-                                                                random_state=42
-                                                                )
+            train_rows, test_rows = train_test_split(np.arange(len(d_cs_np)), test_size=0.25,
+                                                    random_state=42)
+            x_train, x_test = x_cs_np[train_rows], x_cs_np[test_rows]
+            d_train, d_test = d_cs_np[train_rows], d_cs_np[test_rows]
             classif.fit(x_train, d_train)
             d_cs_np = d_test
             proba_dtype = np.float32 if len(x_mcf_np) >= int_cfg.obs_bigdata else np.float64
@@ -168,6 +191,14 @@ def common_support_p_score(mcf_: 'ModifiedCausalForest',
                                                dtype=proba_dtype, zero_tol=int_cfg.zero_tol,
                                                )
             forests = [classif]
+            if shap_enabled:
+                ids = data_cs_df[mcf_.var_cfg.id_name[0]].to_numpy(copy=False)[test_rows]
+                shap = TrainingShap.from_estimator(mcf_, x_mcf_df.columns.tolist(),
+                                                   dummy_names, ids)
+                if shap is not None:
+                    predictor = partial(_support_probabilities, classif, values=d_values,
+                                        dtype=proba_dtype, zero_tol=int_cfg.zero_tol)
+                    shap.explain(predictor, x_test, x_train)
             if gen_cfg.with_output and gen_cfg.verbose and int_cfg.memory_print:
                 mcf_sys.print_mememory_statistics(gen_cfg, 'Prediction: ' + txt_cs)
         cs_cfg.forests = forests
@@ -185,6 +216,15 @@ def common_support_p_score(mcf_: 'ModifiedCausalForest',
                                       obs_bigdata=int_cfg.obs_bigdata,
                                       classification=True, scaler=None,
                                       )
+        if shap is not None:
+            mapping = mcf_.var_cfg.d_value_mapping.get(d_name[0], {})
+            events = class_events(d_name[0], d_values, mapping)
+            shap.report(mcf_, key='cs_shap', stem='common_support_grouped_shap',
+                        title='Grouped SHAP for common-support propensities',
+                        targets=[f'P({event})' for event in events],
+                        scope='SHAP uses the fitted common-support probabilities before trimming. '
+                              'Permutation accuracy uses a separate diagnostic fit.',
+                        probabilities=True)
         # Normalize estimated probabilities to add up to 1
         if not p_score_only:
             pred_cs_np_sum = pred_cs_np.sum(axis=1, keepdims=True)
@@ -249,13 +289,21 @@ def common_support_p_score(mcf_: 'ModifiedCausalForest',
     if p_score_only:
         predicted_probs_df = predicted_probs_frame(tree_mcf_df, mcf_.var_cfg.id_name, pred_mcf_np)
 
-    len1 = 0 if tree_mcf_df is None else len(tree_mcf_df)
-    len2 = 0 if fill_y_mcf_df is None else len(fill_y_mcf_df)
+    tree_kept = len(tree_mcf_df)
+    fill_kept = len(fill_y_mcf_df) if train else 0
+    obs_eligible = len(pred_mcf_np) + (len(pred_fy_np) if train else 0)
+    obs_remain = tree_kept + fill_kept
+    share_deleted = (obs_eligible - obs_remain) / obs_eligible
     if train and not p_score_only:
-        check_if_too_many_deleted(mcf_, len1, len(pred_mcf_np) - len1)
-        check_if_too_many_deleted(mcf_, len2, len(pred_fy_np) - len2)
-    obs_remain = len1 + len2
-    share_deleted = (obs - obs_remain) / obs
+        check_if_too_many_deleted(mcf_, tree_kept, len(pred_mcf_np) - tree_kept)
+        check_if_too_many_deleted(mcf_, fill_kept, len(pred_fy_np) - fill_kept)
+        mcf_.report['cs_t_obs_holdout'] = obs_holdout
+        mcf_.report['cs_t_obs_eligible'] = obs_eligible
+        mcf_.report['cs_t_obs_remain'] = obs_remain
+        if gen_cfg.with_output and not lc_cfg.cs_cv:
+            txt = (f'Observations held out for propensity estimation: {obs_holdout}. '
+                   f'Off support: {obs_eligible - obs_remain} of {obs_eligible} eligible.')
+            mcf_ps.print_mcf(gen_cfg, txt, summary=True)
 
     return (tree_mcf_df, fill_y_mcf_df, share_deleted, obs_remain,
             (file_list_jpeg, file_list_d_jpeg,),
@@ -290,6 +338,11 @@ def descriptive_stats_on_off_support(mcf_: 'ModifiedCausalForest',
                                               )
     gen_cfg, var_cfg = mcf_.gen_cfg, mcf_.var_cfg
     titel = '\n' + '-' * 100 + f'\nData investigated for common support: {titel}\n' + '-' * 100
+    if gen_cfg.panel_data and var_cfg.cluster_name[0] in data_df:
+        cluster_name = var_cfg.cluster_name[0]
+        titel += f'\nTotal number of panel units: {data_df[cluster_name].nunique()}'
+        titel += f'\nPanel units on support: {keep_df[cluster_name].nunique()}'
+        titel += f'\nPanel units off support: {delete_df[cluster_name].nunique()}'
     if delete_df.empty:
         mcf_ps.print_mcf(gen_cfg,
                          titel + '\nNo observations deleted in common support check', summary=True
@@ -334,29 +387,14 @@ def descriptive_stats_on_off_support(mcf_: 'ModifiedCausalForest',
                                            )
                 d_keep_count.columns = ['Obs.', 'Share in %']
                 d_delete_count.columns = ['Obs.', 'Share in %']
-                if gen_cfg.panel_data:
-                    cluster_id = data_df[var_cfg.cluster_name].squeeze()
-                    cluster_keep = keep_df[var_cfg.cluster_name].squeeze()
-                    cluster_delete = delete_df[var_cfg.cluster_name].squeeze()
                 k_str = '\nObservations kept, by treatment\n    '
                 d_str = '\nObservations deleted, by treatment\n '
                 k_str += d_keep_count.to_string()
                 d_str += d_delete_count.to_string()
                 txt += k_str + '\n' + '-   ' * 20 + d_str
-                if gen_cfg.panel_data:
-                    txt += '-   ' * 20
-                    txt += '\nTotal number of panel units:'
-                    txt += f'{len(cluster_id.unique())}'
-                    txt += '\nObservations belonging to '
-                    txt += f'{len(cluster_keep.unique())} panel units that are'
-                    txt += '  ON support\nObservations belonging to '
-                    txt += f'{len(cluster_delete.unique())} panel units are'
-                    txt += ' OFF support'
                 mcf_ps.print_mcf(gen_cfg, txt, summary=True)
             else:
-                txt = f'\nData investigated for common support: {titel}\n'
-                txt += '-' * 100 + '\nTreatment not in prediction data.\n'
-                txt += '-' * 100
+                txt = '\nTreatment not in prediction data.\n' + '-' * 100
                 mcf_ps.print_mcf(gen_cfg, txt, summary=False)
             txt = '\n' + '-' * 100
             txt += '\nFull sample (Data ON and OFF support)' + '\n' + '-' * 100
@@ -382,7 +420,7 @@ def mean_by_treatment(treat_df: pd.DataFrame,
                       summary: str = False
                       ) -> None:
     """Compute mean by treatment status."""
-    treat_df = treat_df.squeeze()
+    treat_df = treat_df.squeeze('columns')
     treat_vals = pd.unique(treat_df)
     txt = '\n------------------ Mean by treatment status ---------------------'
     mcf_ps.print_mcf(gen_cfg, txt, summary=summary)

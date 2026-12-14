@@ -95,8 +95,10 @@ class EstRiskCfg:
     value: int | float = 1
 
     @classmethod
-    def from_args(cls, *, value: object | None = None) -> 'EstRiskCfg':
-        """Modify input."""
+    def from_args(cls: type['EstRiskCfg'], *, value: object | None = None) -> 'EstRiskCfg':
+        """Normalise Python and NumPy scalar multipliers."""
+        if isinstance(value, np.generic) and value.dtype.kind in 'biuf':
+            value = float(value) if value.dtype.kind == 'f' else int(value)
         val = value if isinstance(value, (int, float)) else 1
         if isinstance(val, float) and not np.isfinite(val):
             raise ValueError('estrisk_value must be finite.')
@@ -552,7 +554,7 @@ class PtCfg:
     min_leaf_size: NumberLike = None  # to be set later elsewhere
     select_values_cat: bool = False
     enforce_restriction: bool = False
-    eva_cat_mult: float = 2.0
+    eva_cat_mult: float = 1.0
 
     # derived fields
     depth: int = field(default=0, init=False)
@@ -599,9 +601,9 @@ class PtCfg:
             enf = False
 
         # eva_cat_mult
-        if (eva_cat_mult is None
-            or not isinstance(eva_cat_mult, (int, float))
-                or eva_cat_mult < 0.1):
+        if eva_cat_mult is None:
+            eva = 1.0
+        elif not isinstance(eva_cat_mult, (int, float)) or eva_cat_mult < 0.1:
             eva = 2.0
         else:
             eva = float(eva_cat_mult)
@@ -692,7 +694,10 @@ def init_other_solve(optp_: 'OptimalPolicy', no_obs: int) -> None:
     elif len(other_cfg.max_shares) != no_of_treat:
         raise ValueError(f'other_max_shares must contain exactly {no_of_treat} values.')
 
-    max_shares_np = np.asarray(other_cfg.max_shares, dtype=float)
+    # Retain input precision across solves and widen shares using their decimal spelling.
+    shares = other_cfg.max_shares
+    max_shares_np = np.asarray([str(share) if isinstance(share, (np.float16, np.float32)) else share
+                                for share in shares], dtype=float)
     if (not np.all(np.isfinite(max_shares_np))
             or np.any(max_shares_np < 0)
             or np.any(max_shares_np > 1)
@@ -700,11 +705,25 @@ def init_other_solve(optp_: 'OptimalPolicy', no_obs: int) -> None:
         raise ValueError('Maximum treatment shares must be finite and between 0 and 1.')
     if np.all(max_shares_np == 0):
         raise ValueError('All restrictions are zero. No allocation possible.')
+    quotas = no_obs * max_shares_np
+    nearest = np.rint(quotas)
+    for idx, share in enumerate(shares):
+        if (isinstance(share, (np.float16, np.float32)) and no_obs > 0
+                and no_obs * float(np.spacing(share)) < 1):
+            # Recover k/n only when the supplied precision identifies the integer slot count.
+            implied_share = nearest[idx] / no_obs
+            if type(share)(implied_share) == share:
+                max_shares_np[idx] = implied_share
+                quotas[idx] = nearest[idx]
+
     max_shares_sum = max_shares_np.sum()
     if (max_shares_sum < 1 and not np.isclose(max_shares_sum, 1, rtol=0, atol=1e-12)):
         raise ValueError('Sum of restrictions < 1. No allocation possible.')
 
-    max_by_cat = np.floor(no_obs * max_shares_np).astype(np.int64)
+    # Allow for rounding the stated share and multiplying it by the number of observations.
+    near_integer = np.abs(quotas - nearest) <= 2 * np.spacing(nearest)
+    quotas[near_integer] = nearest[near_integer]
+    max_by_cat = np.floor(quotas).astype(np.int64)
 
     capacity_shortfall = no_obs - max_by_cat.sum()
 
@@ -720,7 +739,8 @@ def init_other_solve(optp_: 'OptimalPolicy', no_obs: int) -> None:
         raise ValueError('Restrictions are too tight. They do not allow the allocation of all '
                          'observations. Relax them somewhat.')
 
-    other_cfg.max_shares = max_shares_np.tolist()
+    other_cfg.max_shares = [share if isinstance(share, (np.float16, np.float32)) else float(share)
+                            for share in shares]
 
     other_cfg.restricted = any(share < 1 for share in other_cfg.max_shares)
 
@@ -779,6 +799,13 @@ class VarCfg:
     protected_name: list[str] = field(default_factory=list, init=False)
     material_name: list[str] = field(default_factory=list, init=False)
 
+    def set_adjusted_scores(self, names: list[str]) -> None:
+        """Retain the complete previous treatment block as the last welfare fallback."""
+        blocks = score_blocks(self.polscore_desc_name, len(self.polscore_name),
+                              previous=[self.polscore_name])
+        self.polscore_desc_name = [name for block in blocks for name in block]
+        self.polscore_name = names
+
     @classmethod
     def from_args(cls: type['VarCfg'], *,
                   bb_restrict_name: NameLike = None,
@@ -797,11 +824,15 @@ class VarCfg:
                   x_unord_name: NameLike = None,
                   ) -> 'VarCfg':
         """Read and transform input."""
+        scores = check_var(polscore_name)
+        if not scores or any(not name.strip() for name in scores):
+            raise ValueError('var_polscore_name must contain at least one policy-score column '
+                             'name and every name must be nonempty.')
         return cls(bb_restrict_name=check_var(bb_restrict_name),
                    d_name=check_var(d_name),
                    id_name=check_var(id_name),
-                   polscore_desc_name=check_var(polscore_desc_name),
-                   polscore_name=check_var(polscore_name),
+                   polscore_desc_name=check_var(polscore_desc_name, keep_duplicates=True),
+                   polscore_name=scores,
                    polscore_se_name=check_var(polscore_se_name),
                    x_ord_name=check_var_no_none(x_ord_name),
                    x_unord_name=check_var_no_none(x_unord_name),
@@ -888,7 +919,8 @@ class VersionCfg:
             raise TypeError('params_optpol must be a dictionary or None.')
         else:
             params_optpol_n = deepcopy(params_optpol)
-            params_optpol_n.setdefault('gen_method', 'best_policy_score')
+            if params_optpol_n.get('gen_method') is None:
+                params_optpol_n['gen_method'] = 'best_policy_score'
 
         if d_name is None:
             d_name_n = None
@@ -906,19 +938,30 @@ class VersionCfg:
                    )
 
 
+def score_blocks(names: list[str] | None, size: int, *,
+                 previous: list[list[str]] | None = None) -> list[tuple[str, ...]]:
+    """Group score names by treatment order and keep the last copy of each complete block."""
+    names = names or []
+    blocks = [tuple(names[start:start + size]) for start in range(0, len(names) - size + 1, size)]
+    if previous:
+        blocks.extend(tuple(group) for group in previous if len(group) == size)
+    return list(reversed(dict.fromkeys(reversed(blocks))))
+
+
 def check_var_no_none(var: NameLike) -> NameLike:
     """Capitalise and clean variable names and remove None's."""
     return [] if var is None else check_var(var)
 
 
-def check_var(variable: NameLike) -> NameLike:
+def check_var(variable: NameLike, *, keep_duplicates: bool = False) -> NameLike:
     """Capitalise and clean variable names."""
     if variable is None or variable == []:
         return variable
     variable = gp.to_list_if_needed(variable)
-    variable = gp.cleaned_var_names(variable)
-
-    return variable
+    if keep_duplicates:
+        # Treatment-specific descriptive scores may share a column across arms or score sets.
+        return [name.casefold() for name in variable if name is not None and name != '0']
+    return gp.cleaned_var_names(variable)
 
 
 def check_valid_user_str(gen_cfg: 'GenCfg',

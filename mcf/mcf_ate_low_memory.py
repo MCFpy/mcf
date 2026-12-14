@@ -16,7 +16,9 @@ import numpy as np
 from numpy.typing import NDArray
 import pandas as pd
 
+from mcf import mcf_version_inference as mcf_vi
 from mcf import mcf_bias_adjustment as mcf_ba
+from mcf.mcf_bias_adjustment_variance import get_ba_residuals
 from mcf import mcf_versions as mcf_tv
 from mcf import mcf_estimation as mcf_est
 from mcf import mcf_general as mcf_gp
@@ -169,7 +171,8 @@ def ate_estimate_pot(mcf_: 'ModifiedCausalForest', *,
                      iv: bool = False,
                      pred_alloc: bool = False,
                      tv_scores_pred_precomp: list[NDArray[Any] | None] | None = None,
-                     ) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any], str, float]:
+                     ) -> tuple[NDArray[Any] | None, NDArray[Any] | None, mcf_vi.Variance, 
+                          str | None, float]:
     """Estimate ATEs and their standard errors.
 
     Parameters
@@ -199,7 +202,7 @@ def ate_estimate_pot(mcf_: 'ModifiedCausalForest', *,
 
     """
     time_start = time()
-    gen_cfg, ct_cfg, int_cfg, gen_tv_cfg, p_ba_cfg, zero_tol, _ = _assign_cfg_tol(mcf_)
+    gen_cfg, ct_cfg, int_cfg, gen_tv_cfg, p_ba_cfg, zero_tol, sum_tol = _assign_cfg_tol(mcf_)
     results_container_w, results_container_r, txt = None, None, ''
 
     print_output = gen_cfg.with_output and not w_ate_only and with_output
@@ -253,27 +256,25 @@ def ate_estimate_pot(mcf_: 'ModifiedCausalForest', *,
         d_train = x_tv_train = x_tv_pred = None
     if p_ba_cfg.yes:
         # Extract information for bias adjustment
-        ba_data = mcf_ba.get_ba_data_prediction(weights_dic, p_ba_cfg)
-        # No need for weighting if even if method is 'weighted_observable' because all score should
-        # be included (for the ATE). However, weighting is needed for ATET.
+        ba_data = mcf_ba.get_ba_data_prediction(weights_dic, p_ba_cfg, data_df=data_df)
     else:
         ba_data = None
 
+    ba_residuals = get_ba_residuals(
+        weights_dic, p_ba_cfg, bootstrap=p_cfg.se_boot_ate,
+        se_yes=not (p_cfg.ate_no_se_only or balancing_test or w_ate_only))
     n_y, no_of_out = len(y_dat), len(var_cfg.y_name)
 
-    d_p, _, _, n_p = get_data_for_final_ate_estimation(data_df, gen_cfg, p_cfg, var_cfg, ate=True,
-                                                       need_count=int_cfg.weight_as_sparse or iv,
-                                                       )
+    d_p, _, w_p, n_p = get_data_for_final_ate_estimation(data_df, gen_cfg, p_cfg, var_cfg, ate=True,
+                                                         need_count=int_cfg.weight_as_sparse or iv,
+                                                         )
     no_of_ates, p_cfg.atet = _ates(d_p, p_cfg, no_of_treat)
 
     sumw = np.sum(w_ate, axis=2)
     if iv:
         sumw = np.ones_like(sumw) * n_p
 
-    if p_ba_cfg.yes and no_of_ates > 1 and p_ba_cfg.adj_method == 'w_obs':
-        weights_eval = mcf_ba.get_weights_eval_ba(w_ate, no_of_treat, zero_tol=zero_tol)
-    else:
-        weights_eval = None
+    weights_eval = None
 
     if gen_tv_cfg.yes:
         # Expand to new treatment dimension; redefine d_values, no_of_treat
@@ -281,7 +282,7 @@ def ate_estimate_pot(mcf_: 'ModifiedCausalForest', *,
             weights_eval, sumw, w_ate, None, None,
             gen_tv_cfg=gen_tv_cfg,
             )
-        version_res_dat = np.zeros((*w_ate.shape, no_of_out), dtype=w_ate.dtype)
+        version_res_dat = np.full(w_ate.shape[:2], None, dtype=object)
         if balancing_test:
             # Keep the original outcome columns first so y_tree_index remains valid.
             y_tv = np.concatenate((weights_dic['y_dat_np'], y_dat), axis=1)
@@ -294,12 +295,32 @@ def ate_estimate_pot(mcf_: 'ModifiedCausalForest', *,
     w_ate_export = None if p_cfg.ate_no_se_only else np.zeros_like(w_ate)
 
     for a_idx in range(no_of_ates):
-        if p_ba_cfg.yes and weights_eval is not None:
-            ba_data.weights_eval = weights_eval[a_idx, :].copy()
+        if p_ba_cfg.yes:
+            target_weights = mcf_tv.version_reference_weights(
+                len(data_df), d_pred=d_p, d_values=gen_cfg.d_values, reference_index=a_idx,
+                prediction_weights=w_p if gen_cfg.weighted else None,
+                choice_based_probs=(p_cfg.choice_based_probs
+                                    if p_cfg.choice_based_sampling else None),
+                zero_tol=zero_tol)
+            ba_target = mcf_ba.target_ba_data(ba_data, weights=target_weights)
 
-        # maintreat_idx, subtreat_idx = 0, 0 if gen_tv_cfg.yes else (None, None)
         if gen_tv_cfg.yes:
             maintreat_idx, subtreat_idx = 0, 0
+            tv_weights_eval = None
+            if x_tv_pred is not None and p_ba_cfg.yes:
+                tv_weights_eval = target_weights
+            elif x_tv_pred is not None:
+                pred_weights = w_p if gen_cfg.weighted else None
+                choice_probs = (p_cfg.choice_based_probs
+                                if p_cfg.choice_based_sampling else None)
+                tv_weights_eval = mcf_tv.version_reference_weights(len(x_tv_pred),
+                                                                   d_pred=d_p,
+                                                                   d_values=gen_cfg.d_values,
+                                                                   reference_index=a_idx,
+                                                                   prediction_weights=pred_weights,
+                                                                   choice_based_probs=choice_probs,
+                                                                   zero_tol=zero_tol,
+                                                                   )
         else:
             maintreat_idx, subtreat_idx = None, None
 
@@ -331,7 +352,9 @@ def ate_estimate_pot(mcf_: 'ModifiedCausalForest', *,
                  ) = mcf_tv.version_wregr(w_ate[a_idx, ta_idx, :],
                                           y_train=y_tv, d_train=d_train,
                                           x_train=x_tv_train, x_pred=x_tv_pred,
-                                          cfg=gen_tv_cfg,
+                                          cfg=gen_tv_cfg, ba_cfg=p_ba_cfg,
+                                          ba_data=ba_target if p_ba_cfg.yes else None,
+                                          weights_eval=tv_weights_eval,
                                           container_w=results_container_w,
                                           container_r=results_container_r,
                                           treat_idx=ta_idx,
@@ -352,14 +375,15 @@ def ate_estimate_pot(mcf_: 'ModifiedCausalForest', *,
                 txt += txt_tv
                 if res_tv is not None:
                     res_tv = res_tv.reshape(n_y, -1)
-                    version_res_dat[a_idx, ta_idx, :, :] = res_tv[:, res_start:]
+                    version_res_dat[a_idx, ta_idx] = res_tv[:, res_start:]
             if not continuous:
                 w_ate[a_idx, ta_idx, :] /= sumw[a_idx, ta_idx]
 
-            if p_ba_cfg.yes:
+            if p_ba_cfg.yes and not gen_tv_cfg.yes:
                 w_ate[a_idx, ta_idx, :] = mcf_ba.bias_correction_wregr(w_ate[a_idx, ta_idx, :],
-                                                                       y_dat[:, 0],
-                                                                       ba_data,
+                                                                       weights_dic['y_dat_np'][
+                                                                           :, 0],
+                                                                       ba_target,
                                                                        int_dtype=np.float64,
                                                                        out_dtype=np.float32,
                                                                        pos_weights_only
@@ -367,6 +391,8 @@ def ate_estimate_pot(mcf_: 'ModifiedCausalForest', *,
                                                                        zero_tol=int_cfg.zero_tol,
                                                                        ridge=p_ba_cfg.ridge,
                                                                        cv_k=p_ba_cfg.cv_k,
+                                                                       treatment_index
+                                                                           =ta_idx,
                                                                        )
             if not p_cfg.ate_no_se_only:
                 w_ate_export[a_idx, ta_idx, :] = w_ate[a_idx, ta_idx, :]
@@ -405,7 +431,7 @@ def ate_estimate_pot(mcf_: 'ModifiedCausalForest', *,
     if p_cfg.ate_no_se_only:
         pot_y_var = None
     else:
-        pot_y_var = np.empty_like(pot_y)
+        pot_y_var = mcf_vi.wrap(np.empty_like(pot_y), False, adjacent=continuous)
 
     if p_cfg.cluster_std:
         cl_dat = weights_dic['cl_dat_np']
@@ -416,8 +442,11 @@ def ate_estimate_pot(mcf_: 'ModifiedCausalForest', *,
     else:
         cl_dat = None
         w_ate_1dim = np.zeros((no_of_ates, no_of_treat_1dim, n_y))
+    dose_clusters = (mcf_vi.cluster_index(cl_dat) if continuous and pot_y_var is not None
+                     and cl_dat is not None else None)
     # Normalize weights
     for a_idx in range(no_of_ates):
+        previous_weights = None
         for t_idx in range(no_of_treat):
             for o_idx in range(no_of_out):
                 if continuous:
@@ -441,11 +470,13 @@ def ate_estimate_pot(mcf_: 'ModifiedCausalForest', *,
                                      zero_tol=int_cfg.zero_tol, sum_tol=int_cfg.sum_tol,
                                      negative_weights_possible=p_ba_cfg.yes or gen_tv_cfg.yes,
                                      )
-                        vres = (None if version_res_dat is None
-                                else version_res_dat[a_idx, t_idx, :, o_idx]
-                                )
+                        vres = mcf_vi.outcome_residual(version_res_dat, a_idx, t_idx, o_idx)
+                        if ba_residuals is not None:
+                            vres = ba_residuals[:, o_idx]
                         ret = mcf_est.weight_var(w_ate_cont, y_dat[:, o_idx], cl_dat,  p_cfg,
                                                  residual_dat=vres, bootstrap=p_cfg.se_boot_ate,
+                                                 auxiliary_residuals=ba_residuals is not None,
+                                                 keep_point_weights=p_ba_cfg.yes,
                                                  keep_all=int_cfg.keep_w0,
                                                  se_yes=not p_cfg.ate_no_se_only,
                                                  zero_tol=int_cfg.zero_tol,
@@ -454,19 +485,28 @@ def ate_estimate_pot(mcf_: 'ModifiedCausalForest', *,
                         ti_idx = index_full[t_idx, i]  # pylint: disable=E1136
                         pot_y[a_idx, ti_idx, o_idx] = ret[0]
                         if not p_cfg.ate_no_se_only:
-                            pot_y_var[a_idx, ti_idx, o_idx] = ret[1]
+                            mcf_vi.assign(pot_y_var, (a_idx, ti_idx, o_idx), ret[1])
                         if o_idx == 0:
+                            if pot_y_var is not None:
+                                if previous_weights is not None:
+                                    pot_y_var.adjacent[a_idx, ti_idx - 1] = mcf_vi.dose_variance(
+                                        (w_ate_cont, previous_weights), y_dat, dose_clusters, p_cfg,
+                                        bootstrap=p_cfg.se_boot_ate, keep_all=int_cfg.keep_w0,
+                                        zero_tol=int_cfg.zero_tol, sum_tol=int_cfg.sum_tol)
+                                previous_weights = w_ate_cont
                             w_ate_1dim[a_idx, ti_idx, :] = (ret[2] if p_cfg.cluster_std
                                                             else w_ate_cont
                                                             )
                         if t_idx == (no_of_treat - 1):  # last element,no inter
                             break
                 else:
-                    vres = (None if version_res_dat is None
-                            else version_res_dat[a_idx, t_idx, :, o_idx]
-                            )
+                    vres = mcf_vi.outcome_residual(version_res_dat, a_idx, t_idx, o_idx)
+                    if ba_residuals is not None:
+                        vres = ba_residuals[:, o_idx]
                     ret = mcf_est.weight_var(w_ate[a_idx, t_idx, :], y_dat[:, o_idx], cl_dat, p_cfg,
                                              residual_dat=vres, bootstrap=p_cfg.se_boot_ate,
+                                             auxiliary_residuals=ba_residuals is not None,
+                                             keep_point_weights=p_ba_cfg.yes,
                                              keep_all=int_cfg.keep_w0,
                                              se_yes=not p_cfg.ate_no_se_only, normalize=not iv,
                                              zero_tol = int_cfg.zero_tol, sum_tol = int_cfg.sum_tol,
@@ -474,7 +514,7 @@ def ate_estimate_pot(mcf_: 'ModifiedCausalForest', *,
                                              )
                     pot_y[a_idx, t_idx, o_idx] = ret[0]
                     if not p_cfg.ate_no_se_only:
-                        pot_y_var[a_idx, t_idx, o_idx] = ret[1]
+                        mcf_vi.assign(pot_y_var, (a_idx, t_idx, o_idx), ret[1])
                     if o_idx == 0:
                         w_ate_1dim[a_idx, t_idx, :] = (ret[2] if p_cfg.cluster_std
                                                        else w_ate[a_idx, t_idx, :]
@@ -491,6 +531,19 @@ def ate_estimate_pot(mcf_: 'ModifiedCausalForest', *,
                                         d_values_cont=d_values, iv=iv, zero_tol=int_cfg.zero_tol,
                                         )
             txt += txt_weight
+
+    if cl_dat is not None and not continuous and pot_y_var is not None:
+        pot_y_var = mcf_vi.cluster_variance(pot_y_var, w_ate, y_dat, cl_dat, p_cfg,
+                                            bootstrap=p_cfg.se_boot_ate,
+                                            keep_all=int_cfg.keep_w0, normalize=not iv,
+                                            zero_tol=zero_tol, sum_tol=sum_tol)
+    elif gen_tv_cfg.yes and pot_y_var is not None:
+        pot_y_var = mcf_vi.wrap(pot_y_var, True)
+        mcf_vi.update_many(pot_y_var, w_ate, y_dat, gen_tv_cfg.no_of_treat_per_main, p_cfg,
+                           residuals=version_res_dat, auxiliary_residuals=ba_residuals,
+                           bootstrap=p_cfg.se_boot_ate,
+                           keep_all=int_cfg.keep_w0, zero_tol=int_cfg.zero_tol,
+                           sum_tol=int_cfg.sum_tol)
 
     return w_ate_export, pot_y, pot_y_var, txt, time() - time_start
 

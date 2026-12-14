@@ -12,7 +12,6 @@ import numpy as np
 import pandas as pd
 
 from mcf import mcf_print_stats as mcf_ps
-from mcf.mcf_general import remove_duplicates
 
 if TYPE_CHECKING:
     from mcf.optpolicy_main import OptimalPolicy
@@ -138,10 +137,4 @@ def change_variable_names_estrisk(optp_: 'OptimalPolicy',
                                   score_estrisk_name: list[str],
                                   ) -> None:
     """Change variable names to account for risk adjusted scores."""
-    if optp_.var_cfg.polscore_desc_name is not None:
-        optp_.var_cfg.polscore_desc_name.extend(optp_.var_cfg.polscore_name.copy())
-    else:
-        optp_.var_cfg.polscore_desc_name = optp_.var_cfg.polscore_name.copy()
-    # Remove duplicates from list without changing order
-    optp_.var_cfg.polscore_desc_name = remove_duplicates(optp_.var_cfg.polscore_desc_name)
-    optp_.var_cfg.polscore_name = score_estrisk_name
+    optp_.var_cfg.set_adjusted_scores(score_estrisk_name)

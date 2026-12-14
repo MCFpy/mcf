@@ -6,15 +6,18 @@ Contains classes and methods needed for mcf and optimal policy reporting.
 
 @author: MLechner
 """
+from collections.abc import Iterable
 from datetime import datetime
 from dataclasses import dataclass
 from io import BytesIO
+from itertools import chain
 from typing import TYPE_CHECKING
 from pathlib import Path
 
 from fpdf import FPDF
 from fpdf.enums import XPos, YPos
 from fpdf.fonts import FontFace
+from matplotlib import get_data_path
 from pandas import DataFrame
 
 from mcf import mcf_general_sys as mcf_sys
@@ -23,6 +26,7 @@ from mcf import reporting_content as content
 from mcf import reporting_content_optp as content_optp
 
 if TYPE_CHECKING:
+    from mcf.mcf_iate_shap import ShapReport
     from mcf.optpolicy_tree_plot import TreeFigure
     from mcf.reporting import McfOptPolReport
 
@@ -88,7 +92,7 @@ class PDF(FPDF):
             case 2: size = 14
             case 3: size = 12
             case _: size = 11
-        self.set_font('helvetica', '', size)
+        self.set_font(self.text_font((label,)), '', size)
 
         if len(num_tuple) == 1:
             num = str(num_tuple[0])
@@ -117,10 +121,24 @@ class PDF(FPDF):
         # Performing a line break:
         self.ln(4)
 
+    def text_font(self, entries: Iterable[str]) -> str:
+        """Use Matplotlib's Unicode font when a user label exceeds the core encoding."""
+        try:
+            for entry in entries:
+                if not entry.isascii():
+                    entry.encode(self.core_fonts_encoding)
+        except UnicodeEncodeError:
+            family = 'DejaVuSans'
+            if family.lower() not in self.fonts:
+                font_dir = Path(get_data_path()) / 'fonts' / 'ttf'
+                self.add_font(family, fname=font_dir / 'DejaVuSans.ttf')
+                self.add_font(family, style='I', fname=font_dir / 'DejaVuSans-Oblique.ttf')
+            return family
+        return 'helvetica'
+
     def section_body(self, txt: str):
         """Define chapter body."""
-        # Setting font: Helvetica 12
-        self.set_font("helvetica", size=12)
+        self.set_font(self.text_font((txt,)), size=12)
         # Printing justified text:
         self.multi_cell(0, h=5, text=txt, align='L')
         # Performing a line break:
@@ -155,11 +173,18 @@ class PDF(FPDF):
         # Set the current position below the figure
         self.set_y(y_before_image + height)
 
-    def add_policy_tree_figure(self, figure: 'TreeFigure', context: str = '') -> None:
-        """Insert a vector tree page and resume the previous page format."""
+    def add_policy_tree_figure(self, figure: 'TreeFigure', context: str = '', *,
+                               resume_page: bool = True,
+                               heading: tuple[int, str, str] | None = None) -> None:
+        """Insert vector artwork, optionally placing its section heading on the same page.
+
+        Ordinary policy-tree reports resume the previous page format after the figure.
+        Supplementary sections can suppress that new page and supply a numbered heading.
+        """
         previous_orientation = self.cur_orientation
         previous_format = (self.w, self.h)
-        short, long = sorted(previous_format)
+        page_format = figure.get('page_format')
+        short, long = (297.0, 420.0) if page_format == 'A3' else sorted(previous_format)
         horizontal_margin = self.l_margin + self.r_margin
         vertical_margin = self.t_margin + self.b_margin + 25
         portrait_scale = min((short - horizontal_margin) / figure['width'],
@@ -169,9 +194,16 @@ class PDF(FPDF):
                               (short - vertical_margin) / figure['height'],
                               )
         orientation = 'L' if landscape_scale > portrait_scale else 'P'
-        self.add_page(orientation=orientation)
+        if page_format == 'A3':
+            self.add_page(orientation=orientation, format='A3')
+        else:
+            self.add_page(orientation=orientation)
         self.set_font('helvetica', size=11)
         self.set_text_color(0)
+        if heading is not None:
+            section_number, section_title, section_color = heading
+            self.section_title((section_number,), section_title, section_color)
+            self.set_font('helvetica', size=11)
         if context.strip():
             self.multi_cell(0, h=5, text=context.strip(), align='L',
                             new_x=XPos.LMARGIN, new_y=YPos.NEXT,
@@ -182,8 +214,9 @@ class PDF(FPDF):
                    w=self.w - self.l_margin - self.r_margin,
                    h=self.page_break_trigger - image_y - 2,
                    keep_aspect_ratio=True)
-        # The caller writes the training text and leaf table on this next page.
-        self.add_page(orientation=previous_orientation, format=previous_format)
+        # Ordinary callers write training text and a leaf table on the resumed page.
+        if resume_page:
+            self.add_page(orientation=previous_orientation, format=previous_format)
 
     def add_figure_row(self,
                        title: str,
@@ -228,9 +261,16 @@ class PDF(FPDF):
         else:
             self.ln()
 
+    def add_shap_report(self, report: 'ShapReport') -> None:
+        """Print a grouped SHAP table with its scale and sample description."""
+        self.ln(4)
+        self.add_table(report.title, report.table, note=report.note, note_line_height=3.5,
+                       index_label='Variable or group')
+
     def add_table(self, title: str, data: DataFrame, *, col_width: int = 30,
                   note: str | None = None, font_size_table: int = 10,
-                  index_label: str = 'Comparison', keep_first_columns: int = 0) -> None:
+                  index_label: str = 'Comparison', keep_first_columns: int = 0,
+                  note_line_height: float = 5) -> None:
         """Print wrapped tables with repeated headings and panels for excess columns.
 
         Keep up to keep_first_columns leading data columns together in the first panel.
@@ -244,12 +284,13 @@ class PDF(FPDF):
         headers = [str(index_label), *(str(name) for name in data.columns)]
         rows = [[str(value) for value in row] for row in data.itertuples(index=True, name=None)]
 
+        table_font = self.text_font(chain((title, note or ''), headers, chain.from_iterable(rows)))
         # Measure the displayed strings in their actual fonts, including cell padding.
-        self.set_font('helvetica', size=font_size_table)
+        self.set_font(table_font, size=font_size_table)
         body_widths = [max((self.get_string_width(row[col]) for row in rows), default=0.0)
                        for col in range(len(headers))
                        ]
-        self.set_font('helvetica', 'I', size=font_size_table)
+        self.set_font(table_font, 'I', size=font_size_table)
         header_widths = [self.get_string_width(text) for text in headers]
         label_width = min(max(float(col_width), body_widths[0] + 2 * padding,
                               header_widths[0] + 2 * padding), 0.35 * available_width)
@@ -280,7 +321,7 @@ class PDF(FPDF):
             if panel_idx:
                 self.add_page()
             self.set_x(self.l_margin)
-            self.set_font('helvetica', size=font_size_table)
+            self.set_font(table_font, size=font_size_table)
             columns = [0, *panel]
             panel_widths = [widths[col] for col in columns]
             if panel:
@@ -306,7 +347,7 @@ class PDF(FPDF):
                                style=FontFace(size_pt=12))
                 heading_row = table.row()
                 for col in columns:
-                    heading_row.cell(headers[col], align='LEFT' if col == 0 else 'CENTER')
+                    heading_row.cell(headers[col], align='LEFT' if col == 0 else 'RIGHT')
                 if not rows:
                     table.row().cell('No rows to report.', colspan=len(columns), align='LEFT')
                 for values in rows:
@@ -317,8 +358,8 @@ class PDF(FPDF):
             self.ln(3)
 
         if note is not None:
-            self.set_font('helvetica', size=8)
-            self.multi_cell(available_width, h=5, text='Note: ' + note, align='L',
+            self.set_font(table_font, size=8)
+            self.multi_cell(available_width, h=note_line_height, text='Note: ' + note, align='L',
                             new_x=XPos.LMARGIN, new_y=YPos.NEXT
                             )
             self.ln(3)
@@ -340,6 +381,36 @@ def create_pdf_file(rep_o: 'McfOptPolReport') -> None:
         idx1 += 1
     if rep_o.opt_o is not None:
         report_optpol(pdf, rep_o, idx1)
+        idx1 += 1
+    if rep_o.additional_tables:
+        pdf.print_section((idx1,), 'Additional results', '', color='grey')
+        for title, table, note in rep_o.additional_tables:
+            index_label = 'Row' if table.index.name is None else str(table.index.name)
+            pdf.add_table(title, table,
+                          note=note, index_label=index_label)
+        idx1 += 1
+    section_orientation = pdf.cur_orientation
+    section_format = (pdf.w, pdf.h)
+    for section in rep_o.additional_sections:
+        figures = section.get('figures', ())
+        tables = section.get('tables', ())
+        heading = (idx1, section['title'], section.get('color', 'grey'))
+        if figures:
+            for figure_index, figure in enumerate(figures):
+                context = section.get('text', '') if figure_index == 0 else ''
+                pdf.add_policy_tree_figure(figure, context=context,
+                                           resume_page=False,
+                                           heading=heading if figure_index == 0 else None)
+            if tables:
+                pdf.add_page(orientation=section_orientation, format=section_format)
+        else:
+            pdf.add_page(orientation=section_orientation, format=section_format)
+            pdf.section_title((idx1,), section['title'], section.get('color', 'grey'))
+            pdf.section_body(section.get('text', ''))
+        for title, table, note in tables:
+            index_label = 'Row' if table.index.name is None else str(table.index.name)
+            pdf.add_table(title, table, note=note, index_label=index_label)
+        idx1 += 1
 
     pdf.output(rep_o.gen_cfg.outfilename)
 
@@ -423,11 +494,21 @@ def report_optpol(pdf: PDF, rep_o: 'McfOptPolReport', idx1: int) -> None:
                               )
             idx2 += 1
 
-            for idx, txt_table in enumerate(txt_table_list):
-                pdf.add_table(f'Treatment allocation ({idx})', txt_table[1],
-                              col_width=30, font_size_table=10, note=txt_table[0],
+            for idx, (description, table, welfare_importance) in enumerate(txt_table_list):
+                pdf.add_table(f'Treatment allocation ({idx})', table,
+                              col_width=30, font_size_table=10, note=description,
                               index_label='Allocation', keep_first_columns=2
                               )
+                if welfare_importance is not None:
+                    importance_table = welfare_importance.display_table()
+                    pdf.ln(4)
+                    if importance_table is None:
+                        pdf.print_section(txt=welfare_importance.title + '\n'
+                                          + welfare_importance.description)
+                    else:
+                        pdf.add_table(welfare_importance.title, importance_table,
+                                      note=welfare_importance.description,
+                                      index_label='Variable or group')
 
 
 def report_mcf_core(pdf: PDF,
@@ -486,6 +567,17 @@ def report_mcf_core(pdf: PDF,
                           "Local centering (mcf training)",
                           rep_o.text['mcf_local_center'], 'greenT',
                           )
+        idx3 += 1
+    shap_reports = [item for key in ('fs_shap', 'cs_shap', 'lc_shap')
+                    for item in rep_o.mcf_o.report.get(key, [])]
+    if shap_reports:
+        # Leave space for the section heading and the first table's headings and row.
+        if pdf.will_page_break(40):
+            pdf.add_page()
+        pdf.print_section((idx1, idx2, idx3), 'Grouped SHAP for training models',
+                          color='greenT')
+        for shap_report in shap_reports:
+            pdf.add_shap_report(shap_report)
         idx3 += 1
     if rep_o.mcf_o.gen_tv_cfg.yes:
         pdf.print_section((idx1, idx2, idx3),
@@ -594,10 +686,7 @@ def report_mcf_core(pdf: PDF,
                               )
         idx2 += 1
         idx3 = 1
-        if (rep_o.mcf_o.gen_cfg.with_output
-            and rep_o.mcf_o.post_cfg.est_stats
-            and rep_o.mcf_o.gen_cfg.return_iate_sp
-                and rep_o.mcf_o.report.get('fig_iate') is not None):
+        if rep_o.mcf_o.report.get('fig_iate') is not None:
             pdf.print_section((idx1,), "MCF estimation", ' ', 'green')
             pdf.print_section((idx1, idx2), "Analysis of Estimated IATEs",
                               rep_o.text['mcf_iate_part2'][0], 'greenA'
@@ -624,6 +713,9 @@ def report_mcf_core(pdf: PDF,
                               note=note +
                               ' Categorical variables are recoded to indicator (dummy) variables.'
                               )
+            shap_report = rep_o.mcf_o.report.get('iate_shap')
+            if shap_report is not None:
+                pdf.add_shap_report(shap_report)
 
     if 'alloc_mcf_pred_results' in rep_o.mcf_o.report:
         pdf.print_section((idx1,), "MCF estimation", ' ', 'green')
@@ -687,6 +779,8 @@ def create_text(rep_o: 'McfOptPolReport') -> None:
     rep_o.text['general'] = content.general(rep_o)
     if rep_o.mcf_o is not None:
         rep_o.text['mcf_general'] = content.mcf_general(rep_o.mcf_o, empty_lines_end, iv=rep_o.iv)
+        if rep_o.mcf_note:
+            rep_o.text['mcf_general'] = rep_o.mcf_note + '\n\n' + rep_o.text['mcf_general']
         rep_o.text['mcf_training'] = content.mcf_training(rep_o.mcf_o, empty_lines_end)
         rep_o.text['mcf_descriptives'] = content.mcf_descriptives(rep_o.mcf_o, empty_lines_end)
         rep_o.text['mcf_forest'] = content.mcf_forest(rep_o.mcf_o, empty_lines_end, iv=rep_o.iv)
@@ -729,9 +823,9 @@ def create_text(rep_o: 'McfOptPolReport') -> None:
                     rep_o.mcf_o.report.update(prediction.copy())
                     break
             rep_o.mcf_o.report['predict_list'] = []
-        if rep_o.mcf_o.report['analyse_list']:
-            sub_dict = rep_o.mcf_o.report['analyse_list'][0].copy()
-            rep_o.mcf_o.report.update(sub_dict)
+        analyses = rep_o.mcf_o.report['analyse_list']
+        if analyses:
+            rep_o.mcf_o.report.update(analyses[0])
             rep_o.mcf_o.report['analyse_list'] = []
 
         if any(key in rep_o.mcf_o.report for key in ('mcf_pred_results', 'mcf_pred_results_global',
@@ -772,10 +866,12 @@ def create_text(rep_o: 'McfOptPolReport') -> None:
                                                                   )
                 rep_o.text['iate_tables'] = rep_o.mcf_o.report.get('iate_tables') or []
 
-            if (rep_o.mcf_o.gen_cfg.with_output
-                and rep_o.mcf_o.post_cfg.est_stats
-                    and rep_o.mcf_o.gen_cfg.return_iate_sp):
-                rep_o.text['mcf_iate_part2'] = content.mcf_iate_analyse(rep_o.mcf_o, 1, iv=rep_o.iv)
+            if rep_o.mcf_o.report.get('fig_iate') is not None:
+                analysis = content.mcf_iate_analyse(rep_o.mcf_o, 1, iv=rep_o.iv)
+                if len(analyses) > 1:
+                    scope = f'This PDF covers the first of {len(analyses)} stored analyse() runs.'
+                    analysis = (scope + analysis[0], *analysis[1:])
+                rep_o.text['mcf_iate_part2'] = analysis
 
         if 'alloc_mcf_pred_results' in rep_o.mcf_o.report:
             rep_o.text['alloc_mcf_prediction'] = content.mcf_prediction(rep_o.mcf_o, empty_lines_end

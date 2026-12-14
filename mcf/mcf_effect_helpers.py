@@ -10,7 +10,7 @@ Helper functions for effect estimation.
 """
 from copy import deepcopy
 from dataclasses import dataclass, field, fields, is_dataclass
-from itertools import compress, chain, repeat
+from itertools import chain, combinations, compress, pairwise, repeat
 from time import time
 from typing import Any, TYPE_CHECKING
 
@@ -18,13 +18,17 @@ import numpy as np
 from numpy.typing import NDArray
 from pandas import DataFrame
 
+from mcf import mcf_version_inference as mcf_vi
 from mcf.mcf_estimation_generic import bandwidth_nw_rule_of_thumb, kernel_proc
 from mcf.mcf_estimation import average_vals
 
 type ArrayLike = NDArray[Any] | None
 if TYPE_CHECKING:
+    from torch import Tensor
     from mcf.mcf_init import GenCfg, VarCfg
     from mcf.mcf_init_predict import PCfg
+else:
+    Tensor = Any
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -250,35 +254,35 @@ def accumulate_gate_weights(weights: list[Any] | tuple[Any, ...],
     return w_gate_zj
 
 
-def w_diff_cont_func(t_idx: int | np.integer,
-                     a_idx: int | np.integer, *,
-                     no_of_treat: int,
-                     w_gate_cont: NDArray[Any],
-                     w_ate: NDArray[Any],
-                     w10: float | np.floating,
-                     w01: float | np.floating,
-                     ) -> NDArray[Any]:
-    """Compute weights for difference in continuous case."""
-    w_ate_cont = w_ate[a_idx, t_idx, :] if t_idx == no_of_treat - 1 else (
-        w10 * w_ate[a_idx, t_idx, :] + w01 * w_ate[a_idx, t_idx+1, :])
-    w_ate_cont = w_ate_cont / np.sum(w_ate_cont)
-    w_diff_cont = w_gate_cont - w_ate_cont
+def interpolate_dose_weights[T: (NDArray, Tensor)](current: T,
+                                                   following: T | None,
+                                                   w10: float | np.floating,
+                                                   w01: float | np.floating) -> T:
+    """Interpolate donor weights and normalise their mass, including at the terminal dose."""
+    weights = current if following is None else w10 * current + w01 * following
+    return normalise_dose_weights(weights)
 
-    return w_diff_cont
+
+def normalise_dose_weights[T: (NDArray, Tensor)](weights: T) -> T:
+    """Return unit-mass donor weights at a knot or interpolated dose."""
+    total = weights.sum()
+    if not 0 < total < float('inf'):
+        raise ValueError('Continuous-dose weights must have positive, finite mass.')
+    return weights / total
 
 
 def assign_pot(y_pot: NDArray[Any],
-               y_pot_var: NDArray[Any],
+               y_pot_var: mcf_vi.Variance,
                y_pot_mate: NDArray[Any],
-               y_pot_mate_var: NDArray[Any], *,
+               y_pot_mate_var: mcf_vi.Variance, *,
                results_fut_zj: Any,
                zj_idx: int | np.integer,
-               ) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any]]:
+               ) -> tuple[NDArray[Any], mcf_vi.Variance, NDArray[Any], mcf_vi.Variance]:
     """Reduce repetetive code."""
     y_pot[zj_idx, :, :, :] = results_fut_zj[0]
-    y_pot_var[zj_idx, :, :, :] = results_fut_zj[1]
+    mcf_vi.assign(y_pot_var, zj_idx, results_fut_zj[1])
     y_pot_mate[zj_idx, :, :, :] = results_fut_zj[2]
-    y_pot_mate_var[zj_idx, :, :, :] = results_fut_zj[3]
+    mcf_vi.assign(y_pot_mate_var, zj_idx, results_fut_zj[3])
 
     return y_pot, y_pot_var, y_pot_mate, y_pot_mate_var
 
@@ -297,17 +301,10 @@ def assign_w(w_gate: NDArray[Any],
     return w_gate, w_gate_unc, w_censored
 
 
-def make_treat_comp_label(d_values: Any, *, continuous: bool) -> list[str]:
-    """Create treatment-comparison labels."""
-    treat_comp_label = []
-
-    for t1_idx, t1_lab in enumerate(d_values):
-        for t2_idx in range(t1_idx + 1, len(d_values)):
-            treat_comp_label.append(str(d_values[t2_idx]) + 'vs' + str(t1_lab))
-        if continuous:
-            break
-
-    return treat_comp_label
+def make_treat_comp_label(d_values: list | tuple | NDArray[Any], *, continuous: bool) -> list[str]:
+    """Label the dose pairs in the same order as effect_from_potential."""
+    pairs = pairwise(d_values) if continuous else combinations(d_values, 2)
+    return [str(upper) + 'vs' + str(lower) for lower, upper in pairs]
 
 
 def normalize_ate_weights(w_ate: NDArray[Any], *,
@@ -330,7 +327,7 @@ def normalize_ate_weights(w_ate: NDArray[Any], *,
     return w_ate
 
 
-def gate_kernel_bandwidth(z_p: NDArray[Any],
+def gate_kernel_bandwidth(z_p: list[NDArray[Any]],
                           z_name_j: int | np.integer,
                           z_smooth: bool, *,
                           zero_tol: float,
@@ -341,7 +338,7 @@ def gate_kernel_bandwidth(z_p: NDArray[Any],
         return None, None
 
     kernel = 1  # Epanechnikov
-    bandw_z = bandwidth_nw_rule_of_thumb(z_p[:, z_name_j], zero_tol=zero_tol) * bandwidth_factor
+    bandw_z = bandwidth_nw_rule_of_thumb(z_p[z_name_j], zero_tol=zero_tol) * bandwidth_factor
 
     return kernel, bandw_z
 
@@ -368,8 +365,9 @@ def init_gate_pot_arrays(*, no_of_zval: int,
                          no_of_treat_dr: int,
                          no_of_out: int,
                          gen_tv_yes: bool,
+                         clustered: bool = False, continuous: bool = False,
                          no_of_treat_per_main: int = 1,
-                         ) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any]]:
+                         ) -> tuple[NDArray[Any], mcf_vi.Variance, NDArray[Any], mcf_vi.Variance]:
     """Initialize GATE potential-outcome arrays."""
     pot = np.empty((no_of_zval, no_of_tgates, no_of_treat_dr, no_of_out))
     pot_var = np.empty_like(pot)
@@ -382,6 +380,11 @@ def init_gate_pot_arrays(*, no_of_zval: int,
         pot_mate = np.repeat(pot_mate, repeats=no_of_treat_per_main, axis=2)
         pot_mate_var = np.repeat(pot_mate_var, repeats=no_of_treat_per_main, axis=2)
 
+    if gen_tv_yes or clustered:
+        pot_var.fill(0)
+        pot_mate_var.fill(0)
+    pot_var = mcf_vi.wrap(pot_var, gen_tv_yes or clustered, adjacent=continuous)
+    pot_mate_var = mcf_vi.wrap(pot_mate_var, gen_tv_yes or clustered, adjacent=continuous)
     return pot, pot_var, pot_mate, pot_mate_var
 
 
@@ -426,7 +429,7 @@ def get_w_rel_z(z_dat: NDArray[Any],
             if normalize_smooth_z:
                 w_z_val = w_z_val / np.sum(w_z_val) * len(w_z_val)  # Normalise
     else:
-        relevant_data_points = np.isclose(z_dat, z_val)  # Creates tuple
+        relevant_data_points = z_dat == z_val
         w_z_val = None
 
     if relevant_data_points_only:
@@ -484,15 +487,10 @@ def add_dataclass_attributes_inplace(obj1: Any, obj2: Any) -> None:
         setattr(obj1, f.name, getattr(obj1, f.name) + getattr(obj2, f.name))
 
 
-def adjust_var_mult_duplicates(matches: NDArray[Any] | list[Any]) -> float:
-    """Compute multiplier of variance adjusting for duplicate matches."""
-    matches_np = np.array(matches)
-    unique_values, counts = np.unique(matches_np, return_counts=True)
-    n_unique = len(unique_values)
-    d_i = counts - 1
-    var_dupl_mult = (n_unique + np.sum(2 * d_i + d_i**2)) / (n_unique + np.sum(d_i))
-
-    return var_dupl_mult
+def adjust_var_mult_duplicates(matches: NDArray[np.integer] | list[int]) -> float:
+    """Compute the BGATE variance multiplier from original donor-row multiplicities."""
+    _, counts = np.unique(matches, return_counts=True)
+    return float(np.sum(np.square(counts, dtype=np.float64)) / counts.sum())
 
 
 def addsmoothvars(data_df: DataFrame,
@@ -586,79 +584,99 @@ def ref_data_bgate(data_df: DataFrame,
                    eva_values: dict,
                    x_name_balance_bgate: list[str], *,
                    with_output_verbose: bool = True,
-                   zero_tol: float = 1e-10,
-                   ) -> tuple[DataFrame, dict, list[int, str]]:
-    """Create reference samples for covariates (BGATE)."""
+                   zero_tol: float = 1e-10, smooth: bool = False,
+                   ) -> tuple[DataFrame, list | NDArray[Any], NDArray[np.intp], str]:
+    """Match BGATE reference rows on balancing covariates within each grouping neighbourhood.
+
+    Start with the observed group label, using numerical tolerance for a smoothed evaluation
+    point. If at most ten donors qualify, widen the neighbourhood up to five times in steps
+    of 0.2 times the standard deviation of the evaluation grid. An empty final pool uses all
+    donors. Within that pool, use empirical Mahalanobis distance in a fixed coordinate order.
+    For equal distances, select the first eligible donor in prediction-row order.
+    Return donor positions in the original prediction frame so reuse is counted across groups.
+    """
     eva_values = eva_values[z_name]
     no_eval, obs, txt = len(eva_values), len(data_df), ''
-    if z_name in x_name_balance_bgate:
-        x_name_balance_bgate.remove(z_name)
-    if z_name.endswith('catv') and z_name[:-4] in x_name_balance_bgate:
-        x_name_balance_bgate.remove(z_name[:-4])
-    if z_name + 'catv' in x_name_balance_bgate:  # the continuous variable
-        x_name_balance_bgate.remove(z_name + 'catv')
-    if not x_name_balance_bgate:
-        raise ValueError('BGATE {z_name}: No variables left for balancing.')
+    group_names = {z_name, z_name.removesuffix('catv'), z_name + 'catv'}
+    balance_names = sorted(name for name in x_name_balance_bgate if name not in group_names)
+    if not balance_names:
+        raise ValueError(f'BGATE {z_name}: No variables left for balancing.')
     share = p_cfg.bgate_sample_share / no_eval
     no_ref = min(obs, max(50, int(np.floor(obs * share))))
     if no_ref < obs:
         rng = np.random.default_rng(seed=9324561)
-        idx = rng.choice(obs, no_ref, replace=False)
+        reference = rng.choice(obs, no_ref, replace=False)
         if with_output_verbose:
             txt += f' BGATE: {no_ref / obs:5.2%} random sample drawn.'
     else:
-        idx = np.arange(obs)
-    obs = no_ref
-
-    new_idx_dataframe = list(chain.from_iterable(repeat(idx, no_eval)))
-    data_new_df = data_df.loc[new_idx_dataframe, :]
-    new_values_z = list(chain.from_iterable([[i] * obs for i in eva_values]))
-    data_new_df.loc[:, z_name] = new_values_z
+        reference = np.arange(obs)
     if with_output_verbose:
-        txt += (f'\nBGATEs are balanced with respect to {" ".join(x_name_balance_bgate)}'
-                '\nBGATEs minus ATE are evaluated at fixed z-feature values (equally weighted).'
-                )
-    # Until here these are the identical steps to CBGATE. Next, observations in
-    # data_all_df get substituted by their nearest neighbours in terms of
-    # x_name_balance_bgate conditional on the z_name variables.
-    # Get duplicates
-    data_new_b_np = data_new_df[x_name_balance_bgate].to_numpy(copy=True)
-    data_new_z_np = data_new_df[z_name].to_numpy(copy=True)
-    data_org_b_np = data_df[x_name_balance_bgate].to_numpy()
-    data_org_z_np = data_df[z_name].to_numpy()
-    data_org_np = data_df.to_numpy()
-    if data_org_b_np.shape[1] > 1:
-        bz_cov_inv = invcovariancematrix(data_org_b_np)
-        bz_cov_inv[-1, -1] *= 10
-    # Give much more additional weight to the z-related component in matching
-    incr = 0.2 * np.std(data_new_z_np)
-    collect_matches = []
-    for idx, z_value in enumerate(data_new_z_np):
-        z_true = np.isclose(data_org_z_np, z_value, atol=zero_tol, rtol=zero_tol)
-        test_val = 0
-        for _ in range(5):
-            if np.count_nonzero(z_true) > 10:
-                break
-            test_val += incr
-            lower_ok = data_org_z_np >= z_value - test_val
-            upper_ok = data_org_z_np <= z_value + test_val
-            lower_upper_ok = lower_ok & upper_ok
-            z_true = np.zeros_like(data_org_z_np, dtype=bool)
-            z_true[lower_upper_ok] = True
-        if not np.any(z_true):
-            z_true = np.ones_like(data_org_z_np, dtype=bool)
-        data_org_np_condz = data_org_np[z_true]
-        data_org_b_np_condz = data_org_b_np[z_true]
-        diff = data_org_b_np_condz - data_new_b_np[idx, :]
-        if data_org_b_np.shape[1] > 1:
-            dist = np.sum((diff @ bz_cov_inv) * diff, axis=1)
-        else:
-            dist = diff**2
-        match_neigbour_idx = np.argmin(dist)
-        data_new_df.iloc[idx] = data_org_np_condz[match_neigbour_idx, :]
-        collect_matches.append(match_neigbour_idx)
+        txt += (f'\nBGATEs are balanced with respect to {" ".join(balance_names)}'
+                '\nBGATEs minus ATE are evaluated at fixed z-feature values (equally weighted).')
 
-    return data_new_df, eva_values, collect_matches, txt
+    balancing, wide_integers = bgate_balance_data(data_df, balance_names)
+    precision = invcovariancematrix(balancing) if len(balance_names) > 1 else None
+    grouping = data_df[z_name].to_numpy()
+    values = np.asarray(eva_values)
+    integer_groups = grouping.dtype.kind in 'iu' and values.dtype.kind in 'iu'
+    if integer_groups:
+        # Subtract in integer arithmetic before computing the spread of large category codes.
+        values = np.asarray(values.astype(object) - int(values[0]), dtype=np.float64)
+    increment = 0.2 * np.std(values)
+    donor_positions = np.empty(no_ref * no_eval, dtype=np.intp)
+    for group, value in enumerate(eva_values):
+        eligible = (np.isclose(grouping, value, atol=zero_tol, rtol=zero_tol) if smooth
+                    else grouping == value)
+        for step in range(1, 6):
+            if np.count_nonzero(eligible) > 10:
+                break
+            radius = step * increment
+            if integer_groups:
+                lower, upper = int(value) - int(radius), int(value) + int(radius)
+            else:
+                lower, upper = value - radius, value + radius
+            eligible = (grouping >= lower) & (grouping <= upper)
+        candidates = np.flatnonzero(eligible) if eligible.any() else np.arange(obs)
+        donor_covariates = balancing[candidates]
+        donor_integers = {col: integers[candidates] for col, integers in wide_integers.items()}
+        if precision is None:
+            donor_values = donor_integers.get(0, donor_covariates[:, 0])
+            target_values = wide_integers.get(0, balancing[:, 0])
+        for row, target in enumerate(reference):
+            if precision is None:
+                distance = np.abs(donor_values - target_values[target])
+            else:
+                delta = donor_covariates - balancing[target]
+                for col, integers in donor_integers.items():
+                    delta[:, col] = integers - wide_integers[col][target]
+                distance = np.sum((delta @ precision) * delta, axis=1)
+            nearest = np.argmin(distance)
+            donor_positions[group * no_ref + row] = candidates[nearest]
+
+    # Select original rows by position, retaining their column types and the reference index.
+    data_new_df = data_df.iloc[donor_positions]
+    data_new_df.index = data_df.index.take(np.tile(reference, no_eval))
+    return data_new_df, eva_values, donor_positions, txt
+
+
+def bgate_balance_data(data_df: DataFrame, names: list[str]) -> tuple[NDArray, dict[int, NDArray]]:
+    """Prepare numerical coordinates while retaining differences between large integer codes."""
+    balancing = data_df[names].to_numpy(dtype=np.float64)
+    wide_integers = {}
+    for col, name in enumerate(names):
+        values = data_df[name]
+        if values.dtype.kind in 'iu':
+            low, high = int(values.min()), int(values.max())
+            if low < -(2 ** 53) or high > 2 ** 53 or high - low > 2 ** 53:
+                # Mahalanobis distance is invariant to translation. Remove a large common offset
+                # before float conversion, using Python integers to avoid signed/unsigned overflow.
+                integers = values.to_numpy(dtype=object)
+                balancing[:, col] = integers - low
+                if high - low > 2 ** 53:
+                    # The translated range still exceeds float precision. Subtract each target
+                    # from the original integers before evaluating that coordinate's distance.
+                    wide_integers[col] = integers
+    return balancing, wide_integers
 
 
 def invcovariancematrix(data_np: NDArray[Any]) -> NDArray[Any]:

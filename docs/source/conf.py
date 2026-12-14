@@ -1,106 +1,53 @@
-# Configuration file for the Sphinx documentation builder.
+"""Build the API from the installed release, using the same imports as readers."""
+from importlib.metadata import version as installed_version
+import re
+import mcf
 
-# This file only contains a selection of the most common options. For a full
-# list see the documentation:
-# https://www.sphinx-doc.org/en/master/usage/configuration.html
-
-# -- Path setup --------------------------------------------------------------
-
-# If extensions (or modules to document with autodoc) are in another directory,
-# add these directories to sys.path here. If the directory is relative to the
-# documentation root, use os.path.abspath to make it absolute, like shown here.
-import os
-import sys
-# sys.path.insert(0, os.path.abspath('..'))
-# sys.path.insert(0, os.path.abspath('.'))
-# sys.path.insert(0, os.path.abspath('../..'))
-# sys.path.insert(0, os.path.abspath('../../mcf/mcf'))
-sys.path.insert(0, os.path.abspath('../../mcf'))
-
-# -- Project information -----------------------------------------------------
-
-project = 'mcf 0.11.0'
-copyright = '2024, Michael Lechner'
-author = 'Michael Lechner'
-
-# -- General configuration ---------------------------------------------------
-
-# Add any Sphinx extension module names here, as strings. They can be
-# extensions coming with Sphinx (named 'sphinx.ext.*') or your custom ones.
+project = "mcf"
+release = version = installed_version("mcf")
+if release != mcf.__version__ or release != "0.12.0":
+    raise RuntimeError(f"Expected mcf 0.12.0, found {release} at {mcf.__file__}")
+author = "Michael Lechner"
+copyright = "2026, Michael Lechner"
+html_title = f"{project} {release} documentation"
 extensions = [
-    'sphinx.ext.autodoc',
-    'sphinx.ext.autosummary',
-    'sphinx.ext.coverage',
-    'sphinx.ext.intersphinx',
-    'sphinx.ext.mathjax',
-    'sphinx.ext.napoleon',
-    'sphinx_copybutton',
-    'sphinx.ext.githubpages',
-    'sphinx.ext.doctest',
-    'sphinx_design', 
-    'myst_parser' 
+    "sphinx.ext.autodoc", "sphinx.ext.autosummary", "sphinx.ext.mathjax",
+    "sphinx.ext.napoleon", "sphinx.ext.githubpages", "sphinx.ext.doctest",
+    "sphinx_copybutton", "sphinx_design", "myst_parser",
 ]
-
-# Add any paths that contain templates here, relative to this directory.
-templates_path = ['_templates']
-
-# List of patterns, relative to source directory, that match files and
-# directories to ignore when looking for source files. This pattern also
-# affects html_static_path and html_extra_path.
-exclude_patterns = ['_build', 'Thumbs.db', '.DS_Store']
-
-# The suffix(es) of source filenames. You can specify multiple suffix as a list
-# of string:
-source_suffix = ['.rst', '.md']
-
-# This will allow your docs to import the example code without requiring those
-# modules be installed
-autodoc_mock_imports = ['bs4', 'requests', 'pandas', 'mcf', 'time', 'copy', 'datetime', 'os']
-
-# This ensures that the autoclass directive will only include the class'
-# docstring without the docstring of the __init__method.
-autoclass_content = 'class'
-
-# This will generate stub documentation pages for items included in autosummary
-# directives (even if those autosummary directives are "commented out"!).
+source_suffix = {".rst": "restructuredtext", ".md": "markdown"}
+exclude_patterns = ["_build", "Thumbs.db", ".DS_Store"]
 autosummary_generate = True
+autoclass_content = "class"
+autodoc_typehints = "none"
+html_theme = "pydata_sphinx_theme"
+html_sidebars = {"**": []}
+html_theme_options = {
+    "show_toc_level": 3,
+    "icon_links": [
+        {"name": "GitHub", "url": "https://github.com/MCFpy/mcf",
+         "icon": "fa-brands fa-square-github", "type": "fontawesome"},
+        {"name": "PyPI", "url": "https://pypi.org/project/mcf/",
+         "icon": "fa-brands fa-python", "type": "fontawesome"},
+    ],
+}
 
-# Ignore lines in the docstrings that are enclosed by the following lines:
-# <NOT-ON-API>
-# ...
-# </NOT-ON-API>
-from sphinx.ext.autodoc import between
+def prepare_docstring(app, what, name, obj, options, lines):
+    """Omit internal notes and resolve old short module names in cross-references."""
+    visible = []
+    hidden = False
+    for line in lines:
+        if "<NOT-ON-API>" in line:
+            hidden = True
+        if "</NOT-ON-API>" in line:
+            hidden = False
+            continue
+        if not hidden:
+            visible.append(re.sub(
+                r"((?::(?:py:)?(?:class|meth|func|attr|mod):`~?|<))"
+                r"(?=(?:mcf_main|optpolicy_main|example_data|reporting)\.)",
+                r"\1mcf.", line))
+    lines[:] = visible
 
 def setup(app):
-    app.connect('autodoc-process-docstring', between('^.*</?NOT-ON-API>.*$', exclude=True))
-    return app
-
-# -- Options for HTML output -------------------------------------------------
-
-# The theme to use for HTML and HTML Help pages.
-html_theme = 'pydata_sphinx_theme'
-
-# This removes the primary (left) sidebar from all pages of the documentation:
-html_sidebars = {
-  "**": []
-}
-
-html_theme_options = {
-    # Depth of the table of contents shown in the secondary (right) sidebar
-    "show_toc_level": 3,
-    # Links in the navigation bar to GitHub and PyPI
-    "icon_links": [
-        {
-            "name": "GitHub",
-            "url": "https://github.com/MCFpy/mcf",
-            "icon": "fa-brands fa-square-github",
-            "type": "fontawesome",
-        },
-        {
-            "name": "PyPI",
-            "url": "https://pypi.org/project/mcf/",
-            "icon": "fa-brands fa-python",
-            "type": "fontawesome",
-        },
-    ]
-}
+    app.connect("autodoc-process-docstring", prepare_docstring, priority=100)

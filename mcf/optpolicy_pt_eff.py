@@ -5,10 +5,9 @@ Created on Thu Aug  3 15:23:17 2023
 # -*- coding: utf-8 -*-
 @author: MLechner
 """
-# from itertools import combinations
 
 from functools import lru_cache
-from itertools import count
+from itertools import chain
 from numbers import Real  # For type checking only
 from math import inf
 from typing import Any, TYPE_CHECKING, Sequence, TypeVar
@@ -29,6 +28,7 @@ except ImportError:
 from mcf import mcf_general as mcf_gp
 from mcf import mcf_print_stats as mcf_ps
 from mcf import optpolicy_pt_add as opt_pt_add
+from mcf.optpolicy_data import continuous_split_grid
 from mcf.mcfoptp_parallel_backend_ray_classical import init_ray_with_fallback, ray_put_all
 from mcf.mcfoptp_parallel_backend_forest_executor import forest_executor_context, map_task_batches
 from mcf.mcfoptp_parallel_backends_base import TaskSpec
@@ -37,13 +37,14 @@ if TYPE_CHECKING:
     from mcf.optpolicy_main import OptimalPolicy
     from mcf.optpolicy_init import GenCfg, OtherCfg, PtCfg
 T = TypeVar('T')
+SearchTree = int | np.integer | list[list[Any]] | None
 
 
 def optimal_tree_eff_proc(optp_: 'OptimalPolicy',
                           data_df: DataFrame,
                           seed: int = 12345,
                           zero_tol: float = 1e-10,
-                          ) -> tuple[list[list], NDArray[Any], int]:
+                          ) -> tuple[SearchTree, float, NDArray[Any] | None]:
     """Build optimal policy tree."""
     gen_cfg, pt_cfg, int_cfg = optp_.gen_cfg, optp_.pt_cfg, optp_.int_cfg
     other_cfg = optp_.other_cfg
@@ -61,6 +62,11 @@ def optimal_tree_eff_proc(optp_: 'OptimalPolicy',
                'values_x': values_x, 'values_comp_all': values_comp_all,
                }
     if gen_cfg.mp_parallel > 1.5:
+        terminal, terminal_reward, stop = _terminal_candidate(
+            data_ps, data_opt_treat, gen_cfg, other_cfg, pt_cfg, pt_cfg.depth, int_cfg.with_numba)
+        if stop or not type_x:
+            return terminal
+
         ray_err_txt='Ray does not start up in policy tree estimation.'
         if int_cfg.mp_use_old_ray:
             if ray is None or ray_tree_search_eff_multip_single is None:
@@ -186,12 +192,12 @@ def optimal_tree_eff_proc(optp_: 'OptimalPolicy',
                     x_trees.append(ret_all_i)
                     idx += 1
 
-        optimal_reward = np.empty(len(x_trees))
-        for idx, tree in enumerate(x_trees):
-            optimal_reward[idx] = tree[1]
-        max_i = np.argmax(optimal_reward)
-        optimal_reward = optimal_reward[max_i]
-        optimal_tree, obs_total = x_trees[max_i][0], x_trees[max_i][2]
+        best_split = max(x_trees, key=lambda result: result[1], default=(None, -inf, None))
+        if best_split[0] is None or terminal_reward > best_split[1]:
+            return terminal
+        if terminal_reward == best_split[1] and pt_cfg.depth_tree_2 <= 1:
+            return terminal
+        optimal_tree, optimal_reward, obs_total = best_split
     else:
         (optimal_tree, optimal_reward, obs_total, _,
          ) = tree_search_eff(data_ps,
@@ -422,6 +428,30 @@ def no_variation_float_numba(data_x: NDArray[Any],
     return no_variation
 
 
+def _terminal_candidate(data_ps: NDArray[Any],
+                        data_opt_treat: NDArray[Any],
+                        gen_cfg: 'GenCfg', other_cfg: 'OtherCfg', pt_cfg: 'PtCfg',
+                        treedepth: int, with_numba: bool,
+                        ) -> tuple[tuple[int | np.integer | None, float, NDArray[Any] | None],
+                                   float, bool]:
+    """Score stopping here and identify nodes for which further search is unnecessary."""
+    if len(data_ps) < pt_cfg.min_leaf_size:
+        return (None, -inf, None), -inf, True
+
+    terminal = opt_pt_add.evaluate_leaf(data_ps, gen_cfg, other_cfg, pt_cfg, with_numba=with_numba)
+    treat, reward, _ = terminal
+    stop = treedepth == 1 or len(data_ps) < 2 * pt_cfg.min_leaf_size
+    if (other_cfg.restricted and pt_cfg.enforce_restriction
+            and len(data_ps) > other_cfg.max_by_treat[treat]):
+        # An indivisible daughter returns its fallback to the parent's capacity check.
+        # At the root no parent can apply the penalty.
+        if treedepth == pt_cfg.depth:
+            terminal = (None, -inf, None)
+        return terminal, -inf, stop
+
+    return terminal, reward, stop or bool(np.all(data_opt_treat == treat))
+
+
 def tree_search_eff(data_ps: NDArray[Any], *,
                     data_ps_diff: NDArray[Any],
                     data_opt_treat: NDArray[Any],
@@ -434,11 +464,10 @@ def tree_search_eff(data_ps: NDArray[Any], *,
                     gen_cfg: 'GenCfg',
                     other_cfg: 'OtherCfg',
                     treedepth: int,
-                    no_further_splits: bool = False,
                     with_numba: bool = True,
                     seed: int = 12345,
                     zero_tol: float=1e-10,
-                    ) -> tuple[list[list], float, list[int], list[list]]:
+                    ) -> tuple[SearchTree, float, NDArray[Any] | None, list[list]]:
     """Build tree EFF.
 
     Parameters
@@ -452,234 +481,150 @@ def tree_search_eff(data_ps: NDArray[Any], *,
     values_comp_all : Categorical values.
     pt_cfg, gen_cfg : DCs, Dict's. Parameters.
     treedepth : Int. Current depth of tree.
-    no_further_splits : Boolean.
-        Further splits do not matter. Take next (1st) split as final. Default
-        is False.
 
     Returns
     -------
-    tree : List of lists. Current tree.
+    tree : Split nodes or the treatment assigned to a terminal region.
     reward : Float. Total reward that comes from this tree.
     no_by_treat : List of int. Number of treated by treatment state (0-...)
     values_comp_all : list of lists. Values and combinations - unordered vars.
     """
-    if treedepth == 1:  # Evaluate tree, end of splitting
-        tree, reward, no_by_treat = opt_pt_add.evaluate_leaf(
-            data_ps, gen_cfg, other_cfg, pt_cfg, with_numba=with_numba)
+    terminal, reward, stop = _terminal_candidate(data_ps, data_opt_treat, gen_cfg, other_cfg,
+                                                  pt_cfg, treedepth, with_numba)
+    if stop or not type_x:
+        return (*terminal, values_comp_all)
+    tree, _, no_by_treat = terminal
+    min_leaf_size = pt_cfg.min_leaf_size
+
+    if with_numba and data_x.dtype in (np.float32, np.float64):
+        comparison_dtype = np.result_type(data_x, zero_tol)
+        tolerance = np.asarray(zero_tol, dtype=comparison_dtype).item()
+        no_variation = no_variation_float_numba(data_x, tolerance)
+    elif np.issubdtype(data_x.dtype, np.integer):
+        no_variation = np.min(data_x, axis=0) == np.max(data_x, axis=0)
     else:
-        if not no_further_splits and treedepth < pt_cfg.depth:
-            no_further_splits = no_further_gain_split_funct(data_opt_treat)
+        no_variation = np.ptp(data_x, axis=0) < zero_tol
 
-        min_leaf_size = pt_cfg.min_leaf_size * 2**(treedepth - 2)
-        no_of_x, reward = len(type_x), -inf
-        tree = no_by_treat = None
+    # An equally good first-stage split may expose gains to the second stage.
+    refine_next_stage = pt_cfg.depth_tree_2 > 1
+    for m_i in range(len(type_x)):
+        if no_variation[m_i]:
+            continue
+        data_x_m_i = data_x[:, m_i]
+        type_x_mi = type_x[m_i]
 
-        # Check if there is any gain by additional splits. If not, choose
-        # arbitray split point --> implemented such that function
-        # get_val_to_check_eff will return only single value
-        # For very shallow trees that are subject to restrictions, this is not
-        # enforced as it is more likely to lead to violations of the
-        # restrictions.
-        if treedepth < 4 and (pt_cfg.depth > 2 or not other_cfg.restricted):
-            if treedepth < pt_cfg.depth:
-                no_gain_splitting = no_further_splits
-            else:
-                no_gain_splitting = no_further_gain_split_funct(data_opt_treat)
-        else:
-            no_gain_splitting = False
+        if gen_cfg.with_output:
+            if treedepth == pt_cfg.depth:
+                txt = (f'{name_x[m_i]:20s}  {m_i / len(type_x) * 100:4.1f}%'
+                       ' of variables completed')
+                mcf_ps.print_mcf(gen_cfg, txt, summary=False)
 
-        # Iterate over the single variables
+        values_x_to_check, values_comp_all[m_i] = get_val_to_check_eff(
+            type_x[m_i],
+            values_x_m_i=values_x[m_i][:], values_comp_all_m_i=values_comp_all[m_i],
+            data_x_m_i=data_x_m_i, data_ps_diff=data_ps_diff,
+            no_of_evalupoints=pt_cfg.no_of_evalupoints,
+            select_values_cat=pt_cfg.select_values_cat, eva_cat_mult=pt_cfg.eva_cat_mult,
+            with_numba=with_numba, seed=seed,
+            zero_tol=zero_tol,
+            )
+        obs_all = data_x_m_i.shape[0]
 
-        if with_numba and data_x.dtype in (np.float32, np.float64):
-            comparison_dtype = np.result_type(data_x, zero_tol)
-            tolerance = np.asarray(zero_tol, dtype=comparison_dtype).item()
-            no_variation = no_variation_float_numba(data_x, tolerance)
-        elif np.issubdtype(data_x.dtype, np.integer):
-            no_variation = np.min(data_x, axis=0) == np.max(data_x, axis=0)
-        else:
-            no_variation = np.ptp(data_x, axis=0) < zero_tol
+        if treedepth == 2:
+            terminal_result = evaluate_terminal_splits_eff(data_ps,
+                                                           data_x_m_i,
+                                                           values_x_to_check,
+                                                           unordered=type_x_mi == 'unord',
+                                                           min_leaf_size=min_leaf_size,
+                                                           gen_cfg=gen_cfg,
+                                                           other_cfg=other_cfg,
+                                                           pt_cfg=pt_cfg,
+                                                           with_numba=with_numba,
+                                                           )
+            if terminal_result is not None:
+                (val_terminal, reward_terminal, no_by_treat_terminal, treat_left, treat_right,
+                 ) = terminal_result
 
-        for m_i in range(no_of_x):
-            if no_variation[m_i]:
-                continue
-            data_x_m_i = data_x[:, m_i]
-            type_x_mi = type_x[m_i]
+                if (reward_terminal > reward or
+                        (refine_next_stage and reward_terminal == reward and np.isscalar(tree))):
+                    reward = reward_terminal
+                    no_by_treat = no_by_treat_terminal
+                    tree = opt_pt_add.merge_trees(tree_l=treat_left, tree_r=treat_right,
+                                                  name_x_m=name_x[m_i], type_x_m=type_x_mi,
+                                                  val_x=val_terminal)
+            continue
 
-            if gen_cfg.with_output:
-                if treedepth == pt_cfg.depth:
-                    txt = (f'{name_x[m_i]:20s}  {m_i / no_of_x * 100:4.1f}%'
-                           ' of variables completed')
-                    mcf_ps.print_mcf(gen_cfg, txt, summary=False)
+        if type_x_mi == 'unord':
+            categorical_values, category_codes = np.unique(data_x_m_i, return_inverse=True)
 
-            values_x_to_check, values_comp_all[m_i] = get_val_to_check_eff(
-                type_x[m_i],
-                values_x_m_i=values_x[m_i][:], values_comp_all_m_i=values_comp_all[m_i],
-                data_x_m_i=data_x_m_i, data_ps_diff=data_ps_diff,
-                no_of_evalupoints=pt_cfg.no_of_evalupoints,
-                select_values_cat=pt_cfg.select_values_cat, eva_cat_mult=pt_cfg.eva_cat_mult,
-                with_numba=with_numba, seed=seed, no_gain_split=no_gain_splitting,
-                zero_tol=zero_tol,
-                )
-            obs_all = data_x_m_i.shape[0]
-
-            if treedepth == 2 and not no_further_splits:
-                terminal_result = evaluate_terminal_splits_eff(data_ps,
-                                                               data_x_m_i,
-                                                               values_x_to_check,
-                                                               unordered=type_x_mi == 'unord',
-                                                               min_leaf_size=min_leaf_size,
-                                                               gen_cfg=gen_cfg,
-                                                               other_cfg=other_cfg,
-                                                               pt_cfg=pt_cfg,
-                                                               with_numba=with_numba,
-                                                               )
-                if terminal_result is not None:
-                    (val_terminal, reward_terminal, no_by_treat_terminal, treat_left, treat_right,
-                     ) = terminal_result
-
-                    if reward_terminal > reward:
-                        reward = reward_terminal
-                        no_by_treat = no_by_treat_terminal
-                        tree = merge_trees_eff(tree_l=treat_left,
-                                               tree_r=treat_right,
-                                               name_x_m=name_x[m_i],
-                                               type_x_m=type_x_mi,
-                                               val_x=val_terminal,
-                                               treedepth=treedepth,
-                                               )
-                continue
-
+        for val_x in values_x_to_check:
             if type_x_mi == 'unord':
-                categorical_values, category_codes = np.unique(data_x_m_i, return_inverse=True)
+                selected_codes = np.searchsorted(
+                    categorical_values, np.asarray(val_x)
+                    )
+                category_left = np.zeros(
+                    len(categorical_values), dtype=bool
+                    )
+                category_left[selected_codes] = True
+                left = category_left[category_codes]
+            else:
+                left = data_x_m_i <= val_x
 
-            for val_x in values_x_to_check:
+            obs_left = left.sum()
+
+            if obs_left < min_leaf_size:
+                continue
+            if obs_all - obs_left < min_leaf_size:  # Obs right
                 if type_x_mi == 'unord':
-                    selected_codes = np.searchsorted(
-                        categorical_values, np.asarray(val_x)
-                        )
-                    category_left = np.zeros(
-                        len(categorical_values), dtype=bool
-                        )
-                    category_left[selected_codes] = True
-                    left = category_left[category_codes]
-                else:
-                    left = data_x_m_i <= val_x
-
-                obs_left = left.sum()
-
-                if obs_left < min_leaf_size:
                     continue
-                if obs_all - obs_left < min_leaf_size:  # Obs right
-                    if type_x_mi == 'unord':
-                        continue
-                    # Because x are ordered, rights will get only smaller
-                    break
+                # Because x are ordered, rights will get only smaller
+                break
 
-                right = ~left
-                if treedepth == 2:
-                    tree_l, reward_l, no_by_treat_l = opt_pt_add.evaluate_leaf(
-                        data_ps[left, :], gen_cfg, other_cfg, pt_cfg, with_numba=with_numba
-                        )
-                    tree_r, reward_r, no_by_treat_r = opt_pt_add.evaluate_leaf(
-                        data_ps[right, :], gen_cfg, other_cfg, pt_cfg, with_numba=with_numba
-                        )
-                else:
-                    (tree_l, reward_l, no_by_treat_l, values_comp_all
-                     ) = tree_search_eff(data_ps[left, :],
-                                         data_ps_diff=data_ps_diff[left, :],
-                                         data_opt_treat=data_opt_treat[left],
-                                         data_x=data_x[left, :],
-                                         name_x=name_x, type_x=type_x, values_x=values_x,
-                                         values_comp_all=values_comp_all, pt_cfg=pt_cfg,
-                                         gen_cfg=gen_cfg, other_cfg=other_cfg,
-                                         treedepth=treedepth-1,
-                                         no_further_splits=no_further_splits,
-                                         with_numba=with_numba,
-                                         seed=seed+1, zero_tol=zero_tol,
-                                         )
-                    (tree_r, reward_r, no_by_treat_r, values_comp_all
-                     ) = tree_search_eff(data_ps[right, :],
-                                         data_ps_diff=data_ps_diff[right, :],
-                                         data_opt_treat=data_opt_treat[right],
-                                         data_x=data_x[right, :],
-                                         name_x=name_x, type_x=type_x, values_x=values_x,
-                                         values_comp_all=values_comp_all, pt_cfg=pt_cfg,
-                                         gen_cfg=gen_cfg, other_cfg=other_cfg,
-                                         treedepth=treedepth-1,
-                                         no_further_splits=no_further_splits, with_numba=with_numba,
-                                         seed=seed+1, zero_tol=zero_tol,
-                                         )
-                if other_cfg.restricted and pt_cfg.enforce_restriction:
-                    reward_l, reward_r = opt_pt_add.adjust_reward(no_by_treat_l=no_by_treat_l,
-                                                                  no_by_treat_r=no_by_treat_r,
-                                                                  reward_l=reward_l,
-                                                                  reward_r=reward_r,
-                                                                  with_numba=with_numba,
-                                                                  max_by_treat=
-                                                                  other_cfg.max_by_treat
-                                                                  )
-                if reward_l + reward_r > reward:
-                    reward = reward_l + reward_r
-                    no_by_treat = no_by_treat_l + no_by_treat_r
-                    tree = merge_trees_eff(tree_l=tree_l, tree_r=tree_r, name_x_m=name_x[m_i],
-                                           type_x_m=type_x[m_i], val_x=val_x, treedepth=treedepth,
-                                           )
-                if no_further_splits and tree is not None:
-                    return tree, reward, no_by_treat, values_comp_all
+            right = ~left
+            (tree_l, reward_l, no_by_treat_l, values_comp_all
+             ) = tree_search_eff(data_ps[left, :],
+                                 data_ps_diff=data_ps_diff[left, :],
+                                 data_opt_treat=data_opt_treat[left],
+                                 data_x=data_x[left, :],
+                                 name_x=name_x, type_x=type_x, values_x=values_x,
+                                 values_comp_all=values_comp_all, pt_cfg=pt_cfg,
+                                 gen_cfg=gen_cfg, other_cfg=other_cfg,
+                                 treedepth=treedepth-1,
+                                 with_numba=with_numba,
+                                 seed=seed+1, zero_tol=zero_tol,
+                                 )
+            (tree_r, reward_r, no_by_treat_r, values_comp_all
+             ) = tree_search_eff(data_ps[right, :],
+                                 data_ps_diff=data_ps_diff[right, :],
+                                 data_opt_treat=data_opt_treat[right],
+                                 data_x=data_x[right, :],
+                                 name_x=name_x, type_x=type_x, values_x=values_x,
+                                 values_comp_all=values_comp_all, pt_cfg=pt_cfg,
+                                 gen_cfg=gen_cfg, other_cfg=other_cfg,
+                                 treedepth=treedepth-1,
+                                 with_numba=with_numba,
+                                 seed=seed+1, zero_tol=zero_tol,
+                                 )
+            if other_cfg.restricted and pt_cfg.enforce_restriction:
+                reward_l, reward_r = opt_pt_add.adjust_reward(no_by_treat_l=no_by_treat_l,
+                                                              no_by_treat_r=no_by_treat_r,
+                                                              reward_l=reward_l,
+                                                              reward_r=reward_r,
+                                                              with_numba=with_numba,
+                                                              max_by_treat=
+                                                              other_cfg.max_by_treat
+                                                              )
+            split_reward = reward_l + reward_r
+            if (split_reward > reward or
+                    (refine_next_stage and split_reward == reward and np.isscalar(tree))):
+                reward = split_reward
+                no_by_treat = no_by_treat_l + no_by_treat_r
+                tree = opt_pt_add.merge_trees(tree_l=tree_l, tree_r=tree_r, name_x_m=name_x[m_i],
+                                              type_x_m=type_x[m_i], val_x=val_x)
 
+    if not isinstance(tree, list):
+        return (*terminal, values_comp_all)
     return tree, reward, no_by_treat, values_comp_all
-
-
-def merge_trees_eff(*, tree_l: list[list],
-                    tree_r: list[list],
-                    name_x_m: str,
-                    type_x_m: str,
-                    val_x: float,
-                    treedepth: int,
-                    _id_gen=count(1),
-                    ) -> list[list]:
-    """Merge trees and add new split (optimized version-limited gain).
-
-    0: Node identifier (INT: 0-...)
-    1: Parent knot
-    2: Child node left
-    3: Child node right
-    4: Type of node (1: Terminal node, no further splits
-                    0: previous node that lead already to further splits)
-    5: String: Name of variable used for decision of next split
-    6: x_type of variable (policy categorisation, maybe different from MCF)
-    7: If x_type = 'unordered': Set of values that goes to left daughter
-    7: If x_type = 0: Cut-off value (larger goes to right daughter)
-    8: List of Treatment state for both daughters [left, right]
-    _id_gen: (global) counter (from itertools)
-
-    Parameters
-    ----------
-    tree_l : List of lists. Left tree.
-    tree_r : List of lists. Right tree.
-    name_x_m : String. Name of variables used for splitting.
-    type_x_m : String. Type of variables used for splitting.
-    val_x : Float, Int, or set of Int. Values used for splitting.
-    treedepth : Int. Current level of tree. 1: final level.
-
-    Returns
-    -------
-    new_tree : List of lists. The merged trees.
-    """
-    note_id = next(_id_gen)
-    if treedepth == 2:
-        leaf = [note_id, None, None, None, 1, name_x_m, type_x_m, val_x, [tree_l, tree_r]]
-
-        return [leaf]
-
-    # Copy so we don’t mutate inputs
-    left = [node.copy() for node in tree_l]
-    right = [node.copy() for node in tree_r]
-    left[0][1] = right[0][1] = note_id
-
-    leaf = [note_id, None, left[0][0], right[0][0], 0, name_x_m, type_x_m, val_x, None]
-
-    return [leaf] + left + right
 
 
 # @ray.remote
@@ -700,7 +645,7 @@ def _ray_tree_search_eff_multip_single(data_ps: NDArray[Any], *,
                                       seed: int = 123456,
                                       first_split_idx: Real | None = None,
                                       zero_tol: float = 1e-10,
-                                      ) -> tuple[list[list], float, list[int]]:
+                                      ) -> tuple[list[list] | None, float, NDArray[Any] | None]:
     """Prepare function for Ray."""
     return tree_search_eff_multip_single(data_ps,
                                          data_ps_diff=data_ps_diff, data_opt_treat=data_opt_treat,
@@ -735,12 +680,12 @@ def tree_search_eff_multip_single(data_ps: NDArray[Any], *,
                                   seed: int = 123456,
                                   first_split_idx: Real | None = None,
                                   zero_tol: float = 1e-10,
-                                  ) -> tuple[list[list], float, list[int]]:
+                                  ) -> tuple[list[list] | None, float, NDArray[Any] | None]:
     """Build tree. Only first level. For multiprocessing only."""
     assert treedepth != 1, 'This should not happen in Multiprocessing.'
     reward, tree, no_by_treat = -inf, None, None
 
-    min_leaf_size = pt_cfg.min_leaf_size * 2**(treedepth - 2)
+    min_leaf_size = pt_cfg.min_leaf_size
     x_col = data_x[:, m_i]
 
     values_x_to_check, values_comp_all[m_i] = get_val_to_check_eff(
@@ -769,9 +714,8 @@ def tree_search_eff_multip_single(data_ps: NDArray[Any], *,
             return None, -inf, None
 
         val_x, reward, no_by_treat, treat_left, treat_right = terminal_result
-        tree = merge_trees_eff(tree_l=treat_left, tree_r=treat_right, name_x_m=name_x_m_i,
-                               type_x_m=type_x_m_i, val_x=val_x, treedepth=treedepth,
-                               )
+        tree = opt_pt_add.merge_trees(tree_l=treat_left, tree_r=treat_right, name_x_m=name_x_m_i,
+                                      type_x_m=type_x_m_i, val_x=val_x)
         return tree, reward, no_by_treat
 
     if type_x_m_i == 'unord':
@@ -793,30 +737,22 @@ def tree_search_eff_multip_single(data_ps: NDArray[Any], *,
             continue
 
         right = ~left
-        if treedepth == 2:
-            tree_l, reward_l, no_by_treat_l = opt_pt_add.evaluate_leaf(
-                data_ps[left, :], gen_cfg, other_cfg, pt_cfg, with_numba=with_numba
-                )
-            tree_r, reward_r, no_by_treat_r = opt_pt_add.evaluate_leaf(
-                data_ps[right, :], gen_cfg, other_cfg, pt_cfg, with_numba=with_numba
-                )
-        else:
-            tree_l, reward_l, no_by_treat_l, values_comp_all = tree_search_eff(
-                data_ps[left, :],
-                data_ps_diff=data_ps_diff[left, :], data_opt_treat=data_opt_treat[left],
-                data_x=data_x[left, :], name_x=name_x, type_x=type_x, values_x=values_x,
-                values_comp_all=values_comp_all, pt_cfg=pt_cfg, gen_cfg=gen_cfg,
-                other_cfg=other_cfg,
-                treedepth=treedepth-1, with_numba=with_numba, seed=seed+1, zero_tol=zero_tol,
-                )
-            tree_r, reward_r, no_by_treat_r, values_comp_all = tree_search_eff(
-                data_ps[right, :],
-                data_ps_diff=data_ps_diff[right, :], data_opt_treat=data_opt_treat[right],
-                data_x=data_x[right, :], name_x=name_x, type_x=type_x, values_x=values_x,
-                values_comp_all=values_comp_all, pt_cfg=pt_cfg, gen_cfg=gen_cfg,
-                other_cfg=other_cfg,
-                treedepth=treedepth-1, with_numba=with_numba, seed=seed+1, zero_tol=zero_tol,
-                )
+        tree_l, reward_l, no_by_treat_l, values_comp_all = tree_search_eff(
+            data_ps[left, :],
+            data_ps_diff=data_ps_diff[left, :], data_opt_treat=data_opt_treat[left],
+            data_x=data_x[left, :], name_x=name_x, type_x=type_x, values_x=values_x,
+            values_comp_all=values_comp_all, pt_cfg=pt_cfg, gen_cfg=gen_cfg,
+            other_cfg=other_cfg,
+            treedepth=treedepth-1, with_numba=with_numba, seed=seed+1, zero_tol=zero_tol,
+            )
+        tree_r, reward_r, no_by_treat_r, values_comp_all = tree_search_eff(
+            data_ps[right, :],
+            data_ps_diff=data_ps_diff[right, :], data_opt_treat=data_opt_treat[right],
+            data_x=data_x[right, :], name_x=name_x, type_x=type_x, values_x=values_x,
+            values_comp_all=values_comp_all, pt_cfg=pt_cfg, gen_cfg=gen_cfg,
+            other_cfg=other_cfg,
+            treedepth=treedepth-1, with_numba=with_numba, seed=seed+1, zero_tol=zero_tol,
+            )
         if other_cfg.restricted and pt_cfg.enforce_restriction:
             reward_l, reward_r = opt_pt_add.adjust_reward(no_by_treat_l=no_by_treat_l,
                                                           no_by_treat_r=no_by_treat_r,
@@ -827,9 +763,8 @@ def tree_search_eff_multip_single(data_ps: NDArray[Any], *,
         if reward_l + reward_r > reward:
             reward = reward_l + reward_r
             no_by_treat = no_by_treat_l + no_by_treat_r
-            tree = merge_trees_eff(tree_l=tree_l, tree_r=tree_r, name_x_m=name_x_m_i,
-                                   type_x_m=type_x_m_i, val_x=val_x, treedepth=treedepth
-                                   )
+            tree = opt_pt_add.merge_trees(tree_l=tree_l, tree_r=tree_r, name_x_m=name_x_m_i,
+                                          type_x_m=type_x_m_i, val_x=val_x)
     return tree, reward, no_by_treat
 
 
@@ -844,30 +779,23 @@ def get_val_to_check_eff(type_x_m_i: str, *,
                          with_numba: bool = True,
                          seed: int = 1234,
                          first_split_idx: Real | None = None,
-                         no_gain_split: bool = False,
                          zero_tol: float = 1e-10,
                          ) -> tuple[list, list]:
     """Get the values to check for next splits of leaf."""
     match type_x_m_i:
         case 'cont' | 'disc':
-            if no_gain_split:
-                values, counts = np.unique(data_x_m_i, return_counts=True)
-                obs_left = np.cumsum(counts)
-                split_idx = np.argmin(np.abs(2 * obs_left - data_x_m_i.size))
-                values_x_to_check = (values[split_idx],)
-            else:
-                values_x_to_check_tmp = get_values_cont_ord_x_eff(data_x_m_i, values_x_m_i)
-                if first_split_idx is not None and len(values_x_to_check_tmp) > 2:
-                    first_split_idx_set = (first_split_idx if isinstance(first_split_idx, set)
-                                           else set(first_split_idx)
-                                           )
-                    values_x_to_check = [val for val in values_x_to_check_tmp
-                                         if val in first_split_idx_set
-                                         ]
-                    if not values_x_to_check:
-                        values_x_to_check = values_x_to_check_tmp
-                else:
+            values_x_to_check_tmp = get_values_cont_ord_x_eff(data_x_m_i, values_x_m_i)
+            if first_split_idx is not None and len(values_x_to_check_tmp) > 2:
+                first_split_idx_set = (first_split_idx if isinstance(first_split_idx, set)
+                                       else set(first_split_idx)
+                                       )
+                values_x_to_check = [val for val in values_x_to_check_tmp
+                                     if val in first_split_idx_set
+                                     ]
+                if not values_x_to_check:
                     values_x_to_check = values_x_to_check_tmp
+            else:
+                values_x_to_check = values_x_to_check_tmp
         case 'unord':
             # Take pre-computed values of the splitting points that fall into the range of the data
             (values_x_to_check, values_comp_all_m_i) = combinations_categorical_eff(
@@ -938,95 +866,14 @@ def combinations_categorical_eff(single_x_np: NDArray[Any],
                 single_x_np, ps_np_diff, values, no_of_values,
                 with_numba=with_numba, zero_tol=zero_tol,
                 )
-            combinations_t = sorted_values_into_combinations_eff(values_sorted, no_of_ps,
-                                                                 no_of_values,
-                                                                 )
-            combinations_ = drop_complements_eff(combinations_t, values,sublist=False)
-            len_c = len(combinations_)
-
-            if len_c > no_eva_point:
-                if no_eva_point == 1:
-                    indx = (len_c // 2,)
-                else:
-                    rng = np.random.default_rng(seed=seed)
-                    indx = rng.choice(len_c, size=no_eva_point, replace=False)
-                combinations_new = [combinations_[i] for i in indx]
-            elif len_c < no_eva_point:
-                # Fill with some random combinations previously omitted.
-                # This case can happen because of the ordering used above.
-                combinations_new = add_combis(combinations_, values, no_eva_point, seed=seed)
-            else:
-                combinations_new = combinations_
+            combinations_new = opt_pt_add.sorted_values_into_combinations(
+                values_sorted, no_of_ps, no_of_values, budget=no_eva_point, seed=seed)
     if values_comp_all is None:
         values_comp_all = []
     if exhaustive:
         values_comp_all.append((values, combinations_new))
 
     return combinations_new, values_comp_all
-
-
-@lru_cache(maxsize=32)
-def random_category_subsets(no_values: int,
-                            target_size: int,
-                            seed: int,
-                            ) -> tuple[tuple[int, ...], ...]:
-    """Cache distinct random subsets of category positions, excluding the last."""
-    rng = np.random.default_rng(seed=seed)
-    subsets = []
-    seen = set()
-
-    while len(subsets) < target_size:
-        selected = rng.integers(0, 2, size=no_values - 1, dtype=np.int8).astype(bool)
-        positions = tuple(np.flatnonzero(selected).tolist())
-        if not positions or positions in seen:
-            continue
-        subsets.append(positions)
-        seen.add(positions)
-
-    return tuple(subsets)
-
-
-def add_combis(combinations_: list[tuple],
-               values: NDArray[Any],
-               target_size: int, *,
-               seed: int,
-               ) -> list[tuple]:
-    """Add randomly selected combinations not represented so far."""
-    values = np.asarray(values)
-    values_set = frozenset(values.tolist())
-    last_value = values[-1]
-
-    def canonical(combination: tuple) -> frozenset:
-        """Represent complementary splits by the same set."""
-        combination_set = frozenset(combination)
-        if last_value in combination_set:
-            combination_set = values_set - combination_set
-
-        return combination_set
-
-    combinations_new = []
-    combinations_set = set()
-    for combination in combinations_:
-        combination_key = canonical(combination)
-        if combination_key not in combinations_set:
-            combinations_new.append(tuple(combination))
-            combinations_set.add(combination_key)
-
-    if len(combinations_new) >= target_size:
-        return combinations_new
-
-    for positions in random_category_subsets(len(values), target_size, seed):
-        combination = tuple(values[position] for position in positions)
-        combination_key = frozenset(combination)
-        if combination_key in combinations_set:
-            continue
-
-        combinations_new.append(combination)
-        combinations_set.add(combination_key)
-        if len(combinations_new) >= target_size:
-            break
-
-    return combinations_new
 
 
 @lru_cache(maxsize=None)
@@ -1131,65 +978,17 @@ def all_combinations_no_complements_eff(values: Sequence[T]) -> list[tuple[T, ..
     return out
 
 
-def drop_complements_eff(list_all: list[tuple], values: list[Real], sublist: bool = True) -> list:
-    """
-    Identify and remove complements.
-
-    Parameters
-    ----------
-    list_all : List of tuples. Tuples with combinations.
-    values : List. All relevant values.
-
-    Returns
-    -------
-    list_wo_compl : List of Tuples. List_all with complements removed.
-    """
-    values_set = set(values)
-    list_w_compl, list_wo_compl = set(), []
-
-    if sublist:
-        for sub1 in list_all:
-            for i_i in sub1:
-                i = tuple(i_i)
-                if i not in list_w_compl:
-                    list_wo_compl.append(i)
-                    compl_of_i = tuple(values_set - set(i))
-                    list_w_compl.add(compl_of_i)
-    else:
-        for i in list_all:
-            if i not in list_w_compl:
-                list_wo_compl.append(i)
-                compl_of_i = tuple(values_set - set(i))
-                list_w_compl.add(compl_of_i)
-
-    return list_wo_compl
+def drop_complements_eff(list_all: list[tuple], values: Sequence[Real],
+                         sublist: bool = True) -> list[tuple]:
+    """Remove repetitions and complementary partitions from flat or nested candidates."""
+    candidates = chain.from_iterable(list_all) if sublist else list_all
+    return opt_pt_add.drop_complements(candidates, values)
 
 
-# Appears to be optimized as much as possible. 5.6.2024
-def sorted_values_into_combinations_eff(values_sorted: NDArray[Any],
-                                        no_of_ps: int,
-                                        no_of_values: int,
-                                        ) -> list[tuple]:
-    """
-    Transfrom sorted values into unique combinations of values.
-
-    Parameters
-    ----------
-    values_sorted : 2D numpy array. Sorted values for each policy score
-    no_of_ps : Int. Number of policy scores.
-    no_of_values : Int. Number of values.
-
-    Returns
-    -------
-    unique_combinations : Unique Tuples to be used for sample splitting.
-
-    """
-    all_combs = [tuple(values_sorted[:i, j])
-                 for j in range(no_of_ps) for i in range(1, no_of_values)
-                 ]
-    unique_combinations = set(all_combs)
-
-    return list(unique_combinations)
+# Keep the existing helper names available to callers of the efficient tree module.
+random_category_subsets = opt_pt_add.random_category_subsets
+add_combis = opt_pt_add.add_combis
+sorted_values_into_combinations_eff = opt_pt_add.sorted_values_into_combinations
 
 
 def prepare_data_for_tree_building_eff(optp_: 'OptimalPolicy',
@@ -1218,15 +1017,11 @@ def prepare_data_for_tree_building_eff(optp_: 'OptimalPolicy',
     values_comp_all = [None for _ in range(no_of_x)]
     for j, key in enumerate(x_type.keys()):
         name_x[j], type_x[j] = key, x_type[key]
-        vals = np.array(x_values[key])  # Values are sorted - all vars
+        vals = np.asarray(x_values[key])
+        # Older fitted policies store every distinct continuous value instead of the search grid.
         if type_x[j] == 'cont':
-            obs = len(vals)
-            start = obs / optp_.pt_cfg.no_of_evalupoints / 2
-            stop = obs - 1 - start
-            indi = np.linspace(start, stop, num=optp_.pt_cfg.no_of_evalupoints, dtype=np.int32)
-            values_x[j] = vals[indi]
-        else:
-            values_x[j] = vals.copy()
+            vals = continuous_split_grid(vals, optp_.pt_cfg.no_of_evalupoints)
+        values_x[j] = vals
     data_x = data_df[name_x].to_numpy(copy=optp_.gen_cfg.x_unord_flag)
     del data_df
     if optp_.gen_cfg.x_unord_flag:
@@ -1294,10 +1089,3 @@ def get_values_cont_ord_x_eff(data_vector: NDArray[Any], x_values: NDArray[Any])
         return np.unique(data_vector)
 
     return split_x_values
-
-
-def no_further_gain_split_funct(opt_treat: NDArray[Any]) -> bool:
-    """Define if additional leaf splitting can lead to improvements."""
-    no_further_gain_split = np.all(opt_treat == opt_treat[0])
-
-    return no_further_gain_split

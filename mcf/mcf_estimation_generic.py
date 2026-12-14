@@ -7,6 +7,7 @@ Created on Mon Jun 19 17:50:33 2023.
 @author: MLechner
 """
 from copy import copy, deepcopy
+from dataclasses import dataclass
 from math import sqrt, log2
 from typing import Any
 
@@ -15,7 +16,7 @@ from numpy.typing import NDArray
 from numba import njit
 import matplotlib.pyplot as plt
 import pandas as pd
-from scipy.stats import norm, skew, mode, chi2_contingency
+from scipy.stats import norm, skew, chi2_contingency
 from scipy.special import gammaln     # pylint: disable=E0611
 from sklearn import tree
 from sklearn.ensemble import (AdaBoostRegressor, RandomForestRegressor, GradientBoostingRegressor,
@@ -123,6 +124,82 @@ def moving_avg_mean_var(data: NDArray[Any],
     return mean, var
 
 
+def knn_weight_moments(data: NDArray[np.floating], coordinate: NDArray[np.floating], k: int, *,
+                       weight_scale: NDArray[np.floating] | None = None,
+                       ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Estimate conditional moments using the midrank and complete ties of each sorted weight.
+
+    Forest coefficients can be stored in single precision. For a contrast, the component
+    magnitudes determine its resolution even when their difference is close to zero.
+    """
+    q = np.asarray(coordinate, dtype=np.float64)
+    scale = np.abs(q) if weight_scale is None else np.asarray(weight_scale, dtype=np.float64)
+    return _knn_weight_moments(np.asarray(data, dtype=np.float64), q, scale, min(k, len(q)))
+
+
+@njit(cache=True)
+def _knn_weight_moments(y: NDArray[np.float64], q: NDArray[np.float64], scale: NDArray[np.float64],
+                        k: int) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Find complete rank windows and evaluate their first and second centred moments."""
+    n = len(q)
+    radius = np.finfo(np.float32).eps * scale
+    if np.any((q[1:] == q[:-1]) & (radius[1:] != radius[:-1])):
+        start = 0
+        while start < n:
+            stop = start + 1
+            while stop < n and q[stop] == q[start]:
+                stop += 1
+            if stop > start + 1:
+                radius[start:stop] = radius[start:stop].max()
+            start = stop
+
+    # Compare each interval only to those it overlaps directly, even after cancellation.
+    lower, upper = q - radius, q + radius
+    max_upper, min_lower = upper.copy(), lower.copy()
+    if np.any(max_upper[1:] < max_upper[:-1]) or np.any(min_lower[1:] < min_lower[:-1]):
+        for i in range(1, n):
+            max_upper[i] = max(max_upper[i - 1], max_upper[i])
+            min_lower[n - i - 1] = min(min_lower[n - i], min_lower[n - i - 1])
+    left = np.searchsorted(max_upper, lower)
+    right = np.searchsorted(min_lower, upper, side='right') - 1
+    middle = left + right  # Twice the midrank.
+    # Opposite extremes of equal magnitude have no unique sign convention.
+    if q[0] < 0 < q[-1] and abs(q[0] + q[-1]) <= radius[0] + radius[-1]:
+        width = np.minimum(k + (middle - k + 1) % 2, n)
+        first = (middle - width + 1) // 2
+    else:
+        width = np.full(n, k)
+        first = middle // 2 - (k - 1) // 2
+    first = np.minimum(np.maximum(first, 0), n - width)
+    start_rank, stop_rank = left[first], right[first + width - 1] + 1
+    length = stop_rank - start_rank
+
+    anchor = np.median(y)
+    centered = y - anchor
+    sums, squares = np.zeros(n + 1), np.zeros(n + 1)
+    sums[1:], squares[1:] = np.cumsum(centered), np.cumsum(centered**2)
+    avg = (sums[stop_rank] - sums[start_rank]) / length
+    variance = (squares[stop_rank] - squares[start_rank]) / length - avg**2
+    mean = avg + anchor
+    # Re-evaluate locally if a prefix subtraction would discard the window's variation.
+    unstable = variance <= 32 * np.sqrt(np.finfo(np.float64).eps) * squares[stop_rank] / length
+    if np.any(unstable):
+        changes = np.zeros(n, dtype=np.intp)
+        changes[1:] = np.cumsum(y[1:] != y[:-1])
+        flat = unstable & (changes[stop_rank - 1] == changes[start_rank])
+        mean[flat], variance[flat] = y[start_rank[flat]], 0.
+        prev_start, prev_stop, prev_i = -1, -1, -1
+        for i in np.flatnonzero(unstable & ~flat):
+            start, stop = start_rank[i], stop_rank[i]
+            if start == prev_start and stop == prev_stop:
+                mean[i], variance[i] = mean[prev_i], variance[prev_i]
+            else:
+                part = y[start:stop] - y[start]
+                mean[i], variance[i] = part.mean() + y[start], part.var()
+            prev_start, prev_stop, prev_i = start, stop, i
+    return mean, variance
+
+
 # Kernel density estimation and kernel regression
 def bandwidth_nw_rule_of_thumb(data: NDArray[Any],
                                kernel: int = 1,
@@ -221,10 +298,7 @@ def nadaraya_watson(y_dat: NDArray[Any],
     estimate : Numpy array. Estimated quantity.
 
     """
-    f_yx = kernel_density_y(y_dat, x_dat, grid, kernel, bandwidth)
-    f_x = kernel_density(x_dat, grid, kernel, bandwidth)
-
-    return f_yx / f_x
+    return _kernel_estimate(x_dat, grid, kernel, bandwidth, outcome=y_dat, regression=True)
 
 
 def kernel_density(data: NDArray[Any],
@@ -246,11 +320,7 @@ def kernel_density(data: NDArray[Any],
     f_grid : Numpy array. Prediction.
 
     """
-    differ = np.subtract.outer(data, grid)  # This builds a matrix
-    y_dach_i = kernel_proc(differ / bandwidth, kernel)
-    f_grid = np.mean(y_dach_i, axis=0) / bandwidth
-
-    return f_grid
+    return _kernel_estimate(data, grid, kernel, bandwidth)
 
 
 def kernel_density_y(y_dat: NDArray[Any],
@@ -274,15 +344,63 @@ def kernel_density_y(y_dat: NDArray[Any],
     f_grid : Numpy array. Prediction.
 
     """
-    differ = np.subtract.outer(x_dat, grid)  # This builds a matrix
-    w_dach_i = kernel_proc(differ / bandwidth, kernel)
-    if y_dat.ndim == 2:
-        f_grid = np.mean(w_dach_i * y_dat, axis=0) / bandwidth
-    else:
-        f_grid = np.mean(w_dach_i * np.reshape(y_dat, (len(grid), 1)),
-                         axis=0) / bandwidth
+    return _kernel_estimate(x_dat, grid, kernel, bandwidth, outcome=y_dat)
 
-    return f_grid
+
+def _kernel_estimate(data: NDArray[Any], grid: NDArray[Any], kernel: int, bandwidth: float, *,
+                     outcome: NDArray[Any] | None = None, regression: bool = False) -> NDArray[Any]:
+    """Reduce bounded blocks, sharing the kernel between the two sums in a regression."""
+    data, grid = np.asarray(data), np.asarray(grid)
+    # These are broadcast views. Only the selected rows and grid columns enter arithmetic.
+    sample = data.reshape(data.shape + (1,) * grid.ndim)
+    if outcome is None:
+        sample, grid = np.broadcast_arrays(sample, grid)
+    else:
+        outcome = np.asarray(outcome)
+        if outcome.ndim == 1:
+            outcome = outcome[:, None]
+        sample, grid, outcome = np.broadcast_arrays(sample, grid, outcome)
+
+    result_shape = sample.shape[1:]
+    if not result_shape:  # Scalar density evaluation.
+        sample, grid = sample[:, None], grid[:, None]
+    n_obs = len(sample)
+    max_pairs = 131_072
+    rows = max(1, min(n_obs, max_pairs))
+    columns = max_pairs // rows
+
+    distance_dtype = np.result_type(sample, grid)
+    kernel_dtype = (np.empty(0, dtype=distance_dtype) / bandwidth).dtype
+    if kernel == 2:
+        kernel_dtype = np.result_type(kernel_dtype, np.float64)  # scipy.stats.norm.pdf
+    elif kernel != 1:
+        raise ValueError('Only Epanechikov and normal kernel supported.')
+    dtype = kernel_dtype if outcome is None else np.result_type(kernel_dtype, outcome)
+    result = np.empty(result_shape, dtype=dtype).reshape(-1)
+    for first in range(0, result.size, columns):
+        last = min(first + columns, result.size)
+        # Direct slicing preserves the strides of the usual one-dimensional grid.
+        positions = (slice(first, last),)
+        if len(result_shape) > 1:
+            positions = np.unravel_index(np.arange(first, last), result_shape)
+        # NumPy's mean accumulates float16 in float32 and returns the input precision.
+        total = np.zeros(last - first, dtype=np.promote_types(dtype, np.float32))
+        if regression:
+            mass = np.zeros(last - first, dtype=np.promote_types(kernel_dtype, np.float32))
+        for start in range(0, n_obs, rows):
+            key = (slice(start, start + rows), *positions)
+            weights = kernel_proc((sample[key] - grid[key]) / bandwidth, kernel)
+            if regression:
+                mass += weights.sum(axis=0, dtype=mass.dtype)
+            if outcome is not None:
+                weights = weights * outcome[key]
+            total += weights.sum(axis=0, dtype=total.dtype)
+        estimate = (total / n_obs).astype(dtype, copy=False) / bandwidth
+        if regression:
+            density = (mass / n_obs).astype(kernel_dtype, copy=False) / bandwidth
+            estimate /= density
+        result[first:last] = estimate
+    return result.reshape(result_shape)
 
 
 def kernel_proc(data: NDArray[Any], kernel: int) -> NDArray[Any]:
@@ -323,7 +441,7 @@ def gini_coeff_pos(x_dat: NDArray[Any], zero_tol: float = 1e-10) -> float | int:
     return 0
 
 
-def gini_coeff_all(x_dat: NDArray[Any]) -> float:
+def gini_coeff_all(x_dat: NDArray[Any], *, n_total: int | None = None) -> float:
     """Gini coefficient for arbitrary real values.
 
     Uses the representation based on sorted values, equivalent to
@@ -332,11 +450,11 @@ def gini_coeff_all(x_dat: NDArray[Any]) -> float:
     Returns 0 if n == 0 or mean is (numerically) zero.
     """
     x = np.asarray(x_dat, dtype=np.float64)
-    n = x.size
-    if n == 0:
+    n = x.size if n_total is None else n_total
+    if x.size == 0:
         return 0.0
 
-    mean_x = x.mean()
+    mean_x = x.sum() / n
     if np.isclose(mean_x, 0.0):
         # The normalized Gini is undefined if mean == 0.
         return 0.0
@@ -349,7 +467,10 @@ def gini_coeff_all(x_dat: NDArray[Any]) -> float:
     order = np.argsort(x, kind='mergesort')
     x_sorted = x[order]
 
-    ranks = np.arange(1, n + 1, dtype=np.float64)
+    ranks = np.arange(1, x.size + 1, dtype=np.float64)
+    if n > x.size:
+        # Implicit zeros sort between the negative and positive coefficients.
+        ranks[np.searchsorted(x_sorted, 0.0, side='right'):] += n - x.size
 
     # This is algebraically equivalent to the pairwise |xi - xj| definition
     # divided by 2 n^2 |mean|.
@@ -376,9 +497,23 @@ def quadratic_form(vec: NDArray[Any], mat: NDArray[Any]) -> np.floating:
     return np.dot(vec, np.dot(mat, vec))
 
 
+@dataclass(slots=True, frozen=True)
+class HeldOutForest:
+    """Fitted auxiliary forest and positions of its training and test rows."""
+
+    model: RandomForestRegressor
+    train_rows: NDArray[np.intp]
+    test_rows: NDArray[np.intp]
+    test_r2: float
+
+
+type ForestImportance = tuple[NDArray[np.str_], NDArray[np.float64], str]
+type ForestInterval = tuple[NDArray[np.float64] | None, NDArray[np.float64] | None] | None
+
+
 def random_forest_scikit(x_train: NDArray[Any],
                          y_train: NDArray[Any],
-                         x_pred: NDArray[Any], *,
+                         x_pred: NDArray[Any] | None, *,
                          x_name: list[str] | None = None,
                          y_name: str = 'y',
                          boot: int = 1000,
@@ -400,13 +535,11 @@ def random_forest_scikit(x_train: NDArray[Any],
                          var_im_with_output: bool = True,
                          variable_importance_oob_flag: bool = False,
                          return_forest_object: bool = False,
+                         return_vi_fit: bool = False,
                          seed: int = 42,
-                         ) -> tuple[NDArray[Any], NDArray[Any],
-                                   float,
-                                   NDArray[Any], NDArray[Any],
-                                   Any,
-                                   str
-                                   ]:
+                         ) -> tuple[NDArray[Any] | list, NDArray[Any] | list, float,
+                                    ForestImportance | None, ForestInterval, ForestInterval,
+                                    RandomForestRegressor | HeldOutForest | None, str]:
     """
     Compute Random Forest predictions with OOB-optimal parameters & var import.
 
@@ -449,6 +582,8 @@ def random_forest_scikit(x_train: NDArray[Any],
     pu_skew_sym : Float. Cut-off of skewness for symetric CIs. Default is 0.5.
     variable_importance_oobx : Bool. Use OOB obs for VI (computational costly). Default is False.
     return_forest_object : Boolean. Forest object.
+    return_vi_fit : Boolean. Return the held-out permutation forest and its split positions.
+                    Takes precedence over return_forest_object.
     seed : Int. Seed for random forest.
 
     Returns
@@ -458,7 +593,7 @@ def random_forest_scikit(x_train: NDArray[Any],
     oob_best: Float. OOB based R2
     pu_ci_p: 2d Numpy array. Confidence interval prediction data
     pu_ci_t: 2d Numpy array. Confidence interval training data
-    forest: Forest object.
+    forest: Forest object or held-out permutation fit, on request.
     txt : String: Text to print.
 
     """
@@ -532,6 +667,7 @@ def random_forest_scikit(x_train: NDArray[Any],
         txt += f'\n{regr_best.get_params()}\n' + '-' * 100
         txt += f'\n{y_name}: R2(%) OOB: {regr_best.oob_score_*100:8.4f}'
         txt += '\n' + '-' * 100
+    vi_fit = None
     if variable_importance:
         if variable_importance_oob_flag:
             vi_names_shares, txt_vi = variable_importance_oob(
@@ -541,12 +677,15 @@ def random_forest_scikit(x_train: NDArray[Any],
                 max_depth=max_depth, a_opt=a_opt, max_leaf_nodes=max_leaf_nodes
                 )
         else:
-            vi_names_shares, txt_vi = variable_importance_testdata(
+            vi_result = variable_importance_testdata(
                 x_name=x_name, var_im_groups=var_im_groups, y_all=y_1d, with_output= with_output,
                 var_im_with_output=var_im_with_output, x_all=x_train, boot=boot, n_opt=n_opt,
                 m_opt=m_opt, workers=workers, max_depth=max_depth, a_opt=a_opt,
-                max_leaf_nodes=max_leaf_nodes
+                max_leaf_nodes=max_leaf_nodes, return_fit=return_vi_fit,
                 )
+            vi_names_shares, txt_vi = vi_result[:2]
+            if len(vi_result) == 3:
+                vi_fit = vi_result[2]
         txt += txt_vi
     else:
         vi_names_shares = None
@@ -577,7 +716,9 @@ def random_forest_scikit(x_train: NDArray[Any],
         pu_ci_p = (lower_p, upper_p) if pred_p_flag else None
     else:
         pu_ci_p, pu_ci_t = None, None
-    forest = regr_best if return_forest_object else None
+    forest = vi_fit
+    if not return_vi_fit and return_forest_object:
+        forest = regr_best
 
     return pred_p, pred_t, oob_best, vi_names_shares, pu_ci_p, pu_ci_t, forest, txt
 
@@ -663,7 +804,9 @@ def variable_importance_testdata(*, x_name: list[str],
                                  a_opt: float,
                                  max_leaf_nodes: int,
                                  share_test_data: float = 0.2,
-                                 ) -> tuple[tuple[list[str], list[str], str], str]:
+                                 return_fit: bool = False,
+                                 ) -> (tuple[ForestImportance, str]
+                                       | tuple[ForestImportance, str, HeldOutForest]):
     """Compute variable importance without out-of-bag predictions."""
     if x_name is None:
         raise ValueError('Variable importance needs names of features.')
@@ -674,9 +817,11 @@ def variable_importance_testdata(*, x_name: list[str],
         x_to_check = [x for x in x_name if x not in dummy_names]
     else:
         x_to_check = x_name
-    x_train, x_test, y_train, y_test = train_test_split(x_all, y_all,
-                                                        test_size=share_test_data, random_state=42,
-                                                        )
+    train_rows, test_rows = train_test_split(np.arange(len(x_all), dtype=np.intp),
+                                             test_size=share_test_data, random_state=42,
+                                             )
+    x_train, x_test = x_all[train_rows], x_all[test_rows]
+    y_train, y_test = y_all[train_rows], y_all[test_rows]
     regr_vi = RandomForestRegressor(n_estimators=boot, min_samples_leaf=round(n_opt),
                                     max_features=m_opt,
                                     bootstrap=True, oob_score=True, random_state=42, n_jobs=workers,
@@ -711,6 +856,8 @@ def variable_importance_testdata(*, x_name: list[str],
     vi_names_shares = (x_names_sorted, vim_sorted, txt,)
     txt += txt_vi
 
+    if return_fit:
+        return vi_names_shares, txt, HeldOutForest(regr_vi, train_rows, test_rows, float(r2_full))
     return vi_names_shares, txt
 
 
@@ -1161,9 +1308,9 @@ def best_classifier(x_np: NDArray[Any],
                     y_np: NDArray[Any], *,
                     boot: int = 1000,
                     seed: int = 123,
-                    max_workers: int = None,
+                    max_workers: int | None = None,
                     test_share: float = 0.25
-                    ) -> tuple[str, dict, str, float | int]:
+                    ) -> tuple[str, dict[str, Any], str, float]:
     """Find best classifiers for specific allocation and features."""
     # Find best algorithm (among a very limited choice so far; to be expanded)
     # Data should be scaled when entering algorithm
@@ -1207,27 +1354,18 @@ def best_classifier(x_np: NDArray[Any],
     params_mlpc = {'alpha': 1, 'max_iter': 1000, 'random_state': seed}
     params_ada = {'random_state': seed}
 
-    rfc_5 = RandomForestClassifier(**params_rf5)
-    rfc_2 = RandomForestClassifier(**params_rf2)
-    neural_net = MLPClassifier(**params_mlpc)
-    adda_boost = AdaBoostClassifier(**params_ada)
-
     methods = ('RandomForestClass5', 'RandomForestClass2', 'NNetClass', 'AdaClass',)
     labels = ('Classification Forest min leaf size = 5',
               'Classification Forest min leaf size = 2',
               'Neural Network Classifier              ',
               'AddaBoost Classifier                   ')
     params = (params_rf5, params_rf2, params_mlpc, params_ada)
-    classif_objects = (rfc_5, rfc_2, neural_net, adda_boost)
     acc_scores = np.empty(len(methods))
-
-    for idx, cl_obj in enumerate(classif_objects):
-        # Train the classifiers
-        cl_obj.fit(x_train, y_train)
-        # Test performance
-        y_pred = cl_obj.predict(x_test)
-        # Use accuracy score for comparison of performance
-        acc_scores[idx] = accuracy_score(y_test, y_pred)
+    for idx, (method, parameters) in enumerate(zip(methods, params)):
+        candidate = classif_instance(method, parameters)
+        candidate.fit(x_train, y_train)
+        acc_scores[idx] = accuracy_score(y_test, candidate.predict(x_test))
+        del candidate  # Only the scores are needed to choose the model for the full-data fit.
 
     # Select best method
     max_indx = np.argmax(acc_scores)
@@ -1239,8 +1377,9 @@ def best_classifier(x_np: NDArray[Any],
     return best_method, best_params, best_lables, best_score
 
 
-def classif_instance(method: str, parameters_dict: dict) -> None:
-    """Initialize regressin instance."""
+def classif_instance(method: str, parameters_dict: dict[str, Any]
+                     ) -> RandomForestClassifier | MLPClassifier | AdaBoostClassifier:
+    """Initialise a classifier with the supplied parameters."""
     if method in ('RandomForestClass5', 'RandomForestClass2',):
         return RandomForestClassifier(**parameters_dict)
     if method == 'NNetClass':
@@ -1330,39 +1469,65 @@ def honest_tree_explainable(x_dat: NDArray[Any],
 
 
 def tree_gets_honest(tree_inst: TreeEstimator,
-                     x_dat: NDArray[Any],
-                     y_dat: NDArray[Any],
-                     tree_type: str
+                     x_dat: NDArray[Any], y_dat: NDArray[Any], tree_type: str,
                      ) -> TreeEstimator:
-    """Modify the tree instance w.r.t. leave predictions."""
-    # Apply the tree to the leaves data to get the indices of the leaf for
-    # each observation
+    """Refill the fixed tree; empty branches inherit the nearest populated ancestor's value."""
+    check_consistent_length(x_dat, y_dat)
+    if len(y_dat) == 0:
+        raise ValueError('An honest explanatory tree requires at least one filling observation.')
+
     tree_h = deepcopy(tree_inst)
-    leaf_indices = tree_h.apply(x_dat)
-    # Map each leaf index to the corresponding outputs and calculate mean
-    leaf_values = {}
-    leaf_samples = {}
-    for leaf in np.unique(leaf_indices):
-        mask = leaf_indices == leaf
-        # Update value with mean of samples falling into the leaf
+    nodes = tree_h.tree_
+    leaves = tree_h.apply(x_dat)
+    targets = np.asarray(y_dat).reshape(len(leaves), tree_h.n_outputs_)
+    counts = nodes.n_node_samples
+    counts[:] = np.bincount(leaves, minlength=nodes.node_count)
+    values = nodes.value
+    values.fill(0)
+    impurity = nodes.impurity
+    impurity.fill(0)
+    denominator = np.maximum(counts, 1)
+    regression = tree_type == 'regression'
 
-        if tree_type == 'regression':
-            leaf_values[leaf] = np.mean(y_dat[mask])
+    for output, target in enumerate(targets.T):
+        if regression:
+            means = values[:, output, 0]
+            means[:] = np.bincount(leaves, weights=target, minlength=nodes.node_count) / denominator
+            sq_errors = np.square(target - means[leaves])
+            impurity += np.bincount(leaves, weights=sq_errors, minlength=nodes.node_count)
         else:
-            leaf_values[leaf] = mode(y_dat[mask])[0]
-        if np.isnan(leaf_values[leaf]):
-            leaf_values[leaf] = np.mean(y_dat)
-        # Update samples with count of samples falling into the leaf
-        leaf_samples[leaf] = np.sum(mask)
+            labels = tree_h.classes_ if tree_h.n_outputs_ == 1 else tree_h.classes_[output]
+            codes = pd.Index(labels).get_indexer(target)
+            if np.any(codes < 0):
+                raise ValueError('A filling-sample class was absent when building the tree.')
+            np.add.at(values[:, output, :], (leaves, codes), 1)
+            values[:, output, :] /= denominator[:, None]
+    if regression:
+        impurity /= denominator * tree_h.n_outputs_
 
-    # Modify tree attributes for each leaf node
-    for leaf in np.where(tree_h.tree_.children_left == -1)[0]:  # Find allleaves
-        if leaf in leaf_values:
-            # Set the node value to the new calculated mean
-            tree_h.tree_.value[leaf][0][0] = leaf_values[leaf]
-            # Set the samples to the count of samples in that leaf
-            tree_h.tree_.n_node_samples[leaf] = leaf_samples[leaf]
+    # Children have larger node IDs. Pool filling means and within/between-node variances.
+    parents = np.flatnonzero(nodes.children_left >= 0)
+    for node in parents[::-1]:
+        left, right = nodes.children_left[node], nodes.children_right[node]
+        counts[node] = counts[left] + counts[right]
+        if counts[node]:
+            left_share, right_share = counts[left] / counts[node], counts[right] / counts[node]
+            values[node] = left_share * values[left] + right_share * values[right]
+            if regression:
+                impurity[node] = left_share * impurity[left] + right_share * impurity[right]
+                if counts[left] and counts[right]:
+                    gap = values[left, :, 0] - values[right, :, 0]
+                    impurity[node] += left_share * right_share * np.mean(np.square(gap))
+    nodes.weighted_n_node_samples[:] = counts
+    if not regression:
+        occupied = counts > 0
+        impurity[occupied] = 1 - np.square(values[occupied]).sum(axis=2).mean(axis=1)
 
+    # Assign predictions to empty nodes only after aggregating the actual filling counts.
+    for node in parents:
+        for child in (nodes.children_left[node], nodes.children_right[node]):
+            if counts[child] == 0:
+                values[child] = values[node]
     return tree_h
 
 
@@ -1380,7 +1545,8 @@ def plot_tree_fct(tree_inst: TreeEstimator,
     if honest:
         title = 'Honest ' + title
         fig.text(0.5, 0.01,
-                 'Note: Only terminal leaves are updated with honest data.',
+                 'Counts and values use the filling sample. Empty leaves use the mean or class '
+                 'distribution of the nearest populated ancestor.',
                  ha='center', va='bottom', fontsize=12, color='black'
                  )
     ax.set_title(title)

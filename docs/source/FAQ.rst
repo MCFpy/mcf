@@ -12,63 +12,38 @@ Installation
 
   You can install the package following the :ref:`Installation Guide <installation-guide>`.
 
-  As a quick reference, you can install the package using pip:
+  On Intel Macs follow :ref:`platforms` first. On other supported systems, use the following command.
 
   .. code-block:: bash
 
-     pip install mcf
+     python -m pip install "mcf==0.12.0"
 
 Usage
 -----
 
-- **Where can I find the results of the ModifiedCausalForest class?**
+- **Where are my estimation and policy results?**
 
-  The results are stored in a dictionary returned by the :py:meth:`~mcf_main.ModifiedCausalForest.predict` method of the :py:class:`~mcf_main.ModifiedCausalForest` class. This dictionary contains various estimated treatment 
-  effects, their corresponding standard errors and related objects, all of which can be inspected in your variable explorer.
-
-  Here is a brief demonstration on how to retrieve these results:
+  MCF ``predict()`` returns a dictionary. In OptimalPolicy, ``solve()`` returns the fit dictionary and the retained data used for fitting. ``allocate()`` returns the allocation dictionary, and ``evaluate()`` returns an evaluation dictionary whose ``results_dic`` contains summaries for each rule. Enabled estimation output is in the resolved directory recorded by the fitted object. MCF exposes ``results['path_output']``, and policy exposes ``result['outpath']``. A PDF is created by calling ``McfOptPolReport(...).report()``. Its default directory is ``Path.cwd() / 'output'``.
 
   .. code-block:: python
 
-     # Train the Modified Causal Forest:
-     my_mcf.train(df)
-     # Assign the output of the predict method to a variable:
-     results = my_mcf.predict(df)
-     # The 'results' dictionary contains the estimated treatment effects, standard errors and others:
-     print(results.keys())
+      forest.train(training_df)
+      results = forest.predict(prediction_df)
+      print(results.keys())
 
-  For more examples you can check out the :ref:`Getting Started <getting-started>` or the :doc:`user_guide`.
+  `Run mcf_all_parameters.py <https://github.com/MCFpy/mcf/blob/main/examples/mcf_all_parameters.py>`__
 
-  Moreover, when using the :py:meth:`~mcf_main.ModifiedCausalForest.train`, :py:meth:`~mcf_main.ModifiedCausalForest.predict`, :py:meth:`~mcf_main.ModifiedCausalForest.analyse` methods, and the :py:class:`~reporting.McfOptPolReport` class, a folder called "out" is generated in your specified output path. If no output path is specified, all files will be saved where the Anaconda distribution is installed. You can learn more about working directories and output paths at `w3schools <https://www.w3schools.com/python/ref_os_chdir.asp>`_.
+- **Which rows passed common support?**
 
-  The "out" folder contains a PDF with crucial information regarding the estimation of the :py:class:`~mcf_main.ModifiedCausalForest`. For more comprehensive insights, we recommend reviewing the `Full example with all parameters used <https://github.com/MCFpy/mcf/blob/main/examples/all_parameters_mcf.py>`__.
+  To see exclusions, inspect ``results['common_support_probabilities']`` from prediction or the analogous ``common_support_probabilities_tree`` and ``common_support_probabilities_fill_y`` from training. These tables require an active support check and enabled output. The ID and ``on_support`` indicator identify observations. For just the retained processed prediction data use ``mcf.predict(pred_df, exit_after_commonsupport=True)['inputdata_on_support']``. A usual prediction with IATE DataFrame return enabled includes the retained rows and estimates in ``iate_data_df``.
 
+- **Do I include heterogeneity variables in the covariates?**
 
-- **Where can I find the results of the OptimalPolicy class?**
+  Specify group-effect variables using ``var_z_name_cont``, ``var_z_name_ord`` or ``var_z_name_unord``. MCF adds them to its forest covariates automatically. With ``p_ate_no_se_only=True``, group variables are ignored, so specify at least one forest covariate through ``var_x_name_ord`` or ``var_x_name_unord``.
 
-  The estimation results are stored in one or two dictionaries, which you can access once you have used the :py:meth:`~optpolicy_main.OptimalPolicy.evaluate` and :py:meth:`~optpolicy_main.OptimalPolicy.allocate` and :py:meth:`~optpolicy_main.OptimalPolicy.solve` methods. You can access further results stored in your instance of the :py:class:`~optpolicy_main.OptimalPolicy` class where you can access multiple dictionaries containing additional results. 
+- **Why did estimates change after upgrading?**
 
-  For more examples you can check out the :ref:`Getting Started <getting-started>` or the :doc:`user_guide`.
-
-  As with the :py:class:`~mcf_main.ModifiedCausalForest` class, further results are also stored in the "out" folder either as PDF, txt or csv files. 
-
-- **How can I determine which data points were excluded during common support checks and access the corresponding dataframe?**
-
-  We recommend you check the :ref:`Common Support <common-support>` section. Additonally, you can check which data points were excluded in the common support section of the PDF file which is automatically generated.
-
-- **How do I access the dataframe representing the final sample that passed common support criteria?**
-
-  You can access the final sample that passed the common support criteria from the results dictionary returned by the :py:meth:`~mcf_main.ModifiedCausalForest.predict` method of the :py:class:`~mcf_main.ModifiedCausalForest` class. The dataframe is stored under the key `"iate_data_df"`.
-
-  .. code-block:: python
-
-     # Access the dataframe from the results dictionary
-     final_sample_df = results["iate_data_df"]
-     print(final_sample_df)
-
-- **Do I include the heterogeneity variable in the covariates?**
-
-  Yes, you must include the heterogeneity variable that you are interested in with the rest of your covariates.
+  If you used bias adjustment, check which observations define the target population in :doc:`algorithm_reference/inference`. If you used feature selection, check the meaning of ``None`` in :doc:`user_guide/feature_selection`.
 
 - **What's the difference between ordered and unordered variables?**
 
@@ -106,7 +81,5 @@ Troubleshooting
   Are you sure the variables specified under 'var_x_name_unord' are discrete unordered ones? You might have provided a continuous ordered variable, but a discrete unordered one is expected. This raises a ValueError of the form:
 
    ::
-   
+
       ValueError: Found array with 0 sample(s) (shape=(0, 1001)) while a minimum of 1 is required by RandomForestClassifier.
-
-

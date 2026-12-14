@@ -17,7 +17,7 @@ from typing import Any, TYPE_CHECKING
 
 import numpy as np
 from numpy.typing import NDArray
-from pandas import DataFrame
+from pandas import DataFrame, to_numeric
 from psutil import virtual_memory
 from sympy.ntheory import primefactors
 try:
@@ -623,61 +623,74 @@ def share_completed(current: int, total: int) -> None:
         print('Task completed')
 
 
-def bound_norm_weights_not_one(weight: NDArray,
+def restore_iv_weight_total(weight: NDArray[np.floating] | torch.Tensor, *,
+                            original_sum: float, original_abs: float, clipped_sum: float,
+                            clipped_abs: float, zero_tol: float, sum_tol: float) -> None:
+    """Restore the pre-cap signed total in a newly clipped NumPy array or tensor."""
+    msg = ('IV weight capping cannot preserve the original signed total with a finite, '
+           'positive rescaling. Increase p_max_weight_share or set it to 1 to disable capping.')
+    if not np.all(np.isfinite((original_sum, original_abs, clipped_sum, clipped_abs))):
+        raise RuntimeError(msg)
+
+    precision = (np.finfo(weight.dtype) if isinstance(weight, np.ndarray)
+                 else torch.finfo(weight.dtype))
+    zero_tol, sum_tol = max(zero_tol, precision.eps), max(sum_tol, precision.eps)
+    if abs(original_sum) <= zero_tol * original_abs:
+        # A contrast has no net mass. Shrink only the heavier sign after asymmetric clipping.
+        if abs(clipped_sum) <= sum_tol * clipped_abs:
+            return
+        imbalance = min(abs(clipped_sum) / clipped_abs, 1.0)
+        heavier = weight > 0 if clipped_sum > 0 else weight < 0
+        weight[heavier] *= (1 - imbalance) / (1 + imbalance)
+        return
+
+    if (abs(clipped_sum) <= sum_tol * clipped_abs
+            or np.signbit(original_sum) != np.signbit(clipped_sum)):
+        raise RuntimeError(msg)
+    factor = original_sum / clipped_sum
+    if not np.isfinite(factor):
+        raise RuntimeError(msg)
+    if abs(factor - 1) <= sum_tol:
+        return
+    if factor > 1:
+        dtype_max = float(precision.max)
+        if factor > dtype_max:
+            raise RuntimeError(msg)
+        if clipped_abs > dtype_max / factor:
+            largest = (np.max(np.abs(weight)) if isinstance(weight, np.ndarray)
+                       else weight.abs().max().item())
+            if largest > dtype_max / factor:
+                raise RuntimeError(msg)
+    weight *= factor
+
+
+def bound_norm_weights_not_one(weight: NDArray[np.floating | np.integer],
                                max_weight: float = 0.05,
                                renormalize: bool = True,
                                zero_tol: float = 1e-10,
                                sum_tol: float = 1e-8,
-                               ) -> tuple[NDArray, np.intp, np.floating]:
-    """Bound and renormalized weights that do not add up to 1.
+                               ) -> tuple[NDArray[np.floating], int, float]:
+    """Clip absolute IV weights relative to their original total absolute weight.
 
-    Parameters
-    ----------
-    weight : 1d Numpy array. Weights.
-    max_weight : Scalar Float. Maximum value of any weight (if weights sum to 1)
-    renormalize : Boolean, optional. If True renormalize the weights that they
-               add to their previous sum. The default is True.
-
-    Returns
-    -------
-    weight_norm : Numpy array of same size as input. Normalized weights.
-    no_censored: NP float. Number of censored observations.
-    share_censored: NP float. Share of censored observations (0-1).
-
+    With renormalisation, restore the original signed total. Raise RuntimeError if clipping
+    cancels or reverses a nonzero total. Zero-total contrasts retain their opposing signs.
+    Both zero tests are relative to the corresponding total absolute weight and account for
+    the precision of the weight dtype.
+    Return the clipped weights, the number clipped and the fraction clipped.
     """
-    weight_norm = weight.flatten()
-    sum_w_org = np.sum(weight_norm)
-    sum_w_org_abs = np.sum(np.abs(weight_norm))
-
-    # Define threshold (no change if sum of weights equals 1)
-    max_weight_adj = max_weight * sum_w_org_abs
-
-    # Restrict weights that that are too positive or too negative
-    too_large = (weight + zero_tol) > max_weight_adj
-    too_small = (weight - zero_tol) < -max_weight_adj
-    no_censored = 0
-
-    # Set too large weights to max_weight_adj
-    if np.any(too_large):
-        no_censored += np.count_nonzero(too_large)
-        weight_norm[too_large] = max_weight_adj
-
-    # Set too small negative weights to minus max_weight_adj
-    if np.any(too_small):
-        no_censored += np.count_nonzero(too_small)
-        weight_norm[too_small] = -max_weight_adj
-
-    share_censored = no_censored / len(weight)
-
-    # Renormalize sum of weights to orginal sum of weights
-    if renormalize:
-        factor = sum_w_org / np.sum(weight_norm)
-
-        # Require no sign change and sufficiently different from 1
-        if factor > sum_tol and not 1-sum_tol < factor < 1+sum_tol:
-            weight_norm = weight_norm * factor
-
-    return weight_norm, no_censored, share_censored
+    original = np.asarray(weight).reshape(-1)
+    if np.issubdtype(original.dtype, np.integer):
+        original = original.astype(np.float64)
+    absolute = np.abs(original).sum(dtype=np.float64)
+    limit = max_weight * absolute
+    clipped = np.clip(original, -limit, limit, out=np.empty_like(original))
+    count = np.count_nonzero(clipped != original)
+    if renormalize and (count or not np.isfinite(absolute)):
+        restore_iv_weight_total(clipped, original_sum=original.sum(dtype=np.float64),
+                                original_abs=absolute, clipped_sum=clipped.sum(dtype=np.float64),
+                                clipped_abs=np.abs(clipped).sum(dtype=np.float64),
+                                zero_tol=zero_tol, sum_tol=sum_tol)
+    return clipped, count, count / original.size if original.size else 0.0
 
 
 def bound_norm_weights(weight: NDArray, *,
@@ -693,8 +706,8 @@ def bound_norm_weights(weight: NDArray, *,
     ----------
     weight : 1d Numpy array. Weights.
     max_weight : Scalar Float. Maximum value of any weight.
-    renormalize : Boolean, optional. If True renormalize the weights that they
-               add to their previous sum. The default is True.
+    renormalize : Boolean, optional. If True, normalize weights to sum to 1.
+        Raise RuntimeError if capping destroys a nonzero signed total. Default is True.
     ...
 
     Returns
@@ -706,6 +719,7 @@ def bound_norm_weights(weight: NDArray, *,
     """
     no_censored = 0
     weight_norm = weight.flatten()
+    sum_w_org = np.sum(weight_norm) if renormalize and negative_weights_possible else 0.0
     if negative_weights_possible:
         # There could be negative weights; pos and neg weights sum up tp 1
         max_weight = np.sum(np.abs(weight_norm)) * max_weight_share
@@ -728,6 +742,14 @@ def bound_norm_weights(weight: NDArray, *,
 
     if renormalize:
         sum_w = np.sum(weight_norm)
+        if (negative_weights_possible
+                and (not np.isfinite(sum_w) or abs(sum_w) <= sum_tol)
+                and abs(sum_w_org) > sum_tol):
+            raise RuntimeError(
+                'Weight capping produced a zero or nonfinite signed total from nonzero weights. '
+                'A potential-outcome mean cannot be computed. Increase p_max_weight_share '
+                'or set it to 1 to disable weight capping.'
+                )
         if not ((-sum_tol < sum_w < sum_tol)
                 or (1-sum_tol < sum_w < 1+sum_tol)):
             weight_norm = weight_norm / sum_w
@@ -751,8 +773,8 @@ def bound_norm_weights_cuda(weight: torch.Tensor, *,
     weight : 1d Tensor. Weights, typically on CUDA.
     max_weight_share : float. Maximum share of the (absolute) total weight
         that any single weight is allowed to have.
-    renormalize : bool, optional. If True, renormalize the weights so they
-        sum to 1 (unless the sum is ~0 or already ~1). Default is True.
+    renormalize : bool, optional. If True, normalize weights to sum to 1.
+        Raise RuntimeError if capping destroys a nonzero signed total. Default is True.
     negative_weights_possible : bool, optional. If True, allow negative
         weights and bound both positive and negative sides.
 
@@ -764,6 +786,7 @@ def bound_norm_weights_cuda(weight: torch.Tensor, *,
     """
     # Work on a flattened view
     weight_norm = weight.reshape(-1)
+    sum_w_org = weight_norm.sum() if renormalize and negative_weights_possible else None
 
     # Determine max allowed absolute weight
     if negative_weights_possible:
@@ -801,6 +824,14 @@ def bound_norm_weights_cuda(weight: torch.Tensor, *,
     if renormalize:
         sum_w = weight_norm.sum()
         sum_w_val = sum_w.item()
+        if (sum_w_org is not None
+                and (not np.isfinite(sum_w_val) or abs(sum_w_val) <= sum_tol)
+                and abs(sum_w_org.item()) > sum_tol):
+            raise RuntimeError(
+                'Weight capping produced a zero or nonfinite signed total from nonzero weights. '
+                'A potential-outcome mean cannot be computed. Increase p_max_weight_share '
+                'or set it to 1 to disable weight capping.'
+                )
 
         # Do NOT renormalize if sum is ~0 or already ~1
         close_to_zero = abs(sum_w_val) < sum_tol
@@ -821,61 +852,25 @@ def bound_norm_weights_not_one_cuda(weight: torch.Tensor,
                                     ) -> tuple[torch.Tensor,
                                                torch.Tensor,
                                                torch.Tensor]:
-    """Bound and renormalize weights that do not add up to 1 (tensor version).
-
-    Parameters
-    ----------
-    weight : 1d Tensor. Weights, typically on CUDA.
-    max_weight : float. Maximum absolute value of any weight (if weights sum to 1).
-    renormalize : bool, optional. If True, renormalize the weights so they
-        add up to their original sum. Default is True.
-
-    Returns
-    -------
-    weight_norm : Tensor of same size as input. Normalized weights.
-    no_censored : 0-dim integer tensor. Number of censored observations.
-    share_censored : 0-dim float tensor. Share of censored observations (0–1).
-    """
-    # Work on a flattened view (no copy if weight is already 1d/contiguous)
-    weight_norm = weight.reshape(-1)
-
-    # Original sums
-    sum_w_org = weight_norm.sum()
-    sum_w_org_abs = weight_norm.abs().sum()
-
-    # Threshold (no change if sum of weights equals 1)
-    max_weight_adj = max_weight * sum_w_org_abs
-
-    # Masks for too-large / too-small weights (with zero tolerance buffer)
-    too_large = (weight_norm + zero_tol) > max_weight_adj
-    too_small = (weight_norm - zero_tol) < -max_weight_adj
-    censored_mask = too_large | too_small
-
-    # Number of censored entries as tensor
-    no_censored = torch.count_nonzero(censored_mask)
-
-    # Apply bounding only where needed
-    if torch.any(too_large):
-        weight_norm[too_large] = max_weight_adj
-    if torch.any(too_small):
-        weight_norm[too_small] = -max_weight_adj
-
-    # Fraction censored, keep as float tensor on same device
-    share_censored = no_censored.to(dtype=weight_norm.dtype) / weight_norm.numel()
-    # Renormalize sum of weights to original sum of weights
+    """Tensor equivalent of bound_norm_weights_not_one, including signed-total guards."""
+    original = weight.reshape(-1)
+    if not original.is_floating_point():
+        original = original.to(dtype=torch.float64)
+    absolute = original.abs().sum(dtype=torch.float64)
+    limit = max_weight * absolute
+    clipped = torch.clamp(original, min=-limit, max=limit)
+    count = torch.count_nonzero(clipped != original)
     if renormalize:
-        denom = weight_norm.sum()
-        # Avoid division by ~0
-        if torch.abs(denom) > sum_tol:
-            factor = sum_w_org / denom
-            factor_val = factor.item()  # scalar float
-
-            # Require positive factor and sufficiently different from 1
-            if (factor_val > sum_tol
-                    and not 1.0 - sum_tol < factor_val < 1.0 + sum_tol):
-                weight_norm = weight_norm * factor_val
-
-    return weight_norm, no_censored, share_censored
+        # Transfer only scalar totals to check the same sign and tolerance rules as on the CPU.
+        totals = torch.stack((original.sum(dtype=torch.float64), absolute,
+                              clipped.sum(dtype=torch.float64),
+                              clipped.abs().sum(dtype=torch.float64)))
+        original_sum, original_abs, clipped_sum, clipped_abs = totals.tolist()
+        restore_iv_weight_total(clipped, original_sum=original_sum, original_abs=original_abs,
+                                clipped_sum=clipped_sum, clipped_abs=clipped_abs,
+                                zero_tol=zero_tol, sum_tol=sum_tol)
+    share = count.to(dtype=original.dtype) / max(original.numel(), 1)
+    return clipped, count, share
 
 
 def remove_dupl_keep_order(input_list: list[Any]) -> list[Any]:
@@ -911,7 +906,7 @@ def check_reduce_dataframe(data_df: DataFrame,
                            seed: int = 124535,
                            ignore_index: bool = True
                            ) -> tuple[DataFrame, bool, str]:
-    """Randomly reduce dataframe to a certain number of observations."""
+    """Return a working frame, randomly sampling rows above the size limit."""
     total_obs = len(data_df)
     if rnd_reduce := total_obs > max_obs:
         data_df = data_df.sample(n=max_obs,
@@ -922,16 +917,63 @@ def check_reduce_dataframe(data_df: DataFrame,
         txt = (f'{title}: Sample randomly reduced from {total_obs} to '
                f'{max_obs} observations.')
     else:
+        # Preprocessing renames and replaces whole columns on this frame.
+        data_df = data_df.copy(deep=False)
         txt = ''
 
     return data_df, rnd_reduce, txt
 
 
-def to_numpy_big_data(data_df: DataFrame, obs_bigdata: int) -> NDArray:
-    """Determine datatype when transforming to numpy."""
+def observed_median(values: NDArray[Any]) -> int | float:
+    """Choose an observed central outcome without rounding integers to float64."""
+    values = values.ravel()
+    middle = len(values) // 2
+    value = np.partition(values, middle)[middle]
+    return value.item() if isinstance(value, np.generic) else value
+
+
+def compact_origin(values: NDArray[Any]) -> int | float:
+    """Choose an origin for compact one-sided columns before conversion to float32."""
+    if not values.size:
+        return 0
+    if values.dtype.kind not in 'iuf':
+        values = np.asarray(to_numeric(values))
+    low, high = values.min().item(), values.max().item()
+    span = high - low
+    return low if low > span or high < -span else 0
+
+
+def offset_column(values: NDArray[Any], origin: int | float) -> NDArray[Any]:
+    """Subtract before the float32 cast, including distinct integers above 2**53."""
+    if values.dtype.kind not in 'iuf':
+        values = np.asarray(to_numeric(values))
+    if values.dtype.kind in 'iu' and isinstance(origin, float) and origin.is_integer():
+        origin = int(origin)
+    if values.dtype.kind in 'iu' and isinstance(origin, int) and values.size:
+        bounds = np.iinfo(values.dtype)
+        if (bounds.min <= origin <= bounds.max and int(values.min()) - origin >= bounds.min
+                and int(values.max()) - origin <= bounds.max):
+            return values - origin
+        # A prediction column can have a different dtype or extrapolate beyond its integer range.
+        return np.fromiter((int(value) - origin for value in values), dtype=np.float64,
+                           count=values.size)
+    differences = values.astype(np.float64, copy=False) - float(origin)
+    if isinstance(origin, int) and abs(origin) > 2**53:
+        # A floating prediction value can lie near an integer origin that rounds in float64.
+        differences += int(float(origin)) - origin
+    return differences
+
+
+def to_numpy_big_data(data_df: DataFrame, obs_bigdata: int, *,
+                      preserve_outcome_levels: bool = False) -> NDArray:
+    """Use single precision for large data when the requested outcome levels permit it."""
     data_np = data_df.to_numpy(copy=True)
 
     if len(data_np) > obs_bigdata and data_np.dtype == np.float64:
+        if preserve_outcome_levels:
+            columns = data_np.T if data_np.ndim == 2 else (data_np,)
+            if any(compact_origin(column) for column in columns):
+                return data_np
         data_np = data_np.astype(np.float32)
 
     return data_np

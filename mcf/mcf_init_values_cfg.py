@@ -11,7 +11,7 @@ from __future__ import annotations
 from numbers import Real
 from pathlib import Path
 import sys
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 import numpy as np
 
@@ -27,7 +27,32 @@ except (ImportError, OSError):
 
 from mcf.mcf_general_sys import get_fig_path
 
+if TYPE_CHECKING:
+    from mcf.mcf_main import ModifiedCausalForest
+
 type KmeansGroupsInput = int | float | list[int | float] | tuple[int | float, ...] | None
+
+POOLED_BA_RESIDUAL_ERROR = ('This forest has residuals conditional on treatment versions. For '
+                            'pooled main-treatment effects, fit the model with only the main '
+                            'treatment, set p_ba_se_method=\'weight\', or use bootstrap '
+                            'standard errors for every requested effect.')
+
+
+def analytic_residual_requested(mcf_: 'ModifiedCausalForest') -> bool:
+    """Check whether the configured effects need the auxiliary residual cache."""
+    ba_cfg = mcf_.p_ba_cfg
+    if getattr(ba_cfg, 'se_method', 'weight') != 'residual' or not ba_cfg.yes:
+        return False
+    p_cfg = mcf_.p_cfg
+    if p_cfg.ate_no_se_only:
+        return False
+    gate = getattr(p_cfg, 'gate', None)
+    if gate is None:
+        gate = bool(getattr(getattr(mcf_, 'var_cfg', None), 'z_name', ()))
+    gate = gate or p_cfg.bgate or p_cfg.cbgate
+    return bool((p_cfg.se_boot_ate or 0) < 2
+                or (gate and (p_cfg.se_boot_gate or 0) < 2)
+                or (p_cfg.iate and p_cfg.iate_se and (p_cfg.se_boot_iate or 0) < 2))
 
 
 def determine_cv_k(obs):
@@ -82,46 +107,33 @@ def gen_tv_valid_specification(specification):
                              )
 
 
-def p_ba_adjust_method(adj_method: Any, yes=True) -> str:
-    """Check if valid or default is used."""
-    if not yes:
-        return 'w_obs'
-
-    VALID_METHODS = ('zeros', 'train_obs', 'weighted_train_obs', 'pred_obs', # pylint: disable=C0103
-                     )
-
-    match adj_method:
-        case None:   # Default
-            return 'obs'
-        case 'zeros':
-            return 'zeros'
-        case 'train_obs':
-            return 'obs'
-        case 'weighted_train_obs':
-            return 'w_obs'
-        case 'pred_obs':
-            raise NotImplementedError('pred_obs not yet available for bias adjustment.')
-        case _:
-            raise ValueError('Invalid inference method for bias adjustment specified: '
-                             f'{adj_method}. '
-                             f'\nValid methods are: {" ".join(VALID_METHODS)}'
-                             )
-
-
-def p_cb_normalize(choice_based_probs: list[Real] | tuple[Real, ...],
+def p_cb_normalize(choice_based_probs: Real | list[Real] | tuple[Real, ...] | None,
                    no_of_treat: int
                    ) -> list[float]:
     """Validate treatment multipliers and normalize them to have mean one."""
     pcb = np.asarray(choice_based_probs, dtype=np.float64)
     if pcb.ndim != 1 or pcb.size != no_of_treat or pcb.size == 0:
-        raise ValueError('Choice-based sampling requires one multiplier per treatment.')
+        raise ValueError('p_choice_based_probs must supply one multiplier per treatment '
+                         'when p_choice_based_sampling=True.')
     if not np.all(np.isfinite(pcb)) or np.any(pcb <= 0):
-        raise ValueError('Choice-based sampling multipliers must be finite and strictly positive.')
+        raise ValueError('p_choice_based_probs must contain finite, strictly positive multipliers.')
 
     pcb = pcb / np.max(pcb)  # Avoid overflow when summing large, finite multipliers.
     pcb = pcb / np.sum(pcb) * no_of_treat
 
     return pcb.tolist()
+
+
+def automatic_kmeans_groups(n_pred: int) -> list[int]:
+    """Return the candidate cluster counts for a prediction sample of this size."""
+    if n_pred < 10_000:
+        middle = 5
+    elif n_pred > 100_000:
+        middle = 10
+    else:
+        middle = 5 + round(n_pred / 20_000)
+    step = 1 if middle < 7 else 2
+    return [middle + offset * step for offset in (-2, -1, 0, 1, 2)]
 
 
 def kmeans_groups_fct(groups: KmeansGroupsInput) -> list[int] | None:
@@ -219,6 +231,23 @@ def inconsistencies(self) -> None:
                                   )
     if self.p_ba_cfg.yes and self.gen_cfg.weighted:
         raise NotImplementedError('Bias adjustment for weighetd estimation is not yet implemented.')
+
+    if self.p_ba_cfg.yes and self.gen_tv_cfg.yes and self.p_ba_cfg.pos_weights_only:
+        raise ValueError('Joint bias adjustment and treatment-version estimation require signed '
+                         'regression weights. Set p_ba_pos_weights_only=False.')
+
+    if (self.p_ba_cfg.yes and not self.gen_tv_cfg.yes and getattr(self, 'forest', None)
+            and analytic_residual_requested(self)
+            and any(forest and forest.get('ba_residuals_by_version')
+                    for fold in self.forest if fold for forest in fold)):
+        raise ValueError(POOLED_BA_RESIDUAL_ERROR)
+
+    if self.p_ba_cfg.yes and self.fs_cfg.yes and not self.fs_cfg.other_sample:
+        if self.p_ba_cfg.ridge or analytic_residual_requested(self):
+            raise ValueError('Construction-sample ridge calibration and residual inference cannot '
+                             'use variables selected with final outcomes. Set fs_other_sample=True '
+                             'or fs_yes=False; the previous variance method also requires '
+                             'p_ba_ridge=False and p_ba_se_method=weight.')
 
     if torch is None and self.int_cfg.cuda:
         raise RuntimeError('Cuda is used, but importing torch failed.')

@@ -17,6 +17,16 @@ Unordered features require at least three distinct training values. Put binary
 features in ``var_x_name_ord``. Heterogeneity variables in ``var_z_name_*`` are added to the
 corresponding forest-feature lists automatically.
 
+MCF recodes variables in a working copy. If the index labels are 11, 11 and 12
+and only the second observation has an unseen category, the first and third
+observations remain. Matching on the label 11 alone would be ambiguous.
+Keep a unique identifier when joining estimates to your original data.
+
+When a treatment has several versions, use ``allocation_treatment_map`` to
+identify the treatment and version assigned by each policy code. Use
+``effect_treatment_map`` for labels in the reported effect comparisons.
+The codes in the two tables can differ.
+
 Parameter overview
 ------------------
 
@@ -35,7 +45,7 @@ Parameter overview
    * - ``dc_min_dummy_obs``
      - Minimum count for either value of a binary feature, not only literal 0/1. Use 1 to disable this filter; 0 restores the default of 10.
 
-See the :py:class:`API <mcf_main.ModifiedCausalForest>` for details.
+See the :py:class:`API <mcf.mcf_main.ModifiedCausalForest>` for details.
 
 Example
 --------
@@ -46,7 +56,7 @@ The following block illustrates a configuration; call ``train()`` and
 .. code-block:: python
 
     from mcf.example_data import example_data
-    from mcf.mcf_main import ModifiedCausalForest
+    from mcf import ModifiedCausalForest
 
     # Generate example data using the built-in function `example_data()`
     training_df, prediction_df, name_dict = example_data()

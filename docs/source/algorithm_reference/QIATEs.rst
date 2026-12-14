@@ -28,7 +28,7 @@ Implementation
 Estimated IATEs are sorted separately for each outcome and treatment
 comparison. With ``p_qiate_smooth=True``, QIATE estimation combines
 observations with similar ranks using kernel weights. Without smoothing,
-it uses the observation closest to the requested quantile.
+it uses all observations at the closest rank.
 ``p_qiate_bias_adjust`` controls a separate adjustment for ranking bias.
 
 ``p_qiate_no_of_quantiles`` sets the number of evenly spaced quantile
@@ -43,13 +43,29 @@ You can inspect the selected levels using ``mymcf.p_cfg.qiate_quantiles``.
 QIATEs require discrete treatments, ``_int_low_memory_predict=False``,
 ``p_ba=False`` and no treatment versions.
 
+Observations with the same effect receive the same average fractional rank.
+If two distinct ranks are equally close to the requested quantile, the lower
+rank is selected when smoothing is off or the kernel gives no usable weight.
+All observations at the selected rank contribute.
+
+For example, ``p_qiate_m_opp`` compares the 20th percentile with the 80th.
+With ``p_qiate_m_mqiate`` the reference is the median, even when it falls
+between two grid points. Differences use uncapped component weights, so
+subtracting two separately capped levels may give a different answer.
+
+The rank correction is distinct from bias adjustment of forest means.
+For an estimated effect :math:`t_i` with fractional rank :math:`r_i` and standard
+error :math:`s_i`, MCF forms :math:`t_i-s_i\Phi^{-1}(r_i)` and ranks the
+original effect in this corrected distribution, counting half of the ties.
+With zero standard errors, this recovers the original fractional ranks.
+
 Example
 -------
 
 .. code-block:: python
 
     from mcf.example_data import example_data
-    from mcf.mcf_main import ModifiedCausalForest
+    from mcf import ModifiedCausalForest
 
     # Generate artificial data
     training_df, prediction_df, name_dict = example_data(
@@ -79,8 +95,6 @@ Example
 
     mymcf.train(training_df)
     results = mymcf.predict(prediction_df)
-
-
 
 
     print(mymcf.p_cfg.qiate_quantiles)

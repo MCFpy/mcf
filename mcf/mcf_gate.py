@@ -8,6 +8,7 @@ Contains the functions needed for computing the GATEs.
 
 """
 from copy import deepcopy
+from dataclasses import replace
 from os import remove
 from typing import Any, TYPE_CHECKING
 
@@ -19,6 +20,8 @@ try:
 except (ImportError, OSError):
     ray = None
 
+from mcf import mcf_version_inference as mcf_vi
+from mcf.mcf_bias_adjustment_variance import get_ba_residuals
 from mcf import mcf_ate
 from mcf import mcf_bias_adjustment as mcf_ba
 from mcf import mcf_estimation as mcf_est
@@ -53,10 +56,8 @@ def gate_est(mcf_: 'ModifiedCausalForest',
              with_output: bool = True,
              paras_cbgate: tuple[dict, dict, bool, str] | None = None,
              iv: bool = False,
-             ) -> tuple[list[NDArray[Any]], list[NDArray[Any]],
-                        list[NDArray[Any]], list[NDArray[Any]],
-                        dict, str
-                        ]:
+             ) -> tuple[list[NDArray[Any]], list[mcf_vi.Variance], list[NDArray[Any]], 
+                          list[mcf_vi.Variance], dict, list[str]]:
     """Estimate GATE(T)s, BGATE and CBGATE and their standard errors."""
     if gate_type not in ('GATE', 'CBGATE', 'BGATE'):
         raise ValueError(f'Wrong GATE specifified ({gate_type}). gate_type must'
@@ -99,7 +100,7 @@ def gate_est(mcf_: 'ModifiedCausalForest',
     var_cfg.z_name = z_name_l
     d_p, z_p, w_p, _ = mcf_ate.get_data_for_final_ate_estimation(data_df,
                                                                  gen_cfg, p_cfg, var_cfg,
-                                                                 ate=False, need_count=False,
+                                                                 ate=False, smooth_z=z_smooth_l,
                                                                  )
     if gen_tv_cfg.yes:
         # Obtain the data for the later regression step (treatment versions)
@@ -144,6 +145,9 @@ def gate_est(mcf_: 'ModifiedCausalForest',
         gen_tv_data = None
 
     ba_data = mcf_ba.get_ba_data_prediction(weights_dic, p_ba_cfg) if p_ba_cfg.yes else None
+    if ba_data is not None:
+        ba_data = replace(ba_data, residuals=get_ba_residuals(
+            weights_dic, p_ba_cfg, bootstrap=p_cfg.se_boot_gate))
 
     if gen_cfg.d_type == 'continuous':
         continuous = True
@@ -156,13 +160,13 @@ def gate_est(mcf_: 'ModifiedCausalForest',
         no_of_treat, d_values = gen_cfg.no_of_treat, gen_cfg.d_values
         no_of_treat_dr, d_values_dr = no_of_treat, d_values
 
-    treat_comp_label = he.make_treat_comp_label(d_values, continuous=continuous)
+    treat_comp_label = he.make_treat_comp_label(d_values_dr, continuous=continuous)
 
     i_d_val = np.arange(no_of_treat)
     ref_pop_lab = ['All']
     if p_cfg.gatet:    # Always False for continuous treatments
-        for lab in d_values:
-            ref_pop_lab.append(str(lab))
+        labels = mcf_ps.iv_treatment_labels(mcf_) if iv and gen_cfg.with_output else d_values
+        ref_pop_lab.extend(str(label) for label in labels)
 
     if (d_p is not None) and p_cfg.gatet:
         no_of_tgates = no_of_treat + 1  # Compute GATEs, GATET, ...
@@ -244,6 +248,8 @@ def gate_est(mcf_: 'ModifiedCausalForest',
          ) = he.init_gate_pot_arrays(no_of_zval=no_of_zval, no_of_tgates=no_of_tgates,
                                      no_of_treat_dr=no_of_treat_dr, no_of_out=no_of_out,
                                      gen_tv_yes=gen_tv_cfg.yes,
+                                     clustered=cl_dat is not None and not continuous,
+                                     continuous=continuous,
                                      no_of_treat_per_main=gen_tv_cfg.no_of_treat_per_main,
                                      )
         w_gate = np.zeros((no_of_zval, no_of_tgates, no_of_treat, n_y))
@@ -269,16 +275,16 @@ def gate_est(mcf_: 'ModifiedCausalForest',
                     if zj_idx > 0:
                         w_ate = w_gate_unc[zj_idx-1, :, :, :]
                     else:
-                        w_ate = w_gate_unc[zj_idx, :, :, :]
+                        w_ate = None if continuous else w_gate_unc[zj_idx, :, :, :]
                 results_fut_zj = gate_zj(
                     z_values[zj_idx], zj_idx, y_dat, cl_dat, w_dat,
                     z_p=z_p, d_p=d_p, w_p=w_p, z_name_j=z_name_j, weights_all=weights_all,
                     w_gate0_dim=w_gate0_dim, w_gate_zj=w_gate[zj_idx, :, :, :],
                     w_gate_unc_zj=w_gate_unc[zj_idx, :, :, :],
                     w_censored_zj=w_censored[zj_idx, :, :], w_ate=w_ate,
-                    y_pot_zj=y_pot[zj_idx, :, :, :], y_pot_var_zj=y_pot_var[zj_idx, :, :, :],
+                    y_pot_zj=y_pot[zj_idx, :, :, :], y_pot_var_zj=mcf_vi.take(y_pot_var, zj_idx),
                     y_pot_mate_zj=y_pot_mate[zj_idx, :, :, :],
-                    y_pot_mate_var_zj=y_pot_mate_var[zj_idx, :, :, :],
+                    y_pot_mate_var_zj=mcf_vi.take(y_pot_mate_var, zj_idx),
                     gen_tv_data=gen_tv_data,
                     **kw_args,
                     )
@@ -400,7 +406,11 @@ def gate_est(mcf_: 'ModifiedCausalForest',
                                    f'(stats are averaged over {no_of_zval} groups).'
                                    )
                     if p_cfg.gatet:
-                        txt += f'\nTarget population: {ref_pop_lab[a_idx]:<4}'
+                        target = f'\nTarget population: {ref_pop_lab[a_idx]:<4}'
+                        if iv:
+                            txt_z_name += target
+                        else:
+                            txt += target
                     txt_z_name += mcf_ps.txt_weight_stat(
                         nonzero=w_st[0], equalzero=w_st[1], mean_nonzero=w_st[2],
                         std_nonzero=w_st[3], gini_all=w_st[4], gini_nonzero=w_st[5],
@@ -457,7 +467,7 @@ def gate_zj_mp_backend(*, z_val: int | float,
                        cl_dat: ArrayLike,
                        w_dat: ArrayLike,
                        data: dict[str, Any],
-                       z_name_j: str,
+                       z_name_j: int,
                        w_gate0_dim: list[int],
                        w_p: NDArray[Any],
                        w_ate: NDArray[Any],
@@ -484,9 +494,8 @@ def bgate_est(mcf_: 'ModifiedCausalForest',
               iv_tuple: tuple['ModifiedCausalForest', 'ModifiedCausalForest',
                               dict[str, Any], dict[str, Any]] | None = None,
               iv_round: str = 'regular',
-              ) -> tuple[list[NDArray[Any]], list[NDArray[Any] | None],
-                         list[NDArray[Any] | None], list[NDArray[Any] | None],
-                         dict[str, Any], list[str], str]:
+              ) -> tuple[list[NDArray[Any]], list[mcf_vi.Variance], list[NDArray[Any] | None], 
+                          list[mcf_vi.Variance], dict[str, Any], list[str]]:
     """Compute CBGATE & BGATE for single variables keeping others constant."""
     gen_cfg = mcf_.gen_cfg
     var_x_type = deepcopy(mcf_.var_x_type)
@@ -524,7 +533,7 @@ def bgate_est(mcf_: 'ModifiedCausalForest',
     y_pot_all, y_pot_var_all, y_pot_mate_all, y_pot_mate_var_all, txt_all = [], [], [], [], []
     first_run = True
     text_sim_all = ''
-    for v_j, vname in enumerate(var_cfg.z_name):
+    for vname in var_cfg.z_name:
         if gen_cfg.with_output:
             txt = txt_1[:]
         else:
@@ -541,13 +550,24 @@ def bgate_est(mcf_: 'ModifiedCausalForest',
                 data_df.copy(), vname, p_cfg, eva_values,
                 var_cfg.x_name_balance_bgate[:],
                 with_output_verbose=gen_cfg.with_output and gen_cfg.verbose,
-                zero_tol = mcf_.int_cfg.zero_tol,
+                zero_tol=mcf_.int_cfg.zero_tol, smooth=smooth_yes and vname in z_name_smooth,
                 )
         else:
             data_df_new, z_values, txt_sim = he.ref_data_cbgate(
                 data_df.copy(), vname, p_cfg, eva_values,
                 with_output_verbose=gen_cfg.with_output and gen_cfg.verbose
                 )
+            if (mcf_.gen_tv_cfg.yes and mcf_.gen_tv_cfg.addscores
+                    and any(score in mcf_.gen_tv_cfg.score_type
+                            for score in ('prop_main', 'prog_main'))):
+                # Refresh derived scores after changing the reference covariates.
+                scores_main, _ = mcf_tv.tv_scores(
+                    train_df=None, predict_df=data_df_new, forest_dict=forest_dic,
+                    int_cfg=mcf_.int_cfg, gen_cfg=gen_cfg, gen_tv_cfg=mcf_.gen_tv_cfg,
+                    var_cfg=var_cfg, data_train_dict=mcf_.data_train_dict,
+                    var_x_type=mcf_.var_x_type, boot=0, first_use=False, predict=True,
+                    )
+                data_df_new[scores_main.names] = scores_main.scores_df.to_numpy()
         vname_ = mcf_ps.del_added_chars(vname, prime=True)
         text_sim_all += f'\n{vname_}: ' + txt_sim
         txt += txt_sim
@@ -575,7 +595,7 @@ def bgate_est(mcf_: 'ModifiedCausalForest',
             mcf_1st, mcf_redf, forest_1st_dic, forest_redf_dic = iv_tuple
             one_fold_one_round = mcf_.cf_cfg.folds == 1 and len(mcf_.cf_cfg.est_rounds) == 1
             iate_1st_dic, iate_add_1st_dic = mcf_iv_add.iate_1st_stage_all_folds_rounds(
-                mcf_, mcf_1st, data_df_new, one_fold_one_round,
+                mcf_, mcf_1st, data_df_new, one_fold_one_round, rounds=(iv_round,),
                 )
             # Compute weights of reduced form & 1st stage & final estimation
             _, _, weights_dic = mcf_iv_add.get_weights_iv_local(
@@ -596,11 +616,11 @@ def bgate_est(mcf_: 'ModifiedCausalForest',
         if bgate:
             # Multiply variances (if they exist) with correction factor
             try:
-                y_pot_var_gate_z[0] *= var_dupl_mult
+                y_pot_var_gate_z[0] = mcf_vi.scale(y_pot_var_gate_z[0], var_dupl_mult)
             except ValueError:
                 pass
             try:
-                y_pot_mate_var_gate_z[0] *= var_dupl_mult
+                y_pot_mate_var_gate_z[0] = mcf_vi.scale(y_pot_mate_var_gate_z[0], var_dupl_mult)
             except ValueError:
                 pass
 
@@ -615,15 +635,8 @@ def bgate_est(mcf_: 'ModifiedCausalForest',
             gate_est_dic_all['z_p'] = []
             gate_est_dic_all['var_cfg'].z_name = []
             first_run = False
-            gate_est_dic_all['z_p'] = np.full(
-                (len(gate_est_dic_z['z_p']), len(var_cfg.z_name)), np.nan)
-        obs = len(gate_est_dic_z['z_p'])
-        obs_old = len(gate_est_dic_all['z_p'])
-        if obs > obs_old:
-            new_array = np.full((obs, len(var_cfg.z_name)), np.nan)
-            new_array[:obs_old, :] = gate_est_dic_all['z_p'].copy()
-            gate_est_dic_all['z_p'] = new_array
-        gate_est_dic_all['z_p'][:obs, v_j] = gate_est_dic_z['z_p'].reshape(-1)
+        # Keep the grouping column without retaining the entire simulated reference frame.
+        gate_est_dic_all['z_p'].extend(column.copy() for column in gate_est_dic_z['z_p'])
         gate_est_dic_all['var_cfg'].z_name.append(vname)
     gate_est_dic_all['smooth_yes'] = smooth_yes
     gate_est_dic_all['z_name_smooth'] = z_name_smooth
@@ -663,8 +676,8 @@ def gate_zj(z_val: int | float,
             y_dat: NDArray[Any],
             cl_dat: ArrayLike,
             w_dat: ArrayLike, *,
-            z_p: NDArray[Any], d_p: NDArray[Any], w_p: NDArray[Any],
-            z_name_j: str,
+            z_p: list[NDArray[Any]], d_p: NDArray[Any], w_p: NDArray[Any],
+            z_name_j: int,
             weights_all: list[list[NDArray[Any]]] | list[Any],
             w_gate0_dim: tuple[int, int],
             w_gate_zj: NDArray[Any],
@@ -672,9 +685,9 @@ def gate_zj(z_val: int | float,
             w_censored_zj: NDArray[Any],
             w_ate: NDArray[Any],
             y_pot_zj: NDArray[Any],
-            y_pot_var_zj: NDArray[Any],
+            y_pot_var_zj: mcf_vi.Variance,
             y_pot_mate_zj: NDArray[Any],
-            y_pot_mate_var_zj: NDArray[Any],
+            y_pot_mate_var_zj: mcf_vi.Variance,
             i_d_val: NDArray[Any],
             t_probs: NDArray[Any],
             no_of_tgates: int,
@@ -689,27 +702,27 @@ def gate_zj(z_val: int | float,
             smooth_it: bool = False,
             continuous: bool = False,
             iv: bool = False,
-            ) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any],
-                       NDArray[Any], NDArray[Any], NDArray[Any],
-                       int | np.integer,
-                       NDArray[Any],
-                       ]:
+            ) -> tuple[NDArray[Any], mcf_vi.Variance, NDArray[Any], mcf_vi.Variance, 
+                          NDArray[Any], NDArray[Any], int | np.integer, NDArray[Any]]:
     """Compute Gates and their variances for MP."""
     zero_tol, sum_tol = int_cfg.zero_tol, int_cfg.sum_tol
     w_diff, results_container_w, results_container_r = None, None, None
     gen_tv, p_ba = gen_tv_cfg.yes, p_ba_cfg.yes
+    ba_residuals = getattr(ba_data, 'residuals', None)
+
+    # Missing reference weights imply unavailable differences.
+    if w_ate is None:
+        y_pot_mate_zj.fill(np.nan)
+        mcf_vi.marginal(y_pot_mate_var_zj).fill(np.nan)
 
     treat_main = gen_tv_cfg.no_of_treat_per_main if gen_tv else None
 
     if continuous:
         no_of_treat, d_values = ct_cfg.grid_w, ct_cfg.grid_w_val
-        i_w01 = ct_cfg.w_to_dr_int_w01
-        i_w10 = ct_cfg.w_to_dr_int_w10
-        index_full = ct_cfg.w_to_dr_index_full
     else:
         no_of_treat, d_values = gen_cfg.no_of_treat, gen_cfg.d_values
 
-    weights, relevant_z,  w_z_val = he.get_w_rel_z(z_p[:, z_name_j], z_val,
+    weights, relevant_z,  w_z_val = he.get_w_rel_z(z_p[z_name_j], z_val,
                                                    weights_all=weights_all, smooth_it=smooth_it,
                                                    bandwidth=bandw_z, kernel=kernel,
                                                    w_is_csr=int_cfg.weight_as_sparse,
@@ -744,44 +757,42 @@ def gate_zj(z_val: int | float,
                                             zero_tol=zero_tol, sum_tol=sum_tol,
                                             )
 
-    # Bias adjustment (optional)
-    if p_ba:
-        if p_ba_cfg.adj_method == 'w_obs':
-            weights_eval = mcf_ba.get_weights_eval_ba(w_gate_zj, no_of_treat,
-                                                      zero_tol=int_cfg.zero_tol
-                                                      )
-        else:
-            weights_eval = None
-
+    # Adjust aggregate weights at the transformed target-group mean.
+    if p_ba and not gen_tv:
         for a_idx in range(no_of_tgates):
-            if p_ba_cfg.adj_method == 'w_obs':
-                ba_data.weights_eval = weights_eval[a_idx, :].copy()
-
+            target_weights = mcf_tv.version_reference_weights(
+                n_x, d_pred=d_p_z, d_values=gen_cfg.d_values, reference_index=a_idx,
+                prediction_weights=w_z_val,
+                choice_based_probs=t_probs if p_cfg.choice_based_sampling else None,
+                zero_tol=zero_tol)
+            ba_target = mcf_ba.target_ba_data(ba_data, rows=relevant_z, weights=target_weights)
             for t_idx in range(no_of_treat):
                 w_gate_zj[a_idx, t_idx, :] = mcf_ba.bias_correction_wregr(
-                    w_gate_zj[a_idx, t_idx, :],
-                    y_dat[:, 0],
-                    ba_data,
+                    w_gate_zj[a_idx, t_idx, :], y_dat[:, 0], ba_target,
                     int_dtype=np.float64, out_dtype=np.float32,
                     pos_weights_only=p_ba_cfg.pos_weights_only,
-                    zero_tol=int_cfg.zero_tol,
-                    ridge=p_ba_cfg.ridge,
-                    cv_k=p_ba_cfg.cv_k,
-                    )
+                    zero_tol=zero_tol, ridge=p_ba_cfg.ridge, cv_k=p_ba_cfg.cv_k,
+                    treatment_index=t_idx)
     # Step 2: Get potential outcomes for particular z_value
     if not continuous:
-        sum_wgate = np.sum(w_gate_zj, axis=2)
         if iv:
-            sum_wgate = np.full_like(sum_wgate, n_x, dtype=float)
+            sum_wgate = iv_gate_masses(n_x, d_p_z, d_values, w_gate_zj.shape[:2],
+                                       w_p_z, w_z_val, p_cfg)
+        else:
+            sum_wgate = np.sum(w_gate_zj, axis=2)
 
     if gen_tv:
         # Expand to new treatment dimension; redefine d_values, no_of_treat
         no_of_treat, _, _, _, _, _, _, = mcf_tv.expand_dimension(None, None, None, None, None,
                                                                  gen_tv_cfg=gen_tv_cfg,
                                                                  )
-        version_res_dat = np.zeros((*w_gate_zj.shape, no_of_out), dtype=w_gate_zj.dtype)
+        version_res_dat = np.full(w_gate_zj.shape[:2], None, dtype=object)
 
         for a_idx in range(no_of_tgates):
+            weights_eval, ba_target = gate_version_targets(
+                z_val, a_idx, relevant_z, n_rows=n_x, d_pred=d_p_z,
+                x_pred=x_tv_pred, kernel_weights=w_z_val, ba_data=ba_data,
+                gen_cfg=gen_cfg, p_cfg=p_cfg, zero_tol=int_cfg.zero_tol)
             maintreat_idx, subtreat_idx = 0, 0
             for t_idx in range(no_of_treat):
                 (w_gate_zj[a_idx, t_idx, :], results_container_w, res_tv, results_container_r,
@@ -791,7 +802,8 @@ def gate_zj(z_val: int | float,
                                           d_train=d_tv_train,
                                           x_train=x_tv_train,
                                           x_pred=x_tv_pred,
-                                          cfg=gen_tv_cfg,
+                                          weights_eval=weights_eval,
+                                          cfg=gen_tv_cfg, ba_cfg=p_ba_cfg, ba_data=ba_target,
                                           container_w=results_container_w,
                                           container_r=results_container_r,
                                           treat_idx=t_idx,
@@ -812,90 +824,80 @@ def gate_zj(z_val: int | float,
                                                        else tv_scores_pred[maintreat_idx]),
                                           )
                 if res_tv is not None:
-                    version_res_dat[a_idx, t_idx, :, :] = res_tv.reshape(len(y_dat), no_of_out)
+                    version_res_dat[a_idx, t_idx] = res_tv.reshape(len(y_dat), no_of_out)
     else:
         version_res_dat = None
     for a_idx in range(no_of_tgates):
+        if continuous:
+            continuous_gate_potentials(
+                a_idx, y_dat, cl_dat, w_gate=w_gate_zj, w_uncapped=w_gate_unc_zj,
+                w_censored=w_censored_zj, w_ate=w_ate, potential=y_pot_zj,
+                variance=y_pot_var_zj, difference=y_pot_mate_zj,
+                diff_variance=y_pot_mate_var_zj, ct_cfg=ct_cfg, p_cfg=p_cfg, int_cfg=int_cfg)
+            continue
+
         for t_idx in range(no_of_treat):
-            if not continuous:
-                w_gate_zj, w_diff, w_censored_zj, w_gate_unc_zj = w_gate_func(
-                    a_idx, t_idx, sum_wgate[a_idx, t_idx],
-                    w_gate_zj=w_gate_zj, w_censored_zj=w_censored_zj, w_gate_unc_zj=w_gate_unc_zj,
-                    w_ate=w_ate, p_cfg=p_cfg, with_output=gen_cfg.with_output, p_ba_cfg_yes=p_ba,
-                    gen_tv_cfg_yes=gen_tv, iv=iv, zero_tol=int_cfg.zero_tol,
-                    sum_tol=int_cfg.sum_tol,
-                    )
+            w_gate_zj, w_diff, w_censored_zj, w_gate_unc_zj = w_gate_func(
+                a_idx, t_idx, sum_wgate[a_idx, t_idx],
+                w_gate_zj=w_gate_zj, w_censored_zj=w_censored_zj, w_gate_unc_zj=w_gate_unc_zj,
+                w_ate=w_ate, p_cfg=p_cfg, p_ba_cfg_yes=p_ba,
+                gen_tv_cfg_yes=gen_tv, iv=iv, zero_tol=int_cfg.zero_tol,
+                sum_tol=int_cfg.sum_tol,
+                )
             for o_idx in range(no_of_out):
-                if continuous:  # Continuous treatment
-                    for i, (w01, w10) in enumerate(zip(i_w01, i_w10)):
-                        (w_gate_cont, w_gate_cont_unc, w_gate_unc_zj, w_censored_zj
-                         ) = w_gate_cont_funct(t_idx, a_idx,
-                                               no_of_treat=no_of_treat, w_gate_zj=w_gate_zj,
-                                               w10=w10, w01=w01, i=i, w_gate_unc_zj=w_gate_unc_zj,
-                                               w_censored_zj=w_censored_zj,
-                                               max_weight_share=p_cfg.max_weight_share,
-                                               iv=iv, zero_tol = int_cfg.zero_tol,
-                                               sum_tol = int_cfg.sum_tol,
-                                               )
-                        vres = (None if version_res_dat is None
-                                else version_res_dat[a_idx, t_idx, :, o_idx]
-                                )
-                        ret = mcf_est.weight_var(w_gate_cont, y_dat[:, o_idx], cl_dat, p_cfg,
-                                                 residual_dat=vres,
-                                                 bootstrap=p_cfg.se_boot_gate,
-                                                 keep_all=int_cfg.keep_w0,
-                                                 zero_tol=int_cfg.zero_tol, sum_tol=int_cfg.sum_tol,
-                                                 seed=123345, min_obs=5,
-                                                 )
-                        ti_idx = index_full[t_idx, i]                     # pylint: disable=E1136
-                        y_pot_zj[a_idx, ti_idx, o_idx] = ret[0]
-                        y_pot_var_zj[a_idx, ti_idx, o_idx] = ret[1]
-                        if gen_cfg.with_output:
-                            w_diff_cont = he.w_diff_cont_func(t_idx, a_idx,
-                                                              no_of_treat=no_of_treat,
-                                                              w_gate_cont=w_gate_cont_unc,
-                                                              w_ate=w_ate, w10=w10, w01=w01,
-                                                              )
-                            vres = (None if version_res_dat is None
-                                    else version_res_dat[a_idx, t_idx, :, o_idx]
-                                    )
-                            ret2 = mcf_est.weight_var(w_diff_cont, y_dat[:, o_idx], cl_dat, p_cfg,
-                                                      residual_dat=vres, normalize=False,
-                                                      bootstrap=p_cfg.se_boot_gate,
-                                                      keep_all=int_cfg.keep_w0,
-                                                      zero_tol=int_cfg.zero_tol,
-                                                      sum_tol=int_cfg.sum_tol,
-                                                      seed=123345, min_obs=5,
-                                                      )
-                            y_pot_mate_zj[a_idx, ti_idx, o_idx] = ret2[0]
-                            y_pot_mate_var_zj[a_idx, ti_idx, o_idx] = ret2[1]
-                        if t_idx == (no_of_treat - 1):  # last element,no inter
-                            break
-                else:
-                    vres = (None if version_res_dat is None
-                            else version_res_dat[a_idx, t_idx, :, o_idx]
-                            )
-                    ret = mcf_est.weight_var(w_gate_zj[a_idx, t_idx, :], y_dat[:, o_idx], cl_dat,
-                                             p_cfg,
-                                             residual_dat=vres,
-                                             bootstrap=p_cfg.se_boot_gate,
-                                             keep_all=int_cfg.keep_w0, normalize=not iv,
-                                             zero_tol=int_cfg.zero_tol, sum_tol=int_cfg.sum_tol,
-                                             seed=123345, min_obs=5,
-                                             )
-                    y_pot_zj[a_idx, t_idx, o_idx] = ret[0]
-                    y_pot_var_zj[a_idx, t_idx, o_idx] = ret[1]
-                    if gen_cfg.with_output:
-                        ret2 = mcf_est.weight_var(w_diff, y_dat[:, o_idx], cl_dat, p_cfg,
-                                                  residual_dat=None, normalize=False,
-                                                  bootstrap=p_cfg.se_boot_gate,
-                                                  keep_all=int_cfg.keep_w0,
-                                                  zero_tol=int_cfg.zero_tol,
-                                                  sum_tol=int_cfg.sum_tol,
-                                                  seed=123345, min_obs=5,
-                                                  )
-                        y_pot_mate_zj[a_idx, t_idx, o_idx] = ret2[0]
-                        y_pot_mate_var_zj[a_idx, t_idx, o_idx] = ret2[1]
+                vres = mcf_vi.outcome_residual(version_res_dat, a_idx, t_idx, o_idx)
+                ba_residual = (None if ba_residuals is None
+                               else ba_residuals[:, o_idx])
+                if ba_residual is not None:
+                    vres = ba_residual
+                ret = mcf_est.weight_var(w_gate_zj[a_idx, t_idx, :], y_dat[:, o_idx], cl_dat,
+                                         p_cfg,
+                                         residual_dat=vres,
+                                         auxiliary_residuals=ba_residual is not None,
+                                         keep_point_weights=p_ba,
+                                         bootstrap=p_cfg.se_boot_gate,
+                                         keep_all=int_cfg.keep_w0, normalize=not iv,
+                                         zero_tol=int_cfg.zero_tol, sum_tol=int_cfg.sum_tol,
+                                         seed=123345, min_obs=5,
+                                         )
+                y_pot_zj[a_idx, t_idx, o_idx] = ret[0]
+                mcf_vi.assign(y_pot_var_zj, (a_idx, t_idx, o_idx), ret[1])
+                if w_ate is not None:
+                    w_ref = None if iv else w_ate[a_idx, t_idx, :]
+                    ret2 = mcf_est.weight_var(w_diff, y_dat[:, o_idx], cl_dat, p_cfg,
+                                              residual_dat=ba_residual, normalize=False,
+                                              auxiliary_residuals=ba_residual is not None,
+                                              keep_point_weights=p_ba,
+                                              w_reference=w_ref, unit_reference=True,
+                                              bootstrap=p_cfg.se_boot_gate,
+                                              keep_all=int_cfg.keep_w0,
+                                              zero_tol=int_cfg.zero_tol,
+                                              sum_tol=int_cfg.sum_tol,
+                                              seed=123345, min_obs=5,
+                                              )
+                    y_pot_mate_zj[a_idx, t_idx, o_idx] = ret2[0]
+                    mcf_vi.assign(y_pot_mate_var_zj, (a_idx, t_idx, o_idx), ret2[1])
+
+    if cl_dat is not None and not continuous:
+        y_pot_var_zj, y_pot_mate_var_zj = clustered_gate_variances(
+            y_pot_var_zj, y_pot_mate_var_zj, w_gate_zj, w_gate_unc_zj, w_ate,
+            y_dat, cl_dat, p_cfg, int_cfg, iv=iv)
+    elif gen_tv:
+        y_pot_var_zj = mcf_vi.wrap(y_pot_var_zj, True)
+        mcf_vi.update_many(y_pot_var_zj, w_gate_zj, y_dat,
+                           gen_tv_cfg.no_of_treat_per_main, p_cfg,
+                           residuals=version_res_dat, auxiliary_residuals=ba_residuals,
+                           bootstrap=p_cfg.se_boot_gate,
+                           keep_all=int_cfg.keep_w0, zero_tol=int_cfg.zero_tol,
+                           sum_tol=int_cfg.sum_tol)
+        if w_ate is not None:
+            y_pot_mate_var_zj = mcf_vi.wrap(y_pot_mate_var_zj, True)
+            mcf_vi.update_many(y_pot_mate_var_zj, w_gate_unc_zj, y_dat,
+                               gen_tv_cfg.no_of_treat_per_main, p_cfg,
+                               reference=w_ate, auxiliary_residuals=ba_residuals,
+                               bootstrap=p_cfg.se_boot_gate,
+                               keep_all=int_cfg.keep_w0, zero_tol=int_cfg.zero_tol,
+                               sum_tol=int_cfg.sum_tol)
 
     return (y_pot_zj, y_pot_var_zj, y_pot_mate_zj, y_pot_mate_var_zj, w_gate_zj, w_gate_unc_zj,
             zj_idx, w_censored_zj,
@@ -907,10 +909,10 @@ def gate_zj_mp(z_val: int | float,
                y_dat: NDArray[Any],
                cl_dat: ArrayLike,
                w_dat: ArrayLike, *,
-               z_p: NDArray[Any],
+               z_p: list[NDArray[Any]],
                d_p: ArrayLike,
                w_p: ArrayLike,
-               z_name_j: str,
+               z_name_j: int,
                weights_all: Any,
                w_gate0_dim: tuple[int, int],
                w_ate: ArrayLike,
@@ -935,22 +937,18 @@ def gate_zj_mp(z_val: int | float,
                iv: bool = False,
                sum_tol: float = 1e-8,
                zero_tol: float = 1e-10,
-               ) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any],
-                          NDArray[Any], NDArray[Any], NDArray[Any],
-                          int | np.integer, NDArray[Any],
-                          str | None, str | None
-                          ]:
+               ) -> tuple[NDArray[Any], mcf_vi.Variance, NDArray[Any], mcf_vi.Variance, 
+                          NDArray[Any], NDArray[Any], int | np.integer, NDArray[Any], str | None, 
+                          str | None]:
     """Compute Gates and their variances for MP."""
     w_diff, results_container_w, results_container_r = None, None, None
     p_ba, gen_tv = p_ba_cfg.yes, gen_tv_cfg.yes
+    ba_residuals = getattr(ba_data, 'residuals', None)
 
     if continuous:
         no_of_treat, d_values = ct_cfg.grid_w, ct_cfg.grid_w_val
         d_values_dr = ct_cfg.d_values_dr_np
         no_of_treat_dr = len(d_values_dr)
-        i_w01 = ct_cfg.w_to_dr_int_w01
-        i_w10 = ct_cfg.w_to_dr_int_w10
-        index_full = ct_cfg.w_to_dr_index_full
     else:
         no_of_treat, d_values = gen_cfg.no_of_treat, gen_cfg.d_values
         no_of_treat_dr = no_of_treat
@@ -961,8 +959,8 @@ def gate_zj_mp(z_val: int | float,
     w_censored_zj = np.zeros((no_of_tgates, no_of_treat))
     y_pot_zj = np.empty((no_of_tgates, no_of_treat_dr, no_of_out))
     y_pot_var_zj = np.empty_like(y_pot_zj)
-    y_pot_mate_zj = np.empty_like(y_pot_zj)
-    y_pot_mate_var_zj = np.empty_like(y_pot_zj)
+    y_pot_mate_zj = np.full_like(y_pot_zj, np.nan)
+    y_pot_mate_var_zj = np.full_like(y_pot_zj, np.nan)
 
     if gen_tv:
         treat_main = gen_tv_cfg.no_of_treat_per_main
@@ -976,8 +974,12 @@ def gate_zj_mp(z_val: int | float,
     else:
         treat_main = None
 
+    if continuous:
+        y_pot_var_zj = mcf_vi.wrap(y_pot_var_zj, False, adjacent=True)
+        y_pot_mate_var_zj = mcf_vi.wrap(y_pot_mate_var_zj, False, adjacent=True)
+
     # Step 1: Aggregate weights
-    weights, relevant_z, w_z_val = he.get_w_rel_z(z_p[:, z_name_j], z_val,
+    weights, relevant_z, w_z_val = he.get_w_rel_z(z_p[z_name_j], z_val,
                                                   weights_all=weights_all, smooth_it=smooth_it,
                                                   bandwidth=bandw_z, kernel=kernel,
                                                   w_is_csr=int_cfg.weight_as_sparse,
@@ -1008,43 +1010,42 @@ def gate_zj_mp(z_val: int | float,
                                             smooth_it=smooth_it, iv=iv,
                                             zero_tol=zero_tol, sum_tol=sum_tol,
                                             )
-    # Bias adjustment (optional)
-    if p_ba:
-        if p_ba_cfg.adj_method == 'w_obs':
-            weights_eval = mcf_ba.get_weights_eval_ba(w_gate_zj, no_of_treat,
-                                                      zero_tol=int_cfg.zero_tol,
-                                                      )
-        else:
-            weights_eval = None
-
+    # Adjust aggregate weights at the transformed target-group mean.
+    if p_ba and not gen_tv:
         for a_idx in range(no_of_tgates):
-            if p_ba_cfg.adj_method == 'w_obs':
-                ba_data.weights_eval = weights_eval[a_idx, :].copy()
+            target_weights = mcf_tv.version_reference_weights(
+                n_x, d_pred=d_p_z, d_values=gen_cfg.d_values, reference_index=a_idx,
+                prediction_weights=w_z_val,
+                choice_based_probs=t_probs if p_cfg.choice_based_sampling else None,
+                zero_tol=zero_tol)
+            ba_target = mcf_ba.target_ba_data(ba_data, rows=relevant_z, weights=target_weights)
             for t_idx in range(no_of_treat):
                 w_gate_zj[a_idx, t_idx, :] = mcf_ba.bias_correction_wregr(
-                    w_gate_zj[a_idx, t_idx, :],
-                    y_dat[:, 0],
-                    ba_data,
+                    w_gate_zj[a_idx, t_idx, :], y_dat[:, 0], ba_target,
                     int_dtype=np.float64, out_dtype=np.float32,
                     pos_weights_only=p_ba_cfg.pos_weights_only,
-                    zero_tol=int_cfg.zero_tol,
-                    ridge=p_ba_cfg.ridge,
-                    cv_k=p_ba_cfg.cv_k,
-                    )
+                    zero_tol=zero_tol, ridge=p_ba_cfg.ridge, cv_k=p_ba_cfg.cv_k,
+                    treatment_index=t_idx)
     # Step 2: Get potential outcomes for particular z_value
     if not continuous:
-        sum_wgate = np.sum(w_gate_zj, axis=2)
         if iv:
-            sum_wgate = np.full_like(sum_wgate, n_x, dtype=float)
+            sum_wgate = iv_gate_masses(n_x, d_p_z, d_values, w_gate_zj.shape[:2],
+                                       w_p_z, w_z_val, p_cfg)
+        else:
+            sum_wgate = np.sum(w_gate_zj, axis=2)
 
     if gen_tv:
         # Expand to new treatment dimension; redefine d_values, no_of_treat
         no_of_treat, _, _, _, _, _, _, = mcf_tv.expand_dimension(None, None, None, None, None,
                                                                  gen_tv_cfg=gen_tv_cfg,
                                                                  )
-        version_res_dat = np.zeros((*w_gate_zj.shape, no_of_out), dtype=w_gate_zj.dtype)
+        version_res_dat = np.full(w_gate_zj.shape[:2], None, dtype=object)
 
         for a_idx in range(no_of_tgates):
+            weights_eval, ba_target = gate_version_targets(
+                z_val, a_idx, relevant_z, n_rows=n_x, d_pred=d_p_z,
+                x_pred=x_tv_pred, kernel_weights=w_z_val, ba_data=ba_data,
+                gen_cfg=gen_cfg, p_cfg=p_cfg, zero_tol=int_cfg.zero_tol)
             maintreat_idx, subtreat_idx = 0, 0
             for t_idx in range(no_of_treat):
                 (w_gate_zj[a_idx, t_idx, :], results_container_w, res_tv, results_container_r,
@@ -1054,7 +1055,8 @@ def gate_zj_mp(z_val: int | float,
                                           d_train=d_tv_train,
                                           x_train=x_tv_train,
                                           x_pred=x_tv_pred,
-                                          cfg=gen_tv_cfg,
+                                          weights_eval=weights_eval,
+                                          cfg=gen_tv_cfg, ba_cfg=p_ba_cfg, ba_data=ba_target,
                                           container_w=results_container_w,
                                           container_r=results_container_r,
                                           treat_idx=t_idx,
@@ -1075,96 +1077,198 @@ def gate_zj_mp(z_val: int | float,
                                                        else tv_scores_pred[maintreat_idx]),
                                           )
                 if res_tv is not None:
-                    version_res_dat[a_idx, t_idx, :, :] = res_tv.reshape(len(y_dat), no_of_out)
+                    version_res_dat[a_idx, t_idx] = res_tv.reshape(len(y_dat), no_of_out)
     else:
         version_res_dat = None
-
     for a_idx in range(no_of_tgates):
+        if continuous:
+            continuous_gate_potentials(
+                a_idx, y_dat, cl_dat, w_gate=w_gate_zj, w_uncapped=w_gate_unc_zj,
+                w_censored=w_censored_zj, w_ate=w_ate, potential=y_pot_zj,
+                variance=y_pot_var_zj, difference=y_pot_mate_zj,
+                diff_variance=y_pot_mate_var_zj, ct_cfg=ct_cfg, p_cfg=p_cfg, int_cfg=int_cfg)
+            continue
+
         for t_idx in range(no_of_treat):
-            if not continuous:
-                w_gate_zj, w_diff, w_censored_zj, w_gate_unc_zj = w_gate_func(
-                    a_idx, t_idx, sum_wgate[a_idx, t_idx],
-                    w_gate_zj=w_gate_zj, w_censored_zj=w_censored_zj, w_gate_unc_zj=w_gate_unc_zj,
-                    w_ate=w_ate, p_cfg=p_cfg, with_output=gen_cfg.with_output,
-                    p_ba_cfg_yes=p_ba, gen_tv_cfg_yes=gen_tv, iv=iv, zero_tol=int_cfg.zero_tol,
-                    sum_tol=int_cfg.sum_tol,
-                    )
+            w_gate_zj, w_diff, w_censored_zj, w_gate_unc_zj = w_gate_func(
+                a_idx, t_idx, sum_wgate[a_idx, t_idx],
+                w_gate_zj=w_gate_zj, w_censored_zj=w_censored_zj, w_gate_unc_zj=w_gate_unc_zj,
+                w_ate=w_ate, p_cfg=p_cfg,
+                p_ba_cfg_yes=p_ba, gen_tv_cfg_yes=gen_tv, iv=iv, zero_tol=int_cfg.zero_tol,
+                sum_tol=int_cfg.sum_tol,
+                )
             for o_idx in range(no_of_out):
-                if continuous:
-                    for i, (w01, w10) in enumerate(zip(i_w01, i_w10)):
-                        (w_gate_cont, w_gate_cont_unc, w_gate_unc_zj, w_censored_zj
-                         ) = w_gate_cont_funct(t_idx, a_idx,
-                                               no_of_treat=no_of_treat, w_gate_zj=w_gate_zj,
-                                               w10=w10, w01=w01, i=i, w_gate_unc_zj=w_gate_unc_zj,
-                                               w_censored_zj=w_censored_zj,
-                                               max_weight_share=p_cfg.max_weight_share,
-                                               p_ba_cfg_yes=p_ba_cfg.yes, iv=iv,
-                                               zero_tol=int_cfg.zero_tol, sum_tol=int_cfg.sum_tol,
-                                               )
-                        vres = (None if version_res_dat is None
-                                else version_res_dat[a_idx, t_idx, :, o_idx]
-                                )
-                        ret = mcf_est.weight_var(w_gate_cont, y_dat[:, o_idx], cl_dat, p_cfg,
-                                                 residual_dat=vres,
-                                                 bootstrap=p_cfg.se_boot_gate,
-                                                 keep_all=int_cfg.keep_w0,
-                                                 zero_tol=int_cfg.zero_tol,
-                                                 sum_tol = int_cfg.sum_tol,
-                                                 seed=123345, min_obs=5,
-                                                 )
-                        ti_idx = index_full[t_idx, i]                      # pylint: disable=E1136
-                        y_pot_zj[a_idx, ti_idx, o_idx] = ret[0]
-                        y_pot_var_zj[a_idx, ti_idx, o_idx] = ret[1]
-                        if gen_cfg.with_output:
-                            w_diff_cont = he.w_diff_cont_func(t_idx, a_idx,
-                                                              no_of_treat=no_of_treat,
-                                                              w_gate_cont=w_gate_cont_unc,
-                                                              w_ate=w_ate, w10=w10, w01=w01,
-                                                              )
-                            ret2 = mcf_est.weight_var(w_diff_cont, y_dat[:, o_idx], cl_dat, p_cfg,
-                                                      residual_dat=None, normalize=False,
-                                                      bootstrap=p_cfg.se_boot_gate,
-                                                      keep_all=int_cfg.keep_w0,
-                                                      zero_tol=int_cfg.zero_tol,
-                                                      sum_tol = int_cfg.sum_tol,
-                                                      seed=123345, min_obs=5,
-                                                      )
-                            y_pot_mate_zj[a_idx, ti_idx, o_idx] = ret2[0]
-                            y_pot_mate_var_zj[a_idx, ti_idx, o_idx] = ret2[1]
-                        if t_idx == (no_of_treat - 1):  # last element,no inter
-                            break
-                else:
-                    vres = (None if version_res_dat is None
-                            else version_res_dat[a_idx, t_idx, :, o_idx]
-                            )
-                    ret = mcf_est.weight_var(w_gate_zj[a_idx, t_idx, :], y_dat[:, o_idx], cl_dat,
-                                             p_cfg,
-                                             residual_dat=vres,
-                                             bootstrap=p_cfg.se_boot_gate,
-                                             keep_all=int_cfg.keep_w0,
-                                             normalize=not iv,
-                                             zero_tol=int_cfg.zero_tol, sum_tol = int_cfg.sum_tol,
-                                             seed=123345, min_obs=5,
-                                             )
-                    y_pot_zj[a_idx, t_idx, o_idx] = ret[0]
-                    y_pot_var_zj[a_idx, t_idx, o_idx] = ret[1]
-                    if gen_cfg.with_output:
-                        ret2 = mcf_est.weight_var(w_diff, y_dat[:, o_idx], cl_dat, p_cfg,
-                                                  residual_dat=None, normalize=False,
-                                                  bootstrap=p_cfg.se_boot_gate,
-                                                  keep_all=int_cfg.keep_w0,
-                                                  zero_tol=int_cfg.zero_tol,
-                                                  sum_tol = int_cfg.sum_tol,
-                                                  seed=123345, min_obs=5,
-                                                  )
-                        y_pot_mate_zj[a_idx, t_idx, o_idx] = ret2[0]
-                        y_pot_mate_var_zj[a_idx, t_idx, o_idx] = ret2[1]
+                vres = mcf_vi.outcome_residual(version_res_dat, a_idx, t_idx, o_idx)
+                ba_residual = (None if ba_residuals is None
+                               else ba_residuals[:, o_idx])
+                if ba_residual is not None:
+                    vres = ba_residual
+                ret = mcf_est.weight_var(w_gate_zj[a_idx, t_idx, :], y_dat[:, o_idx], cl_dat,
+                                         p_cfg,
+                                         residual_dat=vres,
+                                         auxiliary_residuals=ba_residual is not None,
+                                         keep_point_weights=p_ba,
+                                         bootstrap=p_cfg.se_boot_gate,
+                                         keep_all=int_cfg.keep_w0,
+                                         normalize=not iv,
+                                         zero_tol=int_cfg.zero_tol, sum_tol = int_cfg.sum_tol,
+                                         seed=123345, min_obs=5,
+                                         )
+                y_pot_zj[a_idx, t_idx, o_idx] = ret[0]
+                mcf_vi.assign(y_pot_var_zj, (a_idx, t_idx, o_idx), ret[1])
+                if w_ate is not None:
+                    w_ref = None if iv else w_ate[a_idx, t_idx, :]
+                    ret2 = mcf_est.weight_var(w_diff, y_dat[:, o_idx], cl_dat, p_cfg,
+                                              residual_dat=ba_residual, normalize=False,
+                                              auxiliary_residuals=ba_residual is not None,
+                                              keep_point_weights=p_ba,
+                                              w_reference=w_ref, unit_reference=True,
+                                              bootstrap=p_cfg.se_boot_gate,
+                                              keep_all=int_cfg.keep_w0,
+                                              zero_tol=int_cfg.zero_tol,
+                                              sum_tol = int_cfg.sum_tol,
+                                              seed=123345, min_obs=5,
+                                              )
+                    y_pot_mate_zj[a_idx, t_idx, o_idx] = ret2[0]
+                    mcf_vi.assign(y_pot_mate_var_zj, (a_idx, t_idx, o_idx), ret2[1])
 
     save_name_w = save_name_wunc = None
+
+    if cl_dat is not None and not continuous:
+        y_pot_var_zj, y_pot_mate_var_zj = clustered_gate_variances(
+            y_pot_var_zj, y_pot_mate_var_zj, w_gate_zj, w_gate_unc_zj, w_ate,
+            y_dat, cl_dat, p_cfg, int_cfg, iv=iv)
+    elif gen_tv:
+        y_pot_var_zj = mcf_vi.wrap(y_pot_var_zj, True)
+        mcf_vi.update_many(y_pot_var_zj, w_gate_zj, y_dat,
+                           gen_tv_cfg.no_of_treat_per_main, p_cfg,
+                           residuals=version_res_dat, auxiliary_residuals=ba_residuals,
+                           bootstrap=p_cfg.se_boot_gate,
+                           keep_all=int_cfg.keep_w0, zero_tol=int_cfg.zero_tol,
+                           sum_tol=int_cfg.sum_tol)
+        if w_ate is not None:
+            y_pot_mate_var_zj = mcf_vi.wrap(y_pot_mate_var_zj, True)
+            mcf_vi.update_many(y_pot_mate_var_zj, w_gate_unc_zj, y_dat,
+                               gen_tv_cfg.no_of_treat_per_main, p_cfg,
+                               reference=w_ate, auxiliary_residuals=ba_residuals,
+                               bootstrap=p_cfg.se_boot_gate,
+                               keep_all=int_cfg.keep_w0, zero_tol=int_cfg.zero_tol,
+                               sum_tol=int_cfg.sum_tol)
 
     return (y_pot_zj, y_pot_var_zj, y_pot_mate_zj, y_pot_mate_var_zj, w_gate_zj, w_gate_unc_zj,
             zj_idx, w_censored_zj, save_name_w, save_name_wunc
             )
+
+
+def gate_version_targets(z_val: int | float, reference: int, rows: NDArray[np.bool_], *,
+                         n_rows: int, d_pred: ArrayLike, x_pred: ArrayLike,
+                         kernel_weights: ArrayLike, ba_data: mcf_ba.BaData | None,
+                         gen_cfg: 'GenCfg', p_cfg: 'PCfg', zero_tol: float,
+                         ) -> tuple[ArrayLike, mcf_ba.BaData | None]:
+    """Use the same target population for version covariates and bias adjustment."""
+    if x_pred is None and ba_data is None:
+        return None, None
+    weights = mcf_tv.version_reference_weights(
+        n_rows, d_pred=d_pred, d_values=gen_cfg.d_values, reference_index=reference,
+        prediction_weights=kernel_weights,
+        choice_based_probs=p_cfg.choice_based_probs if p_cfg.choice_based_sampling else None,
+        zero_tol=zero_tol)
+    target = None
+    if ba_data is not None:
+        if not np.any(weights):
+            label = (f'main treatment {gen_cfg.d_values[reference - 1]}'
+                     if reference else 'the overall population')
+            raise ValueError(f'Group {z_val} has no target rows for {label}.')
+        target = mcf_ba.target_ba_data(ba_data, rows=rows, weights=weights)
+    return (weights if x_pred is not None else None), target
+
+
+def clustered_gate_variances(variance: mcf_vi.Variance, difference_variance: mcf_vi.Variance,
+                             weights: NDArray[Any], uncapped: NDArray[Any],
+                             reference: NDArray[Any] | None, outcome: NDArray[Any],
+                             clusters: NDArray[Any], p_cfg: 'PCfg', int_cfg: 'IntCfg', *,
+                             iv: bool,
+                             ) -> tuple[mcf_vi.Variance, mcf_vi.Variance]:
+    """Use the capped weights for GATEs and both uncapped weight vectors for differences."""
+    options = {'bootstrap': p_cfg.se_boot_gate, 'keep_all': int_cfg.keep_w0,
+               'zero_tol': int_cfg.zero_tol, 'sum_tol': int_cfg.sum_tol,
+               'normalize': not iv}
+    variance = mcf_vi.cluster_variance(mcf_vi.marginal(variance), weights, outcome,
+                                       clusters, p_cfg, **options)
+    if reference is not None:
+        # ATET can supply more reference populations than requested for GATET.
+        reference = reference[:weights.shape[0]]
+        difference_variance = mcf_vi.cluster_variance(
+            mcf_vi.marginal(difference_variance), uncapped, outcome, clusters, p_cfg,
+            reference=reference, **options)
+    return variance, difference_variance
+
+
+def iv_gate_masses(n_rows: int, d_pred: NDArray[Any] | None,
+                   d_values: list[int] | tuple[int, ...] | NDArray[Any],
+                   shape: tuple[int, int], survey: NDArray[np.floating] | None,
+                   kernel: NDArray[np.floating] | None,
+                   p_cfg: 'PCfg') -> NDArray[np.float64]:
+    """Get the target mass used by each IV group and observed-treatment reference."""
+    target_weights = None if survey is None else survey.reshape(-1)
+    if kernel is not None:
+        target_weights = kernel if target_weights is None else target_weights * kernel
+    masses = mcf_ate.iv_reference_masses(
+        n_rows, d_pred, d_values, shape[0], prediction_weights=target_weights,
+        choice_based_probs=p_cfg.choice_based_probs if p_cfg.choice_based_sampling else None)
+    return np.broadcast_to(masses, shape)
+
+
+def continuous_gate_potentials(a_idx: int, y_dat: NDArray[Any], cl_dat: ArrayLike, *,
+                               w_gate: NDArray[Any], w_uncapped: NDArray[Any],
+                               w_censored: NDArray[Any], w_ate: ArrayLike,
+                               potential: NDArray[Any], variance: mcf_vi.VersionVariance,
+                               difference: NDArray[Any], diff_variance: mcf_vi.VersionVariance,
+                               ct_cfg: 'CtGrid', p_cfg: 'PCfg', int_cfg: 'IntCfg') -> None:
+    """Estimate group means and adjacent contrasts on the final dose grid for all outcomes."""
+    options = {'bootstrap': p_cfg.se_boot_gate, 'keep_all': int_cfg.keep_w0,
+               'zero_tol': int_cfg.zero_tol, 'sum_tol': int_cfg.sum_tol}
+    dose_clusters = mcf_vi.cluster_index(cl_dat) if cl_dat is not None else None
+    no_knots = w_gate.shape[1]
+    previous = previous_uncapped = previous_reference = None
+    for knot in range(no_knots):
+        last = knot == no_knots - 1
+        for i, (right, left) in enumerate(zip(ct_cfg.w_to_dr_int_w01, ct_cfg.w_to_dr_int_w10)):
+            dose = ct_cfg.w_to_dr_index_full[knot, i]
+            weights, uncapped, _, _ = w_gate_cont_funct(
+                knot, a_idx, no_of_treat=no_knots, w_gate_zj=w_gate, w10=left, w01=right, i=i,
+                w_gate_unc_zj=w_uncapped, w_censored_zj=w_censored,
+                max_weight_share=p_cfg.max_weight_share, zero_tol=int_cfg.zero_tol,
+                sum_tol=int_cfg.sum_tol)
+            if w_ate is not None:
+                following = None if last else w_ate[a_idx, knot + 1]
+                reference = he.interpolate_dose_weights(w_ate[a_idx, knot], following, left, right)
+                change = uncapped - reference
+
+            for outcome, y in enumerate(y_dat.T):
+                mean, var, _ = mcf_est.weight_var(weights, y, cl_dat, p_cfg, **options)
+                potential[a_idx, dose, outcome] = mean
+                variance.marginal[a_idx, dose, outcome] = var
+                if w_ate is not None:
+                    mean, var, _ = mcf_est.weight_var(change, y, cl_dat, p_cfg, normalize=False,
+                                                      w_reference=reference, unit_reference=True,
+                                                      **options)
+                    difference[a_idx, dose, outcome] = mean
+                    diff_variance.marginal[a_idx, dose, outcome] = var
+
+            if previous is not None:
+                variance.adjacent[a_idx, dose - 1] = mcf_vi.dose_variance(
+                    (weights, previous), y_dat, dose_clusters, p_cfg, **options)
+                if w_ate is not None:
+                    # Difference of two dose changes, with the shared donors in all four means.
+                    diff_variance.adjacent[a_idx, dose - 1] = mcf_vi.dose_variance(
+                        (uncapped, previous_uncapped, reference, previous_reference),
+                        y_dat, dose_clusters, p_cfg, **options)
+            previous, previous_uncapped = weights, uncapped
+            if w_ate is not None:
+                previous_reference = reference
+            if last:
+                break
 
 
 def w_gate_func(a_idx: int | np.integer,
@@ -1173,15 +1277,14 @@ def w_gate_func(a_idx: int | np.integer,
                 w_gate_zj: NDArray[Any],
                 w_censored_zj: NDArray[Any],
                 w_gate_unc_zj: NDArray[Any],
-                w_ate: NDArray[Any],
+                w_ate: ArrayLike,
                 p_cfg: 'PCfg',
-                with_output: bool = True,
                 p_ba_cfg_yes: bool = False,
                 gen_tv_cfg_yes: bool = False,
                 iv: bool = False,
                 zero_tol: float = 1e-10,
                 sum_tol: float = 1e-8,
-                ) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any],]:
+                ) -> tuple[NDArray[Any], ArrayLike, NDArray[Any], NDArray[Any]]:
     """Compute weights for discrete case."""
     if iv or ((not 1-sum_tol < sum_wgate < 1+sum_tol) and sum_wgate > sum_tol):
         w_gate_zj[a_idx, t_idx, :] /= sum_wgate
@@ -1203,7 +1306,7 @@ def w_gate_func(a_idx: int | np.integer,
                                            zero_tol=zero_tol, sum_tol=sum_tol,
                                            negative_weights_possible=p_ba_cfg_yes or gen_tv_cfg_yes,
                                            )
-    if with_output and w_ate is not None:
+    if w_ate is not None:
         w_diff = w_gate_unc_zj[a_idx, t_idx, :] - w_ate[a_idx, t_idx, :]
     else:
         w_diff = None

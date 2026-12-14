@@ -13,7 +13,7 @@ Michael Lechner & SEW Causal Machine Learning Team
 Swiss Institute for Empirical Economics Research
 University of St. Gallen, Switzerland
 
-Version: 0.11.0
+Version: 0.12.0
 
 This is an example to show how the fairness adjustments can be implemented.
 For more details on theory and methods, see Bearth, Lechner, Mareckova, and
@@ -91,7 +91,7 @@ GEN_OUTPATH = Path.cwd() / 'example/outputOPT'  # Directory for output.
 WEIGHTPLOT_PATH = Path.cwd() / 'out'
 #   Directory for plots comparing the protected-information settings.
 
-GEN_OUTFILETEXT = 'OptPolicy_0_11_0_Fairness'  # File for text output
+GEN_OUTFILETEXT = 'OptPolicy_0_12_0_Fairness'  # File for text output
 #   Default is 'txtFileWithOutput'.
 #   *.txt file extension will be added by the programme
 

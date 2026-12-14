@@ -4,7 +4,7 @@ Common support
 ==============
 
 Common support requires overlap across treatment groups. The
-:py:class:`~mcf_main.ModifiedCausalForest` checks estimated treatment
+:py:class:`~mcf.mcf_main.ModifiedCausalForest` checks estimated treatment
 probabilities before effect estimation and removes observations outside the
 selected support. This changes the population to which the results apply.
 
@@ -98,8 +98,14 @@ remaining prediction observations together with their estimated effects
 and potential outcomes. This dataframe is available only when IATE
 estimation and dataframe output are enabled.
 
-See :py:meth:`~mcf_main.ModifiedCausalForest.train` and
-:py:meth:`~mcf_main.ModifiedCausalForest.predict` for the returned table names.
+See :py:meth:`~mcf.mcf_main.ModifiedCausalForest.train` and
+:py:meth:`~mcf.mcf_main.ModifiedCausalForest.predict` for the returned table names.
+
+Suppose 100 of 400 observations are set aside to estimate the propensity
+scores. If all 300 remaining observations pass the support check, the share
+trimmed is zero out of 300. Report the 100 observations separately.
+The maximum deletion share is checked separately for tree construction and
+leaf filling. For instrumental variables, support refers to the instrument.
 
 Examples
 ------------------
@@ -107,7 +113,7 @@ Examples
 .. code-block:: python
 
     from mcf.example_data import example_data
-    from mcf.mcf_main import ModifiedCausalForest
+    from mcf import ModifiedCausalForest
 
     # Generate example data using the built-in function `example_data()`
     training_df, prediction_df, name_dict = example_data()

@@ -1,19 +1,19 @@
 Post-estimation diagnostics
 ===========================
 
-The class :py:class:`~mcf_main.ModifiedCausalForest` provides you with several diagnostic tools to analyse the estimated :math:`\text{IATE's}`. They cover
+The class :py:class:`~mcf.mcf_main.ModifiedCausalForest` provides you with several diagnostic tools to analyse the estimated :math:`\text{IATE's}`. They cover
 
 - descriptive statistics
 - a correlation analysis
 - :math:`k`-means clustering
 - a feature importance analysis
 
-To conduct *any* post-estimation diagnostics, the parameter ``post_est_stats`` of the class :py:class:`~mcf_main.ModifiedCausalForest` needs to be set . Once you have estimated your :math:`\text{IATE's}` using the :py:meth:`~mcf_main.ModifiedCausalForest.predict` method, you can conduct the post-estimation diagnostics with the :py:meth:`~mcf_main.ModifiedCausalForest.analyse` method:
+To conduct *any* post-estimation diagnostics, the parameter ``post_est_stats`` of the class :py:class:`~mcf.mcf_main.ModifiedCausalForest` needs to be set . Once you have estimated your :math:`\text{IATE's}` using the :py:meth:`~mcf.mcf_main.ModifiedCausalForest.predict` method, you can conduct the post-estimation diagnostics with the :py:meth:`~mcf.mcf_main.ModifiedCausalForest.analyse` method:
 
 .. code-block:: python
 
     from mcf.example_data import example_data
-    from mcf.mcf_main import ModifiedCausalForest
+    from mcf import ModifiedCausalForest
     from mcf.reporting import McfOptPolReport
 
     # Generate example data using the built-in function `example_data()`
@@ -34,7 +34,7 @@ To conduct *any* post-estimation diagnostics, the parameter ``post_est_stats`` o
 
     post_estimation_diagnostics = my_mcf.analyse(results)
 
-The easiest way to inspect the results of the post-estimation diagnostics, is to read the PDF-report that can be generated using the class :py:class:`~reporting.McfOptPolReport`:
+The easiest way to inspect the results of the post-estimation diagnostics, is to read the PDF-report that can be generated using the class :py:class:`~mcf.reporting.McfOptPolReport`:
 
 .. code-block:: python
 
@@ -80,13 +80,13 @@ With ``post_est_stats`` set, the distribution of the estimated :math:`\text{IATE
 
     my_mcf.gen_cfg.outpath
 
-You can also specify this path through the ``gen_outpath`` parameter of the class :py:class:`~mcf_main.ModifiedCausalForest`. The output folder will contain the jpeg/pdf-files of the plots as well as csv-files of the underlying data in the subfolder `ate_iate`.
+You can also specify this path through the ``gen_outpath`` parameter of the class :py:class:`~mcf.mcf_main.ModifiedCausalForest`. The output folder will contain the jpeg/pdf-files of the plots as well as csv-files of the underlying data in the subfolder `ate_iate`.
 
 
 Correlation analysis
 --------------------
 
-The correlation analysis estimates the dependencies between the different :math:`\text{IATE's}`, between the :math:`\text{IATE's}` and the potential outcomes, and between the :math:`\text{IATE's}` and the features. You can activate the correlation analysis by setting the parameter ``post_bin_corr_yes`` . Note that the correlation coefficients are only displayed if their absolute values exceed the threshold specified by the parameter ``post_bin_corr_threshold``.
+The correlation analysis estimates the dependencies between the different :math:`\text{IATE's}`, between the :math:`\text{IATE's}` and the potential outcomes, and between the :math:`\text{IATE's}` and the features. You can activate the correlation analysis by setting the parameter ``post_bin_corr_yes`` . Display a feature–IATE correlation when its absolute value **exceeds** ``post_bin_corr_threshold``. For discrete treatments, IATE–IATE and IATE–potential-outcome correlations are unfiltered.
 
 
 :math:`k`-means clustering
@@ -97,7 +97,7 @@ To analyze heterogeneity in different groups (clusters), you can conduct :math:`
 .. code-block:: python
 
     from mcf.example_data import example_data
-    from mcf.mcf_main import ModifiedCausalForest
+    from mcf import ModifiedCausalForest
     from mcf.reporting import McfOptPolReport
 
     # Generate example data using the built-in function `example_data()`
@@ -118,7 +118,7 @@ To analyze heterogeneity in different groups (clusters), you can conduct :math:`
 
     post_estimation_diagnostics = my_mcf.analyse(results)
 
-The report obtained through the class :py:class:`~reporting.McfOptPolReport` will contain descriptive statistics of the :math:`\text{IATE's}`, the potential outcomes and the features for each cluster.
+The report obtained through the class :py:class:`~mcf.reporting.McfOptPolReport` will contain descriptive statistics of the :math:`\text{IATE's}`, the potential outcomes and the features for each cluster.
 
 .. code-block:: python
 
@@ -128,7 +128,7 @@ The report obtained through the class :py:class:`~reporting.McfOptPolReport` wil
     )
     mcf_report.report()
 
-If you wish to analyse the clusters yourself, you can access the cluster membership of each observation through the *"iate_data_df"* entry of the dictionary returned by the :py:meth:`~mcf_main.ModifiedCausalForest.analyse` method. The cluster membership is stored in the column *IATE_Cluster* of the DataFrame.
+If you wish to analyse the clusters yourself, you can access the cluster membership of each observation through the *"iate_data_df"* entry of the dictionary returned by the :py:meth:`~mcf.mcf_main.ModifiedCausalForest.analyse` method. The cluster membership is stored in the column *IATE_Cluster* of the DataFrame.
 
 .. code-block:: python
 
@@ -151,7 +151,7 @@ If you are interested in learning which of your features have a lot of predictiv
 Parameter overview
 ------------------
 
-Below is an overview of the above mentioned parameters related to post-estimation diagnostics in the class :py:class:`~mcf_main.ModifiedCausalForest`:
+Below is an overview of the above mentioned parameters related to post-estimation diagnostics in the class :py:class:`~mcf.mcf_main.ModifiedCausalForest`:
 
 .. list-table::
    :widths: 30 70
@@ -168,11 +168,11 @@ Below is an overview of the above mentioned parameters related to post-estimatio
    * - ``post_bin_corr_yes``
      - If True, the binary correlation analysis is conducted. Default: True.
    * - ``post_bin_corr_threshold``
-     - If ``post_bin_corr_yes`` is True, correlations are only displayed if their absolute value is at least ``post_bin_corr_threshold``. Default: 0.1.
+     - Display a feature–IATE correlation when its absolute value **exceeds** ``post_bin_corr_threshold``. For discrete treatments, IATE–IATE and IATE–potential-outcome correlations are unfiltered. Default threshold: 0.1.
    * - ``post_kmeans_yes``
      - If True, :math:`k`-means clustering is conducted to build clusters based on the :math:`\text{IATE's}`. Default: True.
    * - ``post_kmeans_no_of_groups``
-     - Only relevant if ``post_kmeans_yes`` is True. Determines the number of clusters for :math:`k`-means clustering. Should be specified as a list of values. Default: See the :py:class:`API <mcf_main.ModifiedCausalForest>`.
+     - Only relevant if ``post_kmeans_yes`` is True. Determines the number of clusters for :math:`k`-means clustering. Should be specified as a list of values. Default: See the :py:class:`API <mcf.mcf_main.ModifiedCausalForest>`.
    * - ``post_kmeans_max_tries``
      - Only relevant if ``post_kmeans_yes`` is True. Determines the maximum number of iterations to achieve convergence in each :math:`k`-means clustering replication. Default: 1000.
    * - ``post_kmeans_replications``
@@ -187,8 +187,23 @@ Below is an overview of the above mentioned parameters related to post-estimatio
      - Regression trees (honest and standard) of Depth 2 to 5 are estimated to describe IATES(x). Default (or None) is True.
 
 
-Please consult the :py:class:`API <mcf_main.ModifiedCausalForest>` for more details.
+Please consult the :py:class:`API <mcf.mcf_main.ModifiedCausalForest>` for more details.
 
+
+A grouped SHAP value describes how a set of characteristics contributes to
+one fitted prediction relative to its reference value. For instance, several
+education indicators can enter as a group. A large contribution does not
+establish that changing education would cause the predicted difference.
+
+Use ``shap_training=True`` for the training diagnostics or ``post_shap=True``
+when analysing individual effects. Both require output to be enabled.
+Policy welfare importance answers a different question. It measures how
+estimated welfare changes when the values of decision variables are shuffled
+and the same fitted policy is applied again.
+
+``analyse()`` requires enabled output, enabled post-estimation and an IATE DataFrame from the fitted instance. Joint clustering returns ``IATE_Cluster``; ``post_kmeans_single=True`` may add effect-specific label columns. Preserve configured IDs when matching a k-means subsample back to raw data. Without k-means, other requested analyses run and ``analyse()`` returns ``None``.
+
+An empty filling leaf inherits the prediction of its nearest ancestor with filling observations. Its own filling count remains zero.
 
 Example
 -------
@@ -196,7 +211,7 @@ Example
 .. code-block:: python
 
     from mcf.example_data import example_data
-    from mcf.mcf_main import ModifiedCausalForest
+    from mcf import ModifiedCausalForest
     from mcf.reporting import McfOptPolReport
 
     # Generate example data using the built-in function `example_data()`

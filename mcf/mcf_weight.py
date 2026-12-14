@@ -8,10 +8,12 @@ Contains the functions needed for computing the weights.
 @author: MLechner
 -*- coding: utf-8 -*-
 """
+from contextlib import nullcontext
 from copy import deepcopy
 from pathlib import Path
 from time import time
-from typing import Any, Sequence, TYPE_CHECKING
+from types import TracebackType
+from typing import Any, Self, Sequence, TYPE_CHECKING
 
 import numpy as np
 from numpy.typing import NDArray
@@ -32,14 +34,46 @@ from mcf import mcf_general_sys as mcf_sys
 from mcf import mcf_print_stats as mcf_ps
 from mcf import mcfoptp_parallel_backend_ray_classical as mcf_ray
 from mcf.mcfoptp_parallel_backend_forest_executor import (forest_executor_with_shared,
-                                                          map_task_batches,
+                                                          make_forest_executor, map_task_batches,
                                                           )
-from mcf.mcfoptp_parallel_backends_base import TaskSpec, print_runtime_info
+from mcf.mcfoptp_parallel_backends_base import (ParallelExecutor, SharedHandle, TaskSpec,
+                                                print_runtime_info,
+                                                )
 
 if TYPE_CHECKING:
     from mcf.mcf_init import GenCfg, IntCfg, CtGrid, VarCfg
     from mcf.mcf_init_train import CfCfg
     from mcf.mcf_init_predict import PCfg
+
+
+class StreamedWeightExecutor:
+    """Share one fold's forest across Joblib tasks that receive successive prediction rows."""
+
+    def __init__(self, int_cfg: 'IntCfg', maxworkers: int) -> None:
+        self.int_cfg = int_cfg
+        self.maxworkers = maxworkers
+        self.executor: ParallelExecutor
+        self.handle: SharedHandle | None = None
+
+    def __enter__(self) -> Self:
+        """Load even small forests just once per worker and share donor labels through a map."""
+        self.executor = make_forest_executor(int_cfg=self.int_cfg, maxworkers=self.maxworkers,
+                                             memmap_min_bytes=0, pickle_min_bytes=0)
+        return self
+
+    def shared_forest(self, trees: list[dict],
+                      d_dat: NDArray[Any]) -> tuple[ParallelExecutor, SharedHandle]:
+        """Register static donor data on the first block and reuse it until the fold ends."""
+        if self.handle is None:
+            self.handle = self.executor.put_shared({'forest': trees, 'd_dat': d_dat},
+                                                   name='streamed_weight_forest')
+        return self.executor, self.handle
+
+    def __exit__(self, exc_type: type[BaseException] | None, exc_value: BaseException | None,
+                 traceback: TracebackType | None) -> None:
+        """Release the files and expire worker caches when the fold ends or a task fails."""
+        self.executor.shutdown()
+        self.handle = None
 
 
 def get_weights_mp(data_df: DataFrame,
@@ -54,6 +88,7 @@ def get_weights_mp(data_df: DataFrame,
                    reg_round: str = 'regular',
                    with_output: bool = True,
                    print_progress: bool = True,
+                   weight_executor: StreamedWeightExecutor | None = None,
                    ) -> dict:
     """Get weights for obs in pred_data & outcome and cluster from y_data.
 
@@ -102,7 +137,7 @@ def get_weights_mp(data_df: DataFrame,
     kw_args_w_inner = {'cf_cfg': deepcopy(cf_cfg), 'ct_cfg': ct_cfg, 'gen_cfg': gen_cfg,
                        'int_cfg': int_cfg, 'p_cfg': p_cfg, 'with_output': with_output,
                        'bigdata_train': int_cfg.bigdata_train, 'subtreatments': gen_tv_cfg_yes,
-                       'print_progress': print_progress,
+                       'print_progress': print_progress, 'weight_executor': weight_executor,
                        }
     if int_cfg.weight_as_sparse_splits == 1 or not int_cfg.weight_as_sparse:
         (weights, y_dat, x_bala, cl_dat, w_dat, prog_dat, prop_dat, x_ba_dat, d_dat_train,
@@ -193,6 +228,12 @@ def get_weights_mp(data_df: DataFrame,
             mcf_sys.print_mememory_statistics(gen_cfg, 'Prediction: End of weights estimation')
 
     return ({'weights': weights,
+            'ba_feature_map': forest_dic.get('ba_feature_map'),
+            'ba_ridge_multipliers': forest_dic.get('ba_ridge_multipliers'),
+            'ba_residuals': forest_dic.get('ba_residuals'),
+            'ba_residuals_need_versions': (not gen_tv_cfg_yes
+                                           and forest_dic.get('ba_residuals_by_version', False)),
+            'ba_prediction_data': data_df, 'ba_predict': None,
             'y_dat_np': y_dat, 'x_bala_np': x_bala, 'cl_dat_np': cl_dat, 'w_dat_np': w_dat,
             'prog_dat_np': prog_dat, 'prop_dat_np': prop_dat,
             'x_ba_dat': x_ba_dat, 'd_dat': d_dat_train, 'x_tv_df': tv_x_dat_train,
@@ -210,6 +251,7 @@ def get_weights_mp_inner(forest_dic: dict,
                          bigdata_train: bool = False,
                          subtreatments: bool = False,
                          print_progress: bool = True,
+                         weight_executor: StreamedWeightExecutor | None = None,
                          ) -> tuple[tuple[list],
                                     NDArray[Any],
                                     NDArray[Any] | None, NDArray[Any] | None,
@@ -254,7 +296,8 @@ def get_weights_mp_inner(forest_dic: dict,
     print_yes = gen_cfg.with_output and gen_cfg.verbose and with_output
     progress = print_yes and print_progress
     use_tqdm, output_clean = mcf_gp.tqdm_setup(tqdm, progress)
-    y_dat = mcf_gp.to_numpy_big_data(forest_dic['y_train_df'], int_cfg.obs_bigdata)
+    y_dat = mcf_gp.to_numpy_big_data(forest_dic['y_train_df'], int_cfg.obs_bigdata,
+                                     preserve_outcome_levels=True)
 
     d_dat = forest_dic['d_train_df'].to_numpy(copy=True)
     if gen_cfg.d_type == 'discrete':
@@ -482,16 +525,22 @@ def get_weights_mp_inner(forest_dic: dict,
                                           mp_ray_del=int_cfg.mp_ray_del,
                                           )
             else:
-                shared_weight_data = {'d_dat': d_dat, 'x_dat': x_dat, 'forest': forest_dic['forest']
-                                      }
-                fail_txt='Failed to make executor in weight estimation 1.'
-                with forest_executor_with_shared(int_cfg=int_cfg, maxworkers=maxworkers,
-                                                 shared_obj=shared_weight_data,
-                                                 shared_name='weight_estimation_1_data',
-                                                 ray_err_txt=ray_err_txt, fail_txt=fail_txt,
-                                                 ) as (executor, data_handle, maxworkers):
+                if weight_executor is None:
+                    shared_data = {'d_dat': d_dat, 'x_dat': x_dat, 'forest': forest_dic['forest']}
+                    weight_context = forest_executor_with_shared(
+                        int_cfg=int_cfg, maxworkers=maxworkers, shared_obj=shared_data,
+                        shared_name='weight_estimation_1_data', ray_err_txt=ray_err_txt,
+                        fail_txt='Failed to make executor in weight estimation 1.')
+                else:
+                    executor, data_handle = weight_executor.shared_forest(forest_dic['forest'],
+                                                                          d_dat)
+                    weight_context = nullcontext((executor, data_handle, maxworkers))
+
+                with weight_context as (executor, data_handle, maxworkers):
                     tasks = [TaskSpec(func=weights_many_obs_i_backend,
                                       kwargs={'idx_list': idx_list,
+                                              'x_rows': (None if weight_executor is None else
+                                                         x_dat[idx_list]),
                                               'n_y': n_y,
                                               'data': data_handle,
                                               'kw_args': kw_args,
@@ -594,12 +643,17 @@ def weights_many_obs_i_backend(*, idx_list: Any,
                                data: dict[str, Any],
                                kw_args: dict[str, Any],
                                split_forest: bool,
+                               x_rows: NDArray[Any] | None = None,
                                ) -> Any:
-    """Backend-agnostic wrapper for one weight-estimation chunk."""
-    return weights_many_obs_i(idx_list, n_y, data['forest'], data['x_dat'], data['d_dat'],
-                              **kw_args,
-                              split_forest=split_forest,
-                              )
+    """Compute local target rows and return their positions in the caller's weight block."""
+    if x_rows is None:
+        x_rows = data['x_dat']
+        local_idx = idx_list
+    else:
+        local_idx = range(len(idx_list))
+    _, weights, empty = weights_many_obs_i(local_idx, n_y, data['forest'], x_rows, data['d_dat'],
+                                           **kw_args, split_forest=split_forest)
+    return idx_list, weights, empty
 
 
 def normalize_weights(weights: list,
@@ -781,29 +835,57 @@ def weights_obs_i(idx: int,
 
     x_dat_i = x_dat[idx, :]
 
-    weight_with_triplet = not continuous
-
-    if weight_with_triplet:
-        rows_parts: list[NDArray[np.integer]] = []
-        cols_parts: list[NDArray[np.integer]] = []
-        vals_parts: list[NDArray[np.floating]] = []
-    else:
+    rows_parts: list[NDArray[np.integer]] = []
+    cols_parts: list[NDArray[np.integer]] = []
+    vals_parts: list[NDArray[np.floating]] = []
+    dense_dose = (continuous and cf_cfg.boot > 0
+                  and _dense_dose_weights(n_y, d_values, forest, cf_cfg.boot, x_dat_i))
+    dose_weights = None
+    if continuous and not dense_dose:
+        dose_weights = _ContinuousWeights(n_y, no_of_treat, bigdata_train)
+    dense_weights = None
+    if dense_dose:
         dtype = np.float32 if bigdata_train else np.float64
-        # Row positions identify outcomes; store only treatment weights.
-        weights_i_np = np.zeros((n_y, no_of_treat), dtype=dtype)
-        buffer = np.zeros((n_y, no_of_treat), dtype=dtype)
+        dense_weights = np.zeros((n_y, no_of_treat), dtype=dtype)
+
+    def collect_tree(result: tuple[NDArray | int, bool]
+                     | tuple[NDArray, NDArray, NDArray, bool]) -> None:
+        nonlocal dense_weights, dose_weights, empty_leaf_counter
+        if result[-1]:
+            empty_leaf_counter += 1
+        elif dense_weights is not None:
+            if len(result) == 2:
+                np.add(dense_weights, result[0], out=dense_weights)
+            else:
+                # Bootstrap workers already in flight may still return compact entries.
+                dense_weights[result[0], result[1]] += result[2]
+        elif dose_weights is not None:
+            dense_weights = dose_weights.add(result[0], result[1], result[2])
+            if dense_weights is not None:
+                dose_weights = None
+        else:
+            rows_parts.append(result[0])
+            cols_parts.append(result[1])
+            vals_parts.append(result[2])
 
     kw_args = {'n_y': n_y, 'no_of_treat': no_of_treat, 'd_values': d_values,
                'continuous': continuous, 'bigdata_train': bigdata_train,
                'zero_tol': int_cfg.zero_tol, 'd_values_0_treatm1': d_values_0_treatm1,
                }
+    if dense_dose:
+        tree_weights = weights_obs_i_inside_boot
+        ray_tree_weights = ray_weights_obs_i_inside_boot
+        worker = weights_obs_i_inside_boot_backend
+        worker_args = {'treat_is_integer': treat_is_integer, 'buffer': None}
+    else:
+        tree_weights = weights_obs_i_inside_boot_triplet
+        ray_tree_weights = ray_weights_obs_i_inside_boot_triplet
+        worker = weights_obs_i_inside_boot_triplet_backend
+        worker_args = {}
     if mp_over_boots:
         ray_err_txt='Ray does not start in weight estimation.'
         if int_cfg.mp_use_old_ray:
-            if (ray is None
-                or ray_weights_obs_i_inside_boot_triplet is None
-                    or ray_weights_obs_i_inside_boot is None
-                    ):
+            if ray is None or ray_tree_weights is None:
                 raise ImportError('int_cfg.mp_use_old_ray=True, but ray is not installed. '
                                   'Install ray or use the new backend with '
                                   'mp_use_old_ray=False.'
@@ -815,44 +897,13 @@ def weights_obs_i(idx: int,
                                                )
             d_dat_ref = mcf_ray.ray_put_all(d_dat)
 
-            if weight_with_triplet:  # Added Oct, 30, 2025
-                still_running = [ray_weights_obs_i_inside_boot_triplet.remote(forest[boot],
-                                                                              x_dat_i=x_dat_i,
-                                                                              d_dat=d_dat_ref,
-                                                                              **kw_args,
-                                                                              )
-                                 for boot in range(cf_cfg.boot)
-                                 ]
-                while len(still_running) > 0:
-                    finished, still_running = ray.wait(still_running, num_returns=1)
-                    finished_res = ray.get(finished)
-                    for result in finished_res:
-                        if result[3]:
-                            empty_leaf_counter += 1
-                        else:
-                            # np.add.at(weights_i_np, (result[0], 1 + result[1]), result[2])
-                            rows_parts.append(result[0])
-                            cols_parts.append(result[1])
-                            vals_parts.append(result[2])
-            else:
-                still_running = [ray_weights_obs_i_inside_boot.remote(forest[boot],
-                                                                      x_dat_i=x_dat_i,
-                                                                      d_dat=d_dat_ref,
-                                                                      **kw_args,
-                                                                      treat_is_integer=
-                                                                          treat_is_integer,
-                                                                      buffer=buffer,
-                                                                      )
-                                 for boot in range(cf_cfg.boot)
-                                 ]
-                while len(still_running) > 0:
-                    finished, still_running = ray.wait(still_running, num_returns=1)
-                    finished_res = ray.get(finished)
-                    for result in finished_res:
-                        if result[1]:
-                            empty_leaf_counter += 1
-                        else:
-                            weights_i_np += result[0]
+            still_running = [ray_tree_weights.remote(
+                forest[boot], x_dat_i=x_dat_i, d_dat=d_dat_ref, **kw_args, **worker_args)
+                for boot in range(cf_cfg.boot)]
+            while still_running:
+                finished, still_running = ray.wait(still_running, num_returns=1)
+                for result in ray.get(finished):
+                    collect_tree(result)
         else:
             shared_weight_estimation_data = {'d_dat': d_dat}
 
@@ -862,89 +913,31 @@ def weights_obs_i(idx: int,
                                              shared_name='weight_estimation_data',
                                              ray_err_txt=ray_err_txt, fail_txt=fail_txt,
                                              ) as (executor, data_handle, maxworkers_):
-                if weight_with_triplet:
-                    tasks = [TaskSpec(func=weights_obs_i_inside_boot_triplet_backend,
-                                      kwargs={'forest_boot': forest[boot],
-                                              'x_dat_i': x_dat_i,
-                                              'data': data_handle,
-                                              'kw_args': kw_args,
-                                              },
-                                      name=f'weights_obs_triplet_{boot}',
-                                      )
-                             for boot in range(cf_cfg.boot)
-                             ]
-                else:
-                    tasks = [TaskSpec(func=weights_obs_i_inside_boot_backend,
-                                      kwargs={'forest_boot': forest[boot],
-                                              'x_dat_i': x_dat_i,
-                                              'data': data_handle,
-                                              'kw_args': kw_args,
-                                              'treat_is_integer': treat_is_integer,
-                                              'buffer': buffer,
-                                              },
-                                      name=f'weights_obs_{boot}',
-                                      )
-                             for boot in range(cf_cfg.boot)
-                             ]
+                tasks = [TaskSpec(func=worker,
+                                  kwargs={'forest_boot': forest[boot], 'x_dat_i': x_dat_i,
+                                          'data': data_handle, 'kw_args': kw_args, **worker_args},
+                                  name=f'weights_obs_{boot}')
+                         for boot in range(cf_cfg.boot)]
                 for result in map_task_batches(executor=executor, tasks=tasks, int_cfg=int_cfg,
                                                maxworkers=maxworkers_,
                                                min_worker_waves=1,
                                                stream_results=True,
                                                ):
-                    if weight_with_triplet:
-                        if result[3]:
-                            empty_leaf_counter += 1
-                        else:
-                            # np.add.at(weights_i_np, (result[0], 1 + result[1]), result[2])
-                            rows_parts.append(result[0])
-                            cols_parts.append(result[1])
-                            vals_parts.append(result[2])
-                    else:
-                        if result[1]:
-                            empty_leaf_counter += 1
-                        else:
-                            weights_i_np += result[0]
-
+                    collect_tree(result)
     else:
-        # This is the default branch
         for boot in range(cf_cfg.boot):
-            if weight_with_triplet:  # Added Oct, 30, 2025
-                rows, cols, vals, empty_leaf = weights_obs_i_inside_boot_triplet(forest[boot],
-                                                                                 x_dat_i=x_dat_i,
-                                                                                 d_dat=d_dat,
-                                                                                 **kw_args,
-                                                                                 )
-                if empty_leaf:
-                    empty_leaf_counter += 1
-                else:
-                    # np.add.at(weights_i_np, (rows, 1 + cols), vals)
-                    rows_parts.append(rows)
-                    cols_parts.append(cols)
-                    vals_parts.append(vals)
-            else:
-                weights_ij_np, empty_leaf = weights_obs_i_inside_boot(forest[boot],
-                                                                      x_dat_i=x_dat_i, d_dat=d_dat,
-                                                                      **kw_args,
-                                                                      treat_is_integer=
-                                                                          treat_is_integer,
-                                                                      buffer=buffer,
-                                                                      )
-                if empty_leaf:
-                    empty_leaf_counter += 1
-                else:
-                    weights_i_np += weights_ij_np
+            if dense_weights is not None:
+                tree_weights = weights_obs_i_inside_boot
+            collect_tree(tree_weights(forest[boot], x_dat_i=x_dat_i, d_dat=d_dat, **kw_args))
 
-    obs_without_leaf = 1 if empty_leaf_counter == cf_cfg.boot else 0
-    normalize = not split_forest
-
-    # weights_i = final_trans(weights_i_np, no_of_treat, normalize)
-    if weight_with_triplet:
-        weights_i = final_trans_from_triplets(rows_parts, cols_parts, vals_parts,
-                                              n_y=n_y, no_of_treat=no_of_treat, normalize=normalize,
-                                              zero_tol=1e-14,
-                                              )
+    obs_without_leaf = int(empty_leaf_counter == cf_cfg.boot)
+    if dense_weights is not None:
+        weights_i = final_trans(dense_weights, no_of_treat, normalize=not split_forest)
+    elif dose_weights is None:
+        weights_i = final_trans_from_triplets(rows_parts, cols_parts, vals_parts, n_y=n_y,
+                                              no_of_treat=no_of_treat, normalize=not split_forest)
     else:
-        weights_i = final_trans(weights_i_np, no_of_treat, normalize)
+        weights_i = dose_weights.finish(no_of_treat, normalize=not split_forest)
 
     return idx, weights_i, obs_without_leaf
 
@@ -1084,18 +1077,10 @@ def weights_obs_i_inside_boot_triplet(forest_b: dict, *,
                                                  NDArray[np.floating], bool
                                                  ]:
     """Allow for MP at bootstrap level (intermediate procedure)."""
-    # This is the default branch
-    kw_args = {'bigdata_train': bigdata_train, 'zero_tol': zero_tol,}
+    kw_args = {'bigdata_train': bigdata_train, 'zero_tol': zero_tol}
     if continuous:
-        # Only 2 returns
-        weights_ij_np, empty_leaf = weights_obs_i_inside_boot_treat_cont(
-            forest_b,
-            x_dat_i=x_dat_i, n_y=n_y, no_of_treat=no_of_treat, d_values=d_values, d_dat=d_dat,
-            **kw_args,
-            )
-         # Only for consistency, should not work with current vertsion
-        return weights_ij_np, empty_leaf, None, None
-    # Discrete treatments: 4 returns
+        return _continuous_tree_triplets(forest_b, x_dat_i, d_values, d_dat, **kw_args)
+
     return weights_obs_i_inside_boot_treat_disc_triplets(forest_b, x_dat_i, no_of_treat, d_values,
                                                          d_dat,
                                                          d_values_0_treatm1=d_values_0_treatm1,
@@ -1111,64 +1096,152 @@ def weights_obs_i_inside_boot_treat_cont(forest_b: dict, *,
                                          d_dat: NDArray[Any],
                                          bigdata_train: bool = False,
                                          zero_tol: float = 1e-10,
-                                         ) -> tuple[NDArray[Any], bool]:
-    """Allow for MP at bootstrap level (intermediate procedure)."""
-    # here is the information for the different treatments needed
-    # Problem ist dass man hier für die x alle potential outcomes berechnet
-    # Bei continuous treatments gehören aber verschiedene leafs zu den gleichen
-    # X. Ausserdem werden d=0 und die anderen Werte von d verschieden behandelt
-    # x_dat_i ist eine design matrix, die dann auch die verschiedenen werte von
-    # d enthalten sollte
-    # d = 0 zu setzen scheint aber überflüssig bei der designmatrix bzgl. d
-    fill_y_empty_leave = forest_b['fill_y_empty_leave']
-    fill_y_indices_list = forest_b['fill_y_indices_list']
+                                         ) -> tuple[NDArray[np.floating] | int, bool]:
+    """Compute a dense single-tree update when the dose grid fits or the leaves are broad."""
+    leaves = _continuous_dose_leaves(forest_b, x_dat_i, d_values, d_dat, zero_tol)
+    if not leaves:
+        return 0, True
+    dtype = np.float64 if bigdata_train else np.float32
+    weights = np.zeros((n_y, no_of_treat), dtype=dtype)
+    for col, (_, controls, positive) in enumerate(leaves, start=1):
+        if controls.size:
+            weights[controls, 0] += 1 / controls.size
+        weights[positive, col] += 1 / positive.size
+    return weights, False
 
-    leaf_id_list = []
-    # We get a list of leafs that contains relevant elements, some of them
-    # may be identical, but this does not matter
-    for treat in d_values[1:]:
-        x_dat_i_t = np.append(x_dat_i, treat)
-        leaf_id = mcf_fo_add.get_terminal_leaf_no(forest_b, x_dat_i_t)
-        leaf_id_list.append(leaf_id)
-        if fill_y_empty_leave[leaf_id] == 1 or fill_y_indices_list[leaf_id] is None:
-            empty_leaf, weights_ij_np = True, 0
-            # If any of the subleaves is None, then stop ...
-            break
-        empty_leaf = False
 
-    if not empty_leaf:
-        fb_lid_14_list = [fill_y_indices_list[leaf_id] for leaf_id in leaf_id_list]
-        if bigdata_train:
-            weights_ij_np = np.zeros((n_y, no_of_treat))
-        else:
-            weights_ij_np = np.zeros((n_y, no_of_treat), dtype=np.float32)
+def _dense_dose_weights(n_y: int, d_values: Sequence[int | float],
+                        forest: Sequence[dict], n_trees: int, x_dat_i: NDArray[Any]) -> bool:
+    """Use direct addition for small grids and when visited leaves cover many donors."""
+    if len(d_values) < 2:
+        return False
+    grid_size = n_y * len(d_values)
+    if grid_size <= 100_000:
+        return True
+    # Probe three tree-dose combinations. One unusually broad tree should not decide the path.
+    sizes = []
+    samples = ((0, 1), (n_trees // 2, len(d_values) // 2), (n_trees - 1, len(d_values) - 1))
+    for boot, col in samples:
+        tree = forest[boot]
+        leaf = mcf_fo_add.get_terminal_leaf_no(tree, np.append(x_dat_i, d_values[col]))
+        indices = tree['fill_y_indices_list'][leaf]
+        sizes.append(0 if indices is None else len(indices))
+    # For a double-precision grid of at most 4 MiB, direct addition also wins at lower coverage.
+    coverage_factor = 160 if grid_size <= 524_288 else 64
+    return sorted(sizes)[1] * coverage_factor >= n_y
 
-        # We need to collect information over various leafs for the 0
-        # For the other leaves, the leaves are treatment specific
-        leaf_0_complete, leaf_pos_complete = False, True
-        # Zuerst 0 einsammeln
-        for jdx, fb_lid_14 in enumerate(fb_lid_14_list):
-            d_ib = d_dat[fb_lid_14].reshape(-1)  # view
-            indices_ibj_0 = d_ib < zero_tol
-            indices_ibj_pos = d_ib >= zero_tol
-            if np.any(indices_ibj_0):  # any valid observations?
-                fb_lid_14_indi_0 = fb_lid_14[indices_ibj_0]
-                n_x_i_0 = len(fb_lid_14_indi_0)
-                weights_ij_np[fb_lid_14_indi_0, 0] += 1 / n_x_i_0
-                leaf_0_complete = True
-            if np.any(indices_ibj_pos):  # any valid observations?
-                fb_lid_14_indi_pos = fb_lid_14[indices_ibj_pos]
-                n_x_i_pos = len(fb_lid_14_indi_pos)
-                weights_ij_np[fb_lid_14_indi_pos, jdx+1] += 1 / n_x_i_pos
-            else:
-                leaf_pos_complete = False
-                break
-        leaf_complete = leaf_0_complete and leaf_pos_complete
 
-        if not leaf_complete:
-            empty_leaf, weights_ij_np = True, 0
+def _continuous_dose_leaves(tree: dict, x_dat_i: NDArray[Any], d_values: Sequence[int | float],
+                            d_dat: NDArray[Any], zero_tol: float
+                            ) -> list[tuple[int, NDArray[np.integer], NDArray[np.integer]]]:
+    """Find the control and positive donors for each dose, reusing repeated leaves."""
+    cached = {}
+    leaves = []
+    for dose in d_values[1:]:
+        leaf = mcf_fo_add.get_terminal_leaf_no(tree, np.append(x_dat_i, dose))
+        if leaf not in cached:
+            indices = tree['fill_y_indices_list'][leaf]
+            if tree['fill_y_empty_leave'][leaf] == 1 or indices is None:
+                return []
+            treatments = d_dat[indices].reshape(-1)
+            controls = indices[treatments < zero_tol]
+            positive = indices[treatments >= zero_tol]
+            if not positive.size:
+                return []
+            cached[leaf] = leaf, controls, positive
+        leaves.append(cached[leaf])
+    return leaves if any(controls.size for _, controls, _ in leaves) else []
 
-    return weights_ij_np, empty_leaf
+
+def _continuous_tree_triplets(forest_b: dict, x_dat_i: NDArray[Any],
+                              d_values: Sequence[int | float], d_dat: NDArray[Any], *,
+                              bigdata_train: bool, zero_tol: float
+                              ) -> tuple[NDArray[np.intp], NDArray[np.intp],
+                                         NDArray[np.floating], bool]:
+    """Collect active donor weights at each positive dose and pool the controls over doses."""
+    dtype = np.float64 if bigdata_train else np.float32
+    empty_idx = np.empty(0, dtype=np.intp)
+    leaves = _continuous_dose_leaves(forest_b, x_dat_i, d_values, d_dat, zero_tol)
+    if not leaves:
+        return empty_idx, empty_idx, np.empty(0, dtype=dtype), True
+    leaf_donors = {}
+    control_rows, control_values = [], []
+    rows, cols, values = [], [], []
+    for col, (leaf, controls, positive) in enumerate(leaves, start=1):
+        if leaf not in leaf_donors:
+            # Advanced indexing in the dense rule updates each distinct donor once per leaf,
+            # while the denominator counts every sampled occurrence.
+            pos_rows = np.unique(positive).astype(np.intp, copy=False)
+            pos_w = np.full(pos_rows.size, 1 / positive.size, dtype=dtype)
+            ctrl_rows = np.unique(controls).astype(np.intp, copy=False)
+            ctrl_w = np.full(ctrl_rows.size, 1 / max(1, controls.size), dtype=dtype)
+            leaf_donors[leaf] = ctrl_rows, ctrl_w, pos_rows, pos_w
+
+        ctrl_rows, ctrl_w, pos_rows, pos_w = leaf_donors[leaf]
+        if ctrl_rows.size:
+            control_rows.append(ctrl_rows)
+            control_values.append(ctrl_w)
+        rows.append(pos_rows)
+        cols.append(np.full(pos_rows.size, col, dtype=np.intp))
+        values.append(pos_w)
+
+    # A control can contribute once per visited dose, including repeated visits to one leaf.
+    controls, inverse = np.unique(np.concatenate(control_rows), return_inverse=True)
+    ctrl_w = np.zeros(controls.size, dtype=dtype)
+    np.add.at(ctrl_w, inverse, np.concatenate(control_values))
+    rows.append(controls)
+    cols.append(np.zeros(controls.size, dtype=np.intp))
+    values.append(ctrl_w)
+    return np.concatenate(rows), np.concatenate(cols), np.concatenate(values), False
+
+
+class _ContinuousWeights:
+    """Accumulate tree weights at active donor-dose pairs in their original addition order."""
+
+    def __init__(self, n_y: int, no_of_treat: int, bigdata_train: bool) -> None:
+        self.n_y = n_y
+        self.shape = (n_y, no_of_treat)
+        self.keys = np.empty(0, dtype=np.int64)
+        self.totals = np.empty(0, dtype=np.float32 if bigdata_train else np.float64)
+        self.key_parts: list[NDArray[np.int64]] = []
+        self.weight_parts: list[NDArray[np.floating]] = []
+        self.pending = 0
+
+    def add(self, rows: NDArray[np.intp], cols: NDArray[np.intp],
+            values: NDArray[np.floating]) -> NDArray[np.floating] | None:
+        """Merge buffered entries or switch to a dense grid once support becomes broad."""
+        self.key_parts.append(cols.astype(np.int64, copy=False) * self.n_y + rows)
+        self.weight_parts.append(values)
+        self.pending += len(rows)
+        if self.pending >= max(32_768, len(self.keys)):
+            self._merge()
+            if 16 * len(self.keys) >= self.n_y * self.shape[1]:
+                dense = np.zeros(self.shape, dtype=self.totals.dtype)
+                cols, rows = np.divmod(self.keys, self.n_y)
+                dense[rows, cols] = self.totals
+                return dense
+        return None
+
+    def _merge(self) -> None:
+        """Round each incoming tree update in the forest accumulator's precision."""
+        if not self.pending:
+            return
+        n_old = len(self.keys)
+        keys, inverse = np.unique(np.concatenate([self.keys, *self.key_parts]), return_inverse=True)
+        totals = np.zeros(len(keys), dtype=self.totals.dtype)
+        totals[inverse[:n_old]] = self.totals
+        np.add.at(totals, inverse[n_old:], np.concatenate(self.weight_parts))
+        self.keys, self.totals = keys, totals
+        self.key_parts.clear()
+        self.weight_parts.clear()
+        self.pending = 0
+
+    def finish(self, no_of_treat: int, normalize: bool) -> list[list[NDArray[Any]]]:
+        """Return the supported donor indices and weights in each dose column."""
+        self._merge()
+        keep = self.totals > 1e-14
+        return _weights_from_sorted_keys(self.keys[keep], self.totals[keep], self.n_y,
+                                        no_of_treat, normalize)
 
 
 def weights_obs_i_inside_boot_treat_disc_triplets(forest_b: dict,
@@ -1384,13 +1457,21 @@ def final_trans_from_triplets(rows_parts: list[NDArray[np.integer]],
     summed_vals = summed_vals[keep]
 
     del keep
+    return _weights_from_sorted_keys(unique_key, summed_vals, n_y, no_of_treat, normalize)
+
+
+def _weights_from_sorted_keys(unique_key: NDArray[np.integer], summed_vals: NDArray[np.floating],
+                              n_y: int, no_of_treat: int, normalize: bool
+                              ) -> list[list[NDArray[Any]]]:
+    """Extract the sorted donor indices and weights for each treatment."""
+    index_dtype = np.int32 if n_y - 1 <= np.iinfo(np.int32).max else np.int64
     weights_i: list[list[NDArray[Any]]] = []
     start = 0
 
     # Sorted keys put each treatment's outcome indices in one contiguous slice.
     for t_idx in range(no_of_treat):
         stop = int(np.searchsorted(unique_key, (t_idx + 1) * int(n_y)))
-        sel_idx = (unique_key[start:stop] - t_idx * int(n_y)).astype(np.int32, copy=False)
+        sel_idx = (unique_key[start:stop] - t_idx * int(n_y)).astype(index_dtype, copy=False)
         sel_w = summed_vals[start:stop]
         start = stop
 

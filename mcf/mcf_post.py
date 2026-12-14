@@ -26,6 +26,8 @@ from mcf import mcf_estimation_generic as mcf_est_g
 from mcf import mcf_general as mcf_gp
 from mcf import mcf_general_sys as mcf_sys
 from mcf import mcf_print_stats as mcf_ps
+from mcf.mcf_iate_shap import IateShapReport, ShapGroup, sampled_group_shap, shap_feature_groups
+from mcf.mcf_iate_shap import save_shap_csv, shap_feature_aliases
 
 if TYPE_CHECKING:
     from mcf.mcf_main import ModifiedCausalForest
@@ -53,6 +55,9 @@ def post_estimation_iate(mcf_: 'ModifiedCausalForest',
 
     number_of_runs = 3 if iv else 1
     for iv_ind in range(number_of_runs):
+        se_target = results.get('ate_se_target') if iv and iv_ind == 0 else None
+        fixed_first_stage = se_target == 'conditional_on_fitted_first_stage'
+        joint_late = se_target == 'joint_fixed_forest_weights'
         match iv_ind:
             case 0:  # Always run this
                 iate_pot_all_name = results['iate_names_dic']
@@ -73,11 +78,17 @@ def post_estimation_iate(mcf_: 'ModifiedCausalForest',
             case _:
                 raise ValueError(f'Invalid IV stage: {iv_ind}.')
 
+        treatment_labels = (mcf_ps.treatment_label_map(mcf_)
+                            if gen_cfg.d_type == 'discrete' and iv_ind == 0 else {})
         if post_cfg.relative_to_first_group_only or gen_cfg.d_type == 'continuous':
-            txt += f'\n Only effects relative to treatment {d_values[0]} are investigated.'
+            reference = treatment_labels[str(d_values[0])] if mcf_.gen_tv_cfg.yes else d_values[0]
+            txt += f'\n Only effects relative to treatment {reference} are investigated.'
             iate_pot_name = iate_pot_all_name[1]
-            selected = [idx for idx, pair in enumerate(effect_list)
-                        if np.isclose(pair[1], d_values[0], atol=zero_tol, rtol=zero_tol)]
+            if mcf_.gen_tv_cfg.yes:
+                selected = [idx for idx, pair in enumerate(effect_list) if pair[1] == d_values[0]]
+            else:
+                selected = [idx for idx, pair in enumerate(effect_list)
+                            if np.isclose(pair[1], d_values[0], atol=zero_tol, rtol=zero_tol)]
             ate = ate_all[:, 0, selected]
             ate_se = ate_all_se[:, 0, selected]
         else:
@@ -90,7 +101,7 @@ def post_estimation_iate(mcf_: 'ModifiedCausalForest',
         else:
             y_pot = data_df[iate_pot_name['names_y_pot']]
         iate = data_df[iate_pot_name['names_iate']]
-        x_name = delete_x_with_catv(var_x_type.keys())
+        x_name = post_covariate_names(var_x_type, mcf_.data_train_dict)
         x_dat_df = data_df[x_name]
 
         # Change _primes back to original values
@@ -109,13 +120,10 @@ def post_estimation_iate(mcf_: 'ModifiedCausalForest',
         no_of_names = len(iate_pot_name['names_iate'])
         outcome_names = var_cfg.d_name if iv_ind == 1 else var_cfg.y_name
         if post_cfg.relative_to_first_group_only or gen_cfg.d_type == 'continuous':
-            effect_pairs = [pair for pair in effect_list
-                            if np.isclose(pair[1], d_values[0], atol=zero_tol, rtol=zero_tol)]
+            effect_pairs = [effect_list[idx] for idx in selected]
         else:
             effect_pairs = list(effect_list)
 
-        treatment_labels = (mcf_ps.treatment_label_map(mcf_)
-                            if gen_cfg.d_type == 'discrete' and iv_ind == 0 else {})
         comparison_labels: list[str] = []
         for left, right in effect_pairs:
             if iv_ind > 0:
@@ -205,6 +213,10 @@ def post_estimation_iate(mcf_: 'ModifiedCausalForest',
                     if p_cfg.iate_se:
                         iate_se_temp = mcf_est_g.moving_avg_mean_var(iate_se_temp, k, False)[0]
                     titel_f = titel.replace(' ', '')
+                    if fixed_first_stage and imate == 0 and 'local' in p_cfg.iv_aggregation_method:
+                        titel_f += '_global_LATE_fixed_first_stage'
+                    if joint_late and imate == 0 and 'local' in p_cfg.iv_aggregation_method:
+                        titel_f += '_global_LATE_joint'
                     (file_name_jpeg, file_name_pdf, file_name_csv
                      ) = file_names_helper(iv_ind,
                                            p_cfg.paths['ate_iate_fig_pfad_jpeg'],
@@ -228,7 +240,9 @@ def post_estimation_iate(mcf_: 'ModifiedCausalForest',
                             label_y = 'Effect'
                             match (ivt, iv_ind):
                                 case (True, 0):
-                                    label_t, label_r = 'LIATE', 'LATE'
+                                    label_t = 'LIATE'
+                                    label_r = ('Global LATE' if fixed_first_stage or joint_late
+                                               else 'LATE')
                                 case (True, 1):
                                     label_t = 'IATE (1st stage)'
                                     label_r = 'ATE (1st stage)'
@@ -252,6 +266,10 @@ def post_estimation_iate(mcf_: 'ModifiedCausalForest',
 
                     label_ci_effect = f'{label_t}: smoothed {ci_level} CI limits'
                     label_ci_reference = f'{label_r}: {ci_level} CI'
+                    if fixed_first_stage and imate == 0:
+                        label_ci_reference += ' (fitted first stage held fixed)'
+                    elif joint_late and imate == 0:
+                        label_ci_reference += ' (joint first-stage and reduced-form inference)'
                     axe.plot(x_values, iate_temp, line_iate, label=label_t)
                     axe.set_ylabel(label_y)
                     axe.plot(x_values, ate_t, line_ate, label=label_r)
@@ -293,6 +311,10 @@ def post_estimation_iate(mcf_: 'ModifiedCausalForest',
 
                     datasave = pd.DataFrame({name: np.asarray(vals).reshape(-1)
                                             for name, vals in plot_values.items()})
+                    if fixed_first_stage and imate == 0:
+                        datasave['ate_ci_holds_first_stage_fixed'] = True
+                    elif joint_late and imate == 0:
+                        datasave['ate_se_target'] = se_target
                     mcf_sys.delete_file_if_exists(file_name_csv)
                     datasave.to_csv(file_name_csv, index=False)
                     if post_cfg.plots and imate == iterator[-1] and p_cfg.iate_se:
@@ -468,7 +490,7 @@ def k_means_of_x_iate(mcf_: 'ModifiedCausalForest',
         pot_y = data_df[iate_pot_name['names_y_pot_uncenter']]
     else:
         pot_y = data_df[iate_pot_name['names_y_pot']]
-    x_name = delete_x_with_catv(var_x_type.keys())
+    x_name = post_covariate_names(var_x_type, mcf_.data_train_dict)
     x_dat = data_df[x_name]
     if mcf_.data_train_dict is not None and len(mcf_.data_train_dict) > 0:
         x_dat = mcf_ps.change_name_value_df(x_dat,
@@ -667,9 +689,56 @@ def kmeans_labels(iate_np: NDArray[Any],
     if len(labels) < 2:
         return cluster_labels, -np.inf, merged
 
-    silhouette = float(silhouette_score(iate_np, cluster_labels))
+    silhouette = mean_silhouette(iate_np, cluster_labels)
 
     return cluster_labels, silhouette, merged
+
+
+def mean_silhouette(data: NDArray[Any], labels: NDArray[np.integer]) -> float:
+    """Compute scalar k-means silhouettes from the sorted gaps within each cluster."""
+    if data.ndim != 2 or data.shape[1] != 1 or len(labels) < 3:
+        return float(silhouette_score(data, labels))
+    values = np.asarray(data[:, 0], dtype=np.float64)
+    order = np.argsort(values, kind='stable')
+    values, sorted_labels = values[order], labels[order]
+    starts = np.r_[0, np.flatnonzero(sorted_labels[1:] != sorted_labels[:-1]) + 1]
+    stops = np.r_[starts[1:], len(values)]
+    # Only adjacent clusters can minimise the mean distance when labels occupy intervals.
+    if (len(starts) < 2 or len(starts) == len(values)
+            or len(np.unique(sorted_labels[starts])) != len(starts)):
+        return float(silhouette_score(data, labels))
+
+    # A common power-of-two rescaling preserves silhouettes at extreme magnitudes.
+    magnitude = max(abs(values[0]), abs(values[-1]))
+    if magnitude > np.finfo(float).max / 4:
+        values *= 0.25
+    elif 0 < magnitude < np.sqrt(np.finfo(float).tiny):
+        values = np.ldexp(values, 512)
+
+    within = np.empty(len(values))
+    between = np.full(len(values), np.inf)
+    for i, (start, stop) in enumerate(zip(starts, stops)):
+        group = values[start:stop]
+        size = len(group)
+        # On crossing a gap, the distance to each point already passed grows by that gap.
+        gaps = np.diff(group)
+        fractions = np.arange(1, size) / size
+        left = np.r_[0.0, np.cumsum(gaps * fractions)]
+        right = np.r_[np.cumsum(gaps[::-1] * fractions)[::-1], 0.0]
+        within[start:stop] = (left + right) * (size / (size - 1)) if size > 1 else np.nan
+
+        if i:
+            previous = slice(starts[i - 1], start)
+            distance = (group[0] - values[previous]) + right[0]
+            between[previous] = np.minimum(between[previous], distance)
+        if i + 1 < len(starts):
+            following = slice(stop, stops[i + 1])
+            between[following] = (values[following] - group[-1]) + left[-1]
+
+    scale = np.maximum(within, between)
+    # Singletons and observations with zero distance to both clusters score zero.
+    scores = np.divide(between - within, scale, out=np.zeros_like(within), where=scale > 0)
+    return float(np.mean(scores))
 
 
 def eva_points_fct(no_of_names: int | float,
@@ -686,31 +755,38 @@ def eva_points_fct(no_of_names: int | float,
     return eva_points
 
 
-def delete_x_with_catv(names_with_catv: list[str]) -> list[str]:
-    """Delete variables which end with catv from list."""
-    return [x_name for x_name in names_with_catv if not x_name.endswith('catv')]
+def post_covariate_names(var_x_type: dict[str, int], metadata: dict[str, Any] | None) -> list[str]:
+    """Exclude a fitted GATE bin only when its source covariate is also represented."""
+    metadata = metadata or {}
+    recoded = metadata.get('q_inv_cr_dict', {})
+    redundant = set()
+    for name, binned in metadata.get('z_new_name_dict', {}).items():
+        source = name + 'cr' if name in recoded else name
+        if source in var_x_type:
+            redundant.add(binned + 'cr' if binned in recoded else binned)
+    return [name for name in var_x_type if name not in redundant]
 
 
 def random_forest_tree_of_iate(mcf_: 'ModifiedCausalForest',
                                results: dict[str, Any]
-                               ) -> None:
+                               ) -> IateShapReport | None:
     """Describe estimated IATEs with concise forest and tree summaries."""
     gen_cfg, var_x_type = mcf_.gen_cfg, mcf_.var_x_type
-    random_forest = mcf_.post_cfg.random_forest_vi
-    tree = mcf_.post_cfg.tree
+    post_cfg = mcf_.post_cfg
+    random_forest, tree = post_cfg.random_forest_vi, post_cfg.tree
 
-    if mcf_.post_cfg.relative_to_first_group_only or gen_cfg.d_type == 'continuous':
+    if post_cfg.relative_to_first_group_only or gen_cfg.d_type == 'continuous':
         iate_pot_name = results['iate_names_dic'][1]
     else:
         iate_pot_name = results['iate_names_dic'][0]
-    names_unordered = [name for name in var_x_type if var_x_type[name] > 0]
-    x_name = delete_x_with_catv(var_x_type.keys())
-    no_of_names = len(iate_pot_name['names_iate'])
+    x_name = post_covariate_names(var_x_type, mcf_.data_train_dict)
+    names_unordered = [name for name in x_name if var_x_type[name] > 0]
+    effect_names = iate_pot_name['names_iate']
+    no_of_names = len(effect_names)
     eva_points = eva_points_fct(no_of_names, len(mcf_.var_cfg.y_name))
     data_df = results['iate_data_df']
     x_dat = data_df[x_name]
-    iate = data_df[iate_pot_name['names_iate']]
-    x_name = x_dat.columns.tolist()
+    iate = data_df[effect_names]
     dummy_group_names: list[list[str]] = []
     header = '\n' + '=' * 100 + '\nRandom-forest and regression-tree analysis of IATEs'
     txt_summary = header
@@ -727,21 +803,26 @@ def random_forest_tree_of_iate(mcf_: 'ModifiedCausalForest',
                                               )
             names_unordered_org = [mcf_.data_train_dict['prime_old_name_dict'].get(name, name)
                                    for name in names_unordered]
-            x_name = [mcf_.data_train_dict['prime_old_name_dict'].get(name, name)
-                      for name in x_name]
         else:
             names_unordered_org = names_unordered.copy()
+        used_names = set(x_dat.columns)
         for name in names_unordered_org:
             x_t_d = pd.get_dummies(x_dat[name], prefix=name, dtype=int)
-            this_dummy_names = x_t_d.columns.tolist()
+            this_dummy_names = []
+            for dummy in x_t_d.columns:
+                while dummy in used_names:
+                    dummy += '_dummy'
+                used_names.add(dummy)
+                this_dummy_names.append(dummy)
+            x_t_d.columns = this_dummy_names
             dummy_names.extend(this_dummy_names)
             dummy_group_names.append(this_dummy_names + [name])
             x_dat = pd.concat([x_dat, x_t_d], axis=1)
-        x_name.extend(dummy_names)
         txt += '\nCreated dummy variables:\n'
         txt += '\n'.join(fill(name, width=100) for name in dummy_names)
 
     x_train = x_dat.to_numpy(copy=True)
+    x_name = x_dat.columns.tolist()
     txt += '\n\nDescriptive statistics of model inputs\n' + '-' * 100
     descriptions = x_dat.describe()
     for name in descriptions:
@@ -751,19 +832,38 @@ def random_forest_tree_of_iate(mcf_: 'ModifiedCausalForest',
 
     selected_indices = [idx for idx in range(no_of_names)
                         if gen_cfg.d_type != 'continuous' or idx in eva_points]
+    shap_index = None
+    shap_groups = []
+    shap_report = None
+    if getattr(post_cfg, 'shap', False):
+        effect = getattr(post_cfg, 'shap_effect', None)
+        if effect is None and selected_indices:
+            shap_index = selected_indices[0]
+        else:
+            indices = {name.casefold(): idx for idx, name in enumerate(effect_names)}
+            if effect not in indices:
+                raise ValueError('Choose post_shap_effect from these IATE columns: '
+                                 + ', '.join(effect_names))
+            shap_index = indices[effect]
+            if shap_index not in selected_indices:
+                selected_indices = sorted([*selected_indices, shap_index])
+        shap_groups = shap_feature_groups(x_name, dummy_group_names,
+                                          getattr(post_cfg, 'shap_groups', None),
+                                          aliases=shap_feature_aliases(mcf_.data_train_dict),
+                                          allow_missing=True)
     txt_summary += (f'\nObservations: {len(data_df):,}'
                     f'\nInput columns, including dummies: {x_train.shape[1]:,}'
                     f'\nOutcome-comparison combinations analysed: {len(selected_indices):,}'
                     '\nThese models describe variation in estimated individual effects.'
                     )
     for idx in selected_indices:
-        y_name = iate_pot_name['names_iate'][idx]
+        y_name = effect_names[idx]
         y_train = iate[y_name].to_numpy(copy=True)
         effect_heading = '\n\n' + fill(f'Effect: {y_name}', width=100)
         txt = effect_heading
         txt_summary += effect_heading
         if random_forest:
-            (_, _, oob_r2, vi_info, _, _, _, txt_rf
+            (_, _, oob_r2, vi_info, _, _, vi_fit, txt_rf
              ) = mcf_est_g.random_forest_scikit(x_train, y_train, None,
                                                x_name=x_name, y_name=y_name,
                                                boot=mcf_.cf_cfg.boot, n_min=2,
@@ -776,6 +876,7 @@ def random_forest_tree_of_iate(mcf_: 'ModifiedCausalForest',
                                                pred_uncertainty=False,
                                                pu_ci_level=mcf_.p_cfg.ci_level,
                                                pu_skew_sym=0.5, var_im_with_output=True,
+                                               return_vi_fit=idx == shap_index,
                                                )
             # Correct two legacy labels in this helper's detailed text.
             txt_rf = txt_rf.replace(f'Dependent variable: {y_name[0]} N_min:',
@@ -799,6 +900,14 @@ def random_forest_tree_of_iate(mcf_: 'ModifiedCausalForest',
                 for name, value in zip(vi_names[:no_to_show], vi_values[:no_to_show], strict=True):
                     line = f'{name}: {100 * float(value):.2f}'
                     txt_summary += '\n' + fill(line, width=100, subsequent_indent='  ')
+            if isinstance(vi_fit, mcf_est_g.HeldOutForest):
+                shap_report = iate_shap_summary(mcf_, x_train, y_train, y_name,
+                                               vi_fit, shap_groups)
+                note = '\n'.join(fill(line, width=100) for line in shap_report.note.splitlines())
+                heading = f'\n\n{shap_report.title}\n' + '-' * 75 + '\n'
+                table = shap_report.table.reset_index()
+                txt += heading + note + '\n\n' + table.to_string(index=False)
+                txt_summary += heading + note + '\n\n' + table.head(5).to_string(index=False)
         if tree:
             txt_tree = analyse_iate_tree(mcf_, x_train, y_train, x_name=x_name, y_name=y_name)
             txt += txt_tree
@@ -809,6 +918,63 @@ def random_forest_tree_of_iate(mcf_: 'ModifiedCausalForest',
                     '\nfor any requested forests are in the detailed TXT output.'
                     )
     mcf_ps.print_mcf(gen_cfg, txt_summary, summary=True, non_summary=False)
+    return shap_report
+
+
+def iate_shap_summary(mcf_: 'ModifiedCausalForest', features: NDArray[Any],
+                      effects: NDArray[Any], effect_name: str,
+                      fit: mcf_est_g.HeldOutForest, groups: list[ShapGroup],
+                      ) -> IateShapReport:
+    """Explain a sample of held-out IATE predictions and save their signed components."""
+    post_cfg = mcf_.post_cfg
+    rng = np.random.default_rng(483019)
+    max_obs = getattr(post_cfg, 'shap_max_obs', 200)
+    background_size = getattr(post_cfg, 'shap_background_size', 16)
+    permutations = getattr(post_cfg, 'shap_permutations', 16)
+    rows = np.sort(rng.choice(fit.test_rows, min(max_obs, len(fit.test_rows)), replace=False))
+    donors = rng.choice(fit.train_rows, min(background_size, len(fit.train_rows)), replace=False)
+    shap, fitted, reference = sampled_group_shap(
+        fit.model.predict, features[rows].astype(np.float32), features[donors].astype(np.float32),
+        groups, permutations=permutations, rng=rng,
+        )
+    group_labels = [group.label for group in groups]
+    local = pd.DataFrame(shap, columns=[f'SHAP {label}' for label in group_labels])
+    local.insert(0, 'reference_prediction', reference)
+    local.insert(0, 'forest_prediction', fitted)
+    local.insert(0, 'estimated_effect', effects[rows])
+    local.insert(0, 'effect', effect_name)
+    local.insert(0, 'iate_row_position', rows)
+    run = len(mcf_.report['analyse_list']) + 1
+    csv_path = save_shap_csv(local, mcf_.gen_cfg.outpath, 'iate_grouped_shap',
+                             first=run, number_first=True)
+
+    averages = np.abs(shap).mean(axis=0)
+    table = pd.DataFrame({'Mean absolute SHAP': averages},
+                         index=pd.Index(group_labels, name='Variable or group'))
+    table = table.sort_values('Mean absolute SHAP', ascending=False, kind='stable')
+    table['Mean absolute SHAP'] = table['Mean absolute SHAP'].map('{:.6g}'.format)
+    test_r2 = f'{fit.test_r2:.2%}' if np.isfinite(fit.test_r2) else 'unavailable'
+    note = (
+        f'Held-out R2 for the auxiliary forest was {test_r2}. SHAP explains {len(rows):,} '
+        f'of its {len(fit.test_rows):,} test rows. The reference prediction of {reference:.6g} '
+        f'is the mean over {len(donors):,} sampled training rows. In each of {permutations:,} '
+        'group orders, the hidden covariates take their values jointly from a reference row. '
+        'Signed contributions describe how each group moves the fitted IATE from that reference '
+        'prediction. The table ranks groups by their mean absolute contribution in outcome units. '
+        'Permutation importance measures the change in test-set R2 for the same auxiliary forest.'
+        )
+    definitions = [f'{group.label} = {", ".join(group.variables)}' for group in groups
+                   if group.variables != (group.label,)]
+    if definitions:
+        note += '\nGroup definitions\n' + '\n'.join(definitions)
+    requested = getattr(post_cfg, 'shap_groups', None) or {}
+    missing = sorted({name for names in requested.values() for name in names}
+                     .difference(name for group in groups for name in group.variables))
+    if missing:
+        note += '\nRequested covariates absent from this fit are ' + ', '.join(missing) + '.'
+    note += (f'\nSigned values are in {csv_path.name} in the analysis output folder. '
+             'Row positions start at zero in iate_data_df.')
+    return IateShapReport(f'Grouped SHAP for {effect_name}', table, note)
 
 
 def analyse_iate_tree(mcf_: 'ModifiedCausalForest',
@@ -851,7 +1017,9 @@ def analyse_iate_tree(mcf_: 'ModifiedCausalForest',
                         axis.set_title(fill(axis.get_title(), width=100))
                     mcf_sys.delete_file_if_exists(file_name_jpeg)
                     mcf_sys.delete_file_if_exists(file_name_pdf)
-                    figure.savefig(file_name_jpeg, dpi=mcf_.int_cfg.dpi, bbox_inches='tight')
+                    # Keep the high-resolution JPEG renderer off the display canvas.
+                    figure.savefig(file_name_jpeg, dpi=mcf_.int_cfg.dpi, bbox_inches='tight',
+                                   backend='agg')
                     figure.savefig(file_name_pdf, dpi=mcf_.int_cfg.dpi, bbox_inches='tight')
             if mcf_.int_cfg.show_plots:
                 plt.show()

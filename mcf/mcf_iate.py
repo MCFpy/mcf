@@ -8,12 +8,18 @@ Contains the functions needed for computing the IATE.
 @author: MLechner
 -*- coding: utf-8 -*-
 """
-from typing import Any, TYPE_CHECKING
+from concurrent.futures import ThreadPoolExecutor
+from copy import copy
+from dataclasses import dataclass, field, replace
+from threading import Lock
+from types import TracebackType
+from typing import Any, Self, TYPE_CHECKING
 import warnings
 
 import numpy as np
 from numpy.typing import NDArray
 import pandas as pd
+from scipy.sparse import csr_matrix, vstack
 try:
     import ray
 except (ImportError, OSError):
@@ -23,10 +29,13 @@ try:
 except (ImportError, OSError):
     tqdm = None
 
+from mcf import mcf_version_inference as mcf_vi
+from mcf.mcf_effect_helpers import interpolate_dose_weights, normalise_dose_weights
 from mcf import mcf_bias_adjustment as mcf_ba
-from mcf import mcf_cuda
+from mcf.mcf_bias_adjustment_variance import get_ba_residuals
+from mcf import mcf_bias_adjustment_cuda as mcf_ba_cuda
 from mcf import mcf_estimation as mcf_est
-from mcf import mcf_iate_cuda
+from mcf import mcf_cuda, mcf_iate_cuda
 from mcf import mcf_general as mcf_gp
 from mcf import mcf_general_sys as mcf_sys
 from mcf import mcf_print_stats as mcf_ps
@@ -39,11 +48,46 @@ from mcf.mcfoptp_parallel_backends_base import TaskSpec, print_runtime_info
 
 
 type ArrayLike = NDArray[Any] | None
+type IateRow = tuple[int, NDArray[Any], mcf_vi.Variance, ArrayLike, mcf_vi.Variance]
+type WeightTotals = tuple[NDArray[np.float64], ...]
+
+type IateBuffers = tuple[NDArray[Any], mcf_vi.Variance, ArrayLike, mcf_vi.Variance]
+
 
 if TYPE_CHECKING:
+    from torch import device as TorchDevice
     from mcf.mcf_main import ModifiedCausalForest
     from mcf.mcf_init import GenCfg, IntCfg, CtGrid, PBaCfg, GenTvCfg
     from mcf.mcf_init_predict import PCfg
+
+
+@dataclass(slots=True)
+class IateCudaSession:
+    """Hold donor tensors for one prediction sample, forest fold and estimation round."""
+
+    devices: tuple['TorchDevice', ...]
+    donors: dict['TorchDevice', mcf_iate_cuda.IateDonors] = field(default_factory=dict, init=False)
+    ba_training: dict['TorchDevice', mcf_ba_cuda.BaDataCuda] = field(default_factory=dict,
+                                                                    init=False)
+    precision: int = field(default=32, init=False)
+    outcome_origins: ArrayLike = field(default=None, init=False)
+    executor: ThreadPoolExecutor | None = field(default=None, init=False)
+
+    def __enter__(self) -> Self:
+        """Reuse the same device worker pool over successive host weight chunks."""
+        if len(self.devices) > 1:
+            self.executor = ThreadPoolExecutor(max_workers=len(self.devices))
+        return self
+
+    def __exit__(self, exc_type: type[BaseException] | None, exc_value: BaseException | None,
+                 traceback: TracebackType | None) -> None:
+        """Finish all workers before releasing their donor state, also on failure."""
+        if self.executor is not None:
+            self.executor.shutdown(wait=True)
+            self.executor = None
+        self.donors.clear()
+        self.ba_training.clear()
+        self.outcome_origins = None
 
 
 def iate_est_mp(mcf_: 'ModifiedCausalForest',
@@ -55,8 +99,10 @@ def iate_est_mp(mcf_: 'ModifiedCausalForest',
                 x_tv_df: pd.DataFrame | None = None,
                 x_tv_pred_np: NDArray[Any] | None = None,
                 print_progress: bool = True,
+                weight_diagnostics: bool = True,
                 tv_scores_pred_precomp: list[NDArray[Any] | None] | None = None,
-                ) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any], str]:
+                cuda_session: IateCudaSession | None = None,
+                ) -> tuple[NDArray[Any], mcf_vi.Variance, ArrayLike, mcf_vi.Variance, str]:
     """
     Estimate IATE and their standard errors, MP version.
 
@@ -104,11 +150,30 @@ def iate_est_mp(mcf_: 'ModifiedCausalForest',
     weights, y_dat = weights_dic['weights'], weights_dic['y_dat_np']
     w_dat = weights_dic['w_dat_np'] if gen_cfg.weighted else None
 
+    cluster_contrasts = False
     if p_cfg.cluster_std and iate_se_flag:
         cl_dat = weights_dic['cl_dat_np']
-        no_of_cluster = len(np.unique(cl_dat))
+        if gen_cfg.d_type == 'discrete':
+            clusters = mcf_vi.cluster_index(cl_dat)
+            no_of_cluster = clusters.count
+            cluster_contrasts = no_of_cluster < len(y_dat)
+            if cluster_contrasts:
+                cl_dat = clusters
+        else:
+            no_of_cluster = len(np.unique(cl_dat))
     else:
         no_of_cluster = cl_dat = None
+
+    # Joint cluster inference uses the same donor-level contributions as ATE and GATE.
+    n_x = weights[0].shape[0] if int_cfg.weight_as_sparse else len(weights)
+    devices = ()
+    combined_adjustment = gen_tv_cfg.yes and p_ba_cfg.yes
+    if int_cfg.cuda and not (cluster_contrasts or combined_adjustment) and n_x:
+        if cuda_session is not None:
+            devices = cuda_session.devices[:n_x]
+        elif not mcf_.low_mem_cfg.yes:
+            devices = mcf_cuda.selected_cuda_devices(getattr(int_cfg, 'cuda_devices', None))[:n_x]
+    cuda = bool(devices)
 
     if p_ba_cfg.yes:
         # Extract information needed for bias adjustment
@@ -116,18 +181,25 @@ def iate_est_mp(mcf_: 'ModifiedCausalForest',
     else:
         ba_data = None
 
+    ba_residuals = get_ba_residuals(
+        weights_dic, p_ba_cfg, bootstrap=se_boot_iate, se_yes=iate_se_flag)
+    if ba_data is not None:
+        ba_data = replace(ba_data, residuals=ba_residuals)
+
     if gen_tv_cfg.yes:
-        d_train, x_tv_train, x_tv_pred = get_tv_data(x_tv_df, weights_dic, mcf_.var_cfg,
-                                                     zero_tol=zero_tol,
-                                                     x_tv_pred_np=x_tv_pred_np,
-                                                     score_names=gen_tv_cfg.score_names,
-                                                     )
+        if (cuda and cuda_session is not None and x_tv_pred_np is not None
+                and all(device in cuda_session.donors for device in devices)):
+            # Training covariates were transformed and transferred with this fold's first chunk.
+            d_train, x_tv_train, x_tv_pred = weights_dic['d_dat'], None, x_tv_pred_np
+        else:
+            d_train, x_tv_train, x_tv_pred = get_tv_data(
+                x_tv_df, weights_dic, mcf_.var_cfg, zero_tol=zero_tol,
+                x_tv_pred_np=x_tv_pred_np, score_names=gen_tv_cfg.score_names)
         gen_tv_data = GenTvData(d_train=d_train, x_tv_train=x_tv_train, x_tv_pred=x_tv_pred,)
     else:
         gen_tv_data = None
     tv_scores_train_np = tv_scores_pred_np = None  # Prepared global version scores
 
-    n_x = weights[0].shape[0] if int_cfg.weight_as_sparse else len(weights)
     n_y, no_of_out = len(y_dat), len(var_cfg.y_name)
     if gen_cfg.d_type == 'continuous':
         no_of_treat = ct_cfg.grid_w
@@ -137,49 +209,39 @@ def iate_est_mp(mcf_: 'ModifiedCausalForest',
         no_of_treat, d_values = gen_cfg.no_of_treat, gen_cfg.d_values
         no_of_treat_dr, d_values_dr = no_of_treat, d_values
 
-    pot_y = np.empty((n_x, no_of_treat_dr, no_of_out))
-    nonzero = np.zeros(no_of_treat_dr)
-    share_largest_q = np.zeros((no_of_treat_dr, 3))
-    sum_larger = np.zeros((no_of_treat_dr, len(p_cfg.q_w)))
-
-    if gen_tv_cfg.yes:
-        # Add additional treatments
-        treat_main = gen_tv_cfg.no_of_treat_per_main
-        pot_y = np.repeat(pot_y, repeats=treat_main, axis=1)
-        nonzero = np.repeat(nonzero, repeats=treat_main, axis=0)
-        sum_larger = np.repeat(sum_larger, repeats=treat_main, axis=0)
-        share_largest_q = np.repeat(share_largest_q, repeats=treat_main, axis=0)
+    n_levels = gen_tv_cfg.no_of_treat_all if gen_tv_cfg.yes else no_of_treat_dr
+    pot_y = np.empty((n_x, n_levels, no_of_out))
+    weight_diagnostics = gen_cfg.with_output and weight_diagnostics
+    totals: WeightTotals = ()
+    if weight_diagnostics:
+        thresholds = (n_levels, len(p_cfg.q_w))
+        totals = (*[np.zeros(n_levels) for _ in range(6)], np.zeros((n_levels, 3)),
+                  np.zeros(thresholds), np.zeros(thresholds), np.zeros(n_levels))
 
     pot_y_m_ate = np.empty_like(pot_y) if iate_m_ate_flag else None
     pot_y_var = np.empty_like(pot_y) if iate_se_flag else None
     pot_y_m_ate_var = np.empty_like(pot_y) if (iate_se_flag and iate_m_ate_flag
                                                ) else None
-    equal_0, mean_nonzero = np.zeros_like(nonzero), np.zeros_like(nonzero)
-    std_nonzero, gini_all = np.zeros_like(nonzero), np.zeros_like(nonzero)
-    gini_nonzero = np.zeros_like(nonzero)
-    share_censored = np.zeros_like(nonzero)
-    obs_larger = np.zeros_like(sum_larger)
+    continuous = gen_cfg.d_type == 'continuous'
+    joint_variance = gen_tv_cfg.yes or cluster_contrasts
+    pot_y_var = mcf_vi.wrap(pot_y_var, joint_variance, adjacent=continuous)
+    pot_y_m_ate_var = mcf_vi.wrap(pot_y_m_ate_var, joint_variance, adjacent=continuous)
+    if joint_variance:
+        if pot_y_var is not None:
+            pot_y_var.marginal.fill(0)
+        if pot_y_m_ate_var is not None:
+            pot_y_m_ate_var.marginal.fill(0)
 
     if w_ate is not None:
         w_ate = w_ate[0, :, :]
     if not p_cfg.iate_m_ate:
         w_ate = None
-    l1_to_9 = [None for _ in range(n_x)]
     if gen_cfg.mp_automatic:
         maxworkers = mcf_sys.find_no_of_workers(gen_cfg.mp_parallel, gen_cfg.sys_share,
                                                 zero_tol=int_cfg.zero_tol,
                                                 )
     else:
         maxworkers = gen_cfg.mp_parallel
-
-    cuda = int_cfg.cuda and maxworkers < 16 and not mcf_.low_mem_cfg.yes
-    # else usually multiple CPUs are faster than single GPU
-
-    if p_ba_cfg.yes and cuda:
-        print('WARNING: Bias adjustment not yet fully implemented on Cuda. '
-              'Non-cuda version of mcf for IATEs is used instead.'
-              )
-        cuda = False
 
     if gen_tv_cfg.yes:
         score_type = gen_tv_cfg.score_type or ()
@@ -238,7 +300,7 @@ def iate_est_mp(mcf_: 'ModifiedCausalForest',
                                         scores_pred=tv_scores_pred_np,
                                         )
     if gen_cfg.mp_parallel < 1.5 or cuda:
-        #  Pytorch does not work well with ray. Need to set max_workers to 1.
+        # The CUDA path runs one host thread per GPU inside this process.
         maxworkers = 1
 
     if maxworkers > 1 and int_cfg.mp_use_old_ray:
@@ -257,10 +319,10 @@ def iate_est_mp(mcf_: 'ModifiedCausalForest',
             if not ray_is_running:
                 maxworkers = 1
 
-    print_runtime_info(gen_cfg, int_cfg, maxworkers, txt_method='IATE 1/2')
-
-    if gen_cfg.with_output and gen_cfg.verbose:
-        print('Number of parallel processes (IATE): ', maxworkers)
+    if not cuda:
+        print_runtime_info(gen_cfg, int_cfg, maxworkers, txt_method='IATE 1/2')
+        if gen_cfg.with_output and gen_cfg.verbose:
+            print('Number of parallel processes (IATE): ', maxworkers)
     if int_cfg.weight_as_sparse:
         iterator = len(weights)   # Number of treatments
     kw_args = {'no_of_out': no_of_out, 'n_y': n_y, 'ct_cfg': ct_cfg, 'int_cfg': int_cfg,
@@ -268,72 +330,21 @@ def iate_est_mp(mcf_: 'ModifiedCausalForest',
                'se_boot_iate': se_boot_iate, 'iate_m_ate_flag': iate_m_ate_flag,
                'gen_tv_cfg': gen_tv_cfg, 
                }
+    if gen_cfg.with_output and not weight_diagnostics:
+        worker_cfg = copy(gen_cfg)
+        worker_cfg.with_output = False
+        kw_args['gen_cfg'] = worker_cfg
+
     if maxworkers == 1:
         if cuda:
-            if gen_cfg.with_output and gen_cfg.verbose:
-                print('Computing IATEs with Cuda')
-            if gen_tv_cfg.yes:
-                d_tv_train = gen_tv_data.d_train
-                x_tv_train = gen_tv_data.x_tv_train
-            else:
-                d_tv_train = x_tv_train = None
-            # The full weight matrix may not fit into GPU memory, batch it.
-            # Up to share_weights of free GPU memory for weight matrix
-            share_weights = 0.33
-            batch_max_size = mcf_iate_cuda.max_batch_size(n_x, weights, share_weights,
-                                                          int_cfg.weight_as_sparse, gen_cfg
-                                                          )
-            batch_idx_tuple = mcf_cuda.split_into_batches(n_x, batch_max_size)
-
-            batch_iter = enumerate(batch_idx_tuple)
-            if use_tqdm and len(batch_idx_tuple) > 1:
-                batch_iter = enumerate(tqdm(batch_idx_tuple, total=len(batch_idx_tuple),
-                                            desc='IATE 1/2', leave=False, dynamic_ncols=True,
-                                            )
-                                       )
-            for batch_no, idx_ba in batch_iter:
-                if ((not use_tqdm) and gen_cfg.with_output and gen_cfg.verbose
-                        and (len(batch_idx_tuple) > 1)
-                        ):
-                    print('Batch: ', batch_no)
-                if int_cfg.weight_as_sparse:
-                    weights_ba = [weights[t_idx][idx_ba, :] for t_idx in range(iterator)]
-                else:
-                    weights_ba = weights[idx_ba[0]:idx_ba[-1]+1]
-
-                x_tv_pred_ba = (x_tv_pred[idx_ba, :]
-                                if gen_tv_cfg.yes and x_tv_pred is not None else None
-                                )
-                tv_scores_pred_ba = ([None if arr is None else arr[idx_ba, :]
-                                      for arr in tv_scores_pred_np]
-                                     if tv_scores_pred_np is not None else None
-                                     )
-                (pot_y_ba, pot_y_var_ba, pot_y_m_ate_ba, pot_y_m_ate_var_ba, l1_to_9_ba,
-                 share_censored_ba
-                 ) = mcf_iate_cuda.iate_cuda(weights_ba,
-                                             cl_dat_np=cl_dat, no_of_cluster=no_of_cluster,
-                                             w_dat_np=w_dat, w_ate_np=w_ate, y_dat_np=y_dat,
-                                             **kw_args,
-                                             # ba_data, p_ba_cfg,bias adjustment not yet implemented
-                                             d_tv_train_np=d_tv_train,
-                                             x_tv_train_np=x_tv_train,
-                                             x_tv_pred_np=x_tv_pred_ba,
-                                             tv_scores_train_np=tv_scores_train_np,
-                                             tv_scores_pred_np=tv_scores_pred_ba,
-                                             n_x=len(idx_ba),
-                                             no_of_treat_dr=no_of_treat_dr,
-                                             iv=iv,
-                                             )
-                pot_y[idx_ba, :] = pot_y_ba
-                if pot_y_var is not None:
-                    pot_y_var[idx_ba, :] = pot_y_var_ba
-                if iate_m_ate_flag:
-                    pot_y_m_ate[idx_ba] = pot_y_m_ate_ba
-                    if pot_y_m_ate_var is not None:
-                        pot_y_m_ate_var[idx_ba] = pot_y_m_ate_var_ba
-                l1_to_9[idx_ba[0]:idx_ba[-1]+1] = l1_to_9_ba
-                share_censored += share_censored_ba * len(idx_ba)
-            share_censored /= n_x
+            session = IateCudaSession(devices) if cuda_session is None else cuda_session
+            totals = _iate_cuda_predictions(
+                session, devices, weights, y_dat, (pot_y, pot_y_var, pot_y_m_ate, pot_y_m_ate_var),
+                mcf_=mcf_, worker_args=kw_args, w_dat=w_dat, w_ate=w_ate, cl_dat=cl_dat,
+                no_of_cluster=no_of_cluster, gen_tv_data=gen_tv_data, ba_data=ba_data,
+                ba_residuals=ba_residuals, tv_scores_train=tv_scores_train_np,
+                tv_scores_pred=tv_scores_pred_np, no_of_treat_dr=no_of_treat_dr, iv=iv,
+                print_progress=progress, totals=totals)
         else:
 
             iterator_idx = range(n_x)
@@ -353,11 +364,9 @@ def iate_est_mp(mcf_: 'ModifiedCausalForest',
                                               ba_data=ba_data, p_ba_cfg=p_ba_cfg,
                                               gen_tv_data=gen_tv_data, iv=iv,
                                               )
-                (pot_y, pot_y_var, pot_y_m_ate, pot_y_m_ate_var, l1_to_9, share_censored
-                 ) = assign_ret_all_i(pot_y, pot_y_var, pot_y_m_ate, pot_y_m_ate_var,
-                                      l1_to_9=l1_to_9, share_censored=share_censored,
-                                      ret_all_i=ret_all_i, n_x=n_x, idx=idx,
-                                      )
+                assign_ret_all_i(pot_y, pot_y_var, pot_y_m_ate, pot_y_m_ate_var, ret_all_i[:5])
+                if weight_diagnostics:
+                    totals = add_weight_totals(totals, (*ret_all_i[5][:9], ret_all_i[6]))
                 mcf_gp.progress_clean_memory(output=output_clean, current_idx=idx+1, total=n_x)
     else:
         rows_per_split = 1e9    # Just a large number; feature is not used
@@ -412,13 +421,11 @@ def iate_est_mp(mcf_: 'ModifiedCausalForest',
                 while len(still_running) > 0:
                     finished, still_running = ray.wait(still_running, num_returns=1)
                     finished_res = ray.get(finished)
-                    for ret_all_i_list in finished_res:
+                    for ret_all_i_list, batch_totals in finished_res:
                         for ret_all_i in ret_all_i_list:
-                            (pot_y, pot_y_var, pot_y_m_ate, pot_y_m_ate_var, l1_to_9, share_censored
-                             ) = assign_ret_all_i(pot_y, pot_y_var, pot_y_m_ate, pot_y_m_ate_var,
-                                                  l1_to_9=l1_to_9, share_censored=share_censored,
-                                                  ret_all_i=ret_all_i, n_x=n_x,
-                                                  )
+                            assign_ret_all_i(pot_y, pot_y_var, pot_y_m_ate, pot_y_m_ate_var,
+                                             ret_all_i)
+                        totals = add_weight_totals(totals, batch_totals)
                         jdx += 1
                         if pbar is not None:
                             pbar.update(1)
@@ -487,20 +494,13 @@ def iate_est_mp(mcf_: 'ModifiedCausalForest',
                         if use_tqdm else None
                         )
                 try:
-                    for ret_all_i_list in map_task_batches(executor=executor, tasks=tasks,
-                                                           int_cfg=int_cfg, maxworkers=maxworkers,
-                                                           min_worker_waves = (
-                                                               4 if int_cfg.mp_backend == 'joblib'
-                                                               else 1
-                                                               ),
-                                                           ):
+                    for ret_all_i_list, batch_totals in map_task_batches(
+                            executor=executor, tasks=tasks, int_cfg=int_cfg, maxworkers=maxworkers,
+                            min_worker_waves=4 if int_cfg.mp_backend == 'joblib' else 1):
                         for ret_all_i in ret_all_i_list:
-                            (pot_y, pot_y_var, pot_y_m_ate, pot_y_m_ate_var, l1_to_9,
-                             share_censored,) = assign_ret_all_i(pot_y, pot_y_var, pot_y_m_ate,
-                                                                 pot_y_m_ate_var, l1_to_9=l1_to_9,
-                                                                 share_censored=share_censored,
-                                                                 ret_all_i=ret_all_i, n_x=n_x,
-                                                                 )
+                            assign_ret_all_i(pot_y, pot_y_var, pot_y_m_ate, pot_y_m_ate_var,
+                                             ret_all_i)
+                        totals = add_weight_totals(totals, batch_totals)
                         jdx += 1
                         if pbar is not None:
                             pbar.update(1)
@@ -510,17 +510,9 @@ def iate_est_mp(mcf_: 'ModifiedCausalForest',
                 finally:
                     if pbar is not None:
                         pbar.close()
-    for idx in range(n_x):
-        nonzero += l1_to_9[idx][0]
-        equal_0 += l1_to_9[idx][1]
-        mean_nonzero += l1_to_9[idx][2]
-        std_nonzero += l1_to_9[idx][3]
-        gini_all += l1_to_9[idx][4]
-        gini_nonzero += l1_to_9[idx][5]
-        share_largest_q += l1_to_9[idx][6]
-        sum_larger += l1_to_9[idx][7]
-        obs_larger += l1_to_9[idx][8]
-    if gen_cfg.with_output:
+    if weight_diagnostics:
+        (nonzero, equal_0, mean_nonzero, std_nonzero, gini_all, gini_nonzero,
+         share_largest_q, sum_larger, obs_larger, share_censored) = totals
         txt = '\n' + '=' * 100
         txt += ('\nAnalysis of weights (normalised to add to 1) of IATE'
                 '(stats are averaged over all effects)')
@@ -530,7 +522,8 @@ def iate_est_mp(mcf_: 'ModifiedCausalForest',
                                       gini_nonzero=gini_nonzero / n_x,
                                       share_largest_q=share_largest_q / n_x,
                                       sum_larger=sum_larger / n_x, obs_larger=obs_larger / n_x,
-                                      gen_cfg=gen_cfg, p_cfg=p_cfg, share_censored=share_censored,
+                                      gen_cfg=gen_cfg, p_cfg=p_cfg,
+                                      share_censored=share_censored / max(n_x, 1),
                                       continuous=gen_cfg.d_type == 'continuous',
                                       d_values_cont=d_values_dr,
                                       )
@@ -538,6 +531,143 @@ def iate_est_mp(mcf_: 'ModifiedCausalForest',
         txt = ''
 
     return pot_y, pot_y_var, pot_y_m_ate, pot_y_m_ate_var, txt
+
+
+def _iate_cuda_predictions(session: IateCudaSession, devices: tuple['TorchDevice', ...],
+                           weights: list[Any], y_dat: NDArray[Any], outputs: IateBuffers, *,
+                           mcf_: 'ModifiedCausalForest', worker_args: dict[str, Any],
+                           w_dat: ArrayLike, w_ate: ArrayLike, cl_dat: ArrayLike,
+                           no_of_cluster: int | None, gen_tv_data: GenTvData | None,
+                           ba_data: mcf_ba.BaData | None, ba_residuals: ArrayLike,
+                           tv_scores_train: list[ArrayLike] | None,
+                           tv_scores_pred: list[ArrayLike] | None,
+                           no_of_treat_dr: int, iv: bool, print_progress: bool,
+                           totals: WeightTotals) -> WeightTotals:
+    """Compute disjoint prediction rows on each GPU, using every donor on each device."""
+    gen_cfg, int_cfg, p_cfg = mcf_.gen_cfg, mcf_.int_cfg, mcf_.p_cfg
+    tv_cfg, ba_cfg = mcf_.gen_tv_cfg, mcf_.p_ba_cfg
+    pot_y, pot_y_var, pot_y_m_ate, pot_y_m_ate_var = outputs
+    n_x, n_levels, no_of_out = pot_y.shape
+    if gen_cfg.with_output and gen_cfg.verbose:
+        device_names = ', '.join(map(str, devices))
+        message = f'Computing IATEs on {len(devices)} CUDA device(s): {device_names}.'
+        if gen_cfg.d_type == 'continuous':
+            message += ' Continuous-treatment CUDA estimation is experimental.'
+        mcf_ps.print_mcf(gen_cfg, message, summary=True)
+
+    if any(device not in session.donors for device in devices):
+        # Preserve within-column differences. IV weights retain their original outcome mass.
+        origins = [mcf_gp.compact_origin(column) for column in y_dat.T]
+        session.precision = 64 if iv and any(origins) else 32
+        if not iv and any(origins):
+            centered = np.empty(y_dat.shape, dtype=np.float32, order='F')
+            for col, origin in enumerate(origins):
+                values = y_dat[:, col]
+                centered[:, col] = mcf_gp.offset_column(values, origin) if origin else values
+            y_dat = centered
+            session.outcome_origins = np.asarray(origins, dtype=np.float64)
+    precision, outcome_origins = session.precision, session.outcome_origins
+    x_tv_pred = gen_tv_data.x_tv_pred if tv_cfg.yes else None
+    feature_bytes = 4 * (x_tv_pred.shape[1] if x_tv_pred is not None else 0)
+    if tv_scores_pred is not None:
+        feature_bytes += 4 * sum(s.shape[1] for s in tv_scores_pred if s is not None)
+    ba_columns = 0
+    if ba_cfg.yes:
+        mcf_iate_cuda.check_ba_cuda_configuration(gen_cfg, p_cfg, tv_cfg)
+        ba_columns = 1 + sum(block.shape[1] for block in (ba_data.x_ba_train,
+                             ba_data.prog_sc_train, ba_data.prop_sc_train) if block is not None)
+    # Static donor arrays are resident before sizing each card's remaining workspace.
+    scratch_bytes = 0
+    if pot_y_m_ate is not None or (pot_y_var is not None and int_cfg.keep_w0):
+        scratch_bytes = 64 * len(y_dat)
+    if ba_residuals is not None:
+        scratch_bytes += 24 * len(y_dat)
+    scalar_bytes = precision // 8
+    level_bytes = 8 if outcome_origins is not None else scalar_bytes
+    output_bytes = n_levels * level_bytes
+    if pot_y_var is not None:
+        contrast_count = 0
+        if gen_cfg.d_type == 'continuous':
+            contrast_count = no_of_treat_dr - 1
+        elif tv_cfg.yes:
+            contrast_count = sum(k * (k - 1) // 2 for k in tv_cfg.no_of_treat_per_main)
+        output_bytes += scalar_bytes * (n_levels + contrast_count)
+    output_bytes *= no_of_out * (1 + (pot_y_m_ate is not None))
+    preserve_dtype = ba_cfg.yes or precision == 64
+    output_lock = Lock()
+
+    def estimate_rows(index: int, device: 'TorchDevice') -> WeightTotals:
+        """Keep donor tensors resident while each assigned prediction batch is processed."""
+        rows = slice(index * n_x // len(devices), (index + 1) * n_x // len(devices))
+        donors = session.donors.get(device)
+        if donors is None:
+            donors = mcf_iate_cuda.prepare_iate_donors(
+                y_dat, device=device, precision=precision, cl_dat_np=cl_dat, w_dat_np=w_dat,
+                w_ate_np=w_ate if pot_y_m_ate is not None else None,
+                outcome_origins_np=outcome_origins, ba_residuals_np=ba_residuals,
+                d_tv_train_np=gen_tv_data.d_train if tv_cfg.yes else None,
+                x_tv_train_np=gen_tv_data.x_tv_train if tv_cfg.yes else None,
+                tv_sub_treat_np=tv_cfg.d_dict['sub_treat'] if tv_cfg.yes else None,
+                tv_d_all_values_np=tv_cfg.d_all_values if tv_cfg.yes else None,
+                tv_scores_train_np=tv_scores_train)
+            if ba_cfg.yes:
+                session.ba_training[device] = mcf_ba_cuda.prepare_ba_training_cuda(
+                    ba_data, y_dat[:, 0], device=device, zero_tol=int_cfg.zero_tol)
+            session.donors[device] = donors
+        load_ba_targets = None
+        target_bytes = feature_bytes
+        if ba_cfg.yes:
+            load_ba_targets, target_bytes = mcf_ba_cuda.prepare_ba_batches_cuda(
+                ba_data, y_dat[:, 0], device=device, zero_tol=int_cfg.zero_tol,
+                prepared=session.ba_training[device])
+        storage = mcf_iate_cuda._weight_storage(
+            weights, n_x, weight_as_sparse=int_cfg.weight_as_sparse,
+            preserve_dtype=preserve_dtype, rows=rows)
+        batch_size = mcf_iate_cuda.max_batch_size(
+            rows.stop - rows.start, weights, 0.33, int_cfg.weight_as_sparse, gen_cfg,
+            device=device,
+            contrast_bytes_per_row=output_bytes, feature_bytes_per_row=target_bytes,
+            scratch_bytes=scratch_bytes, preserve_weight_dtype=preserve_dtype,
+            ba_columns=ba_columns, weight_storage=storage, show_memory=len(devices) == 1)
+
+        diagnostics: WeightTotals = ()
+        for start in range(rows.start, rows.stop, batch_size):
+            batch = slice(start, min(start + batch_size, rows.stop))
+            size = batch.stop - start
+            if size == n_x:
+                batch_weights = weights
+            elif int_cfg.weight_as_sparse:
+                batch_weights = [weight[batch, :] for weight in weights]
+            else:
+                batch_weights = weights[batch]
+            batch_scores = ([score[batch] if score is not None else None
+                             for score in tv_scores_pred] if tv_scores_pred is not None
+                            else None)
+            values, var, differences, diff_var, stats, censored = mcf_iate_cuda.iate_cuda(
+                batch_weights, donors=donors, device=device, precision=precision,
+                no_of_cluster=no_of_cluster, p_ba_cfg=ba_cfg, **worker_args,
+                ba_data=load_ba_targets(batch) if load_ba_targets is not None else None,
+                x_tv_pred_np=x_tv_pred[batch] if x_tv_pred is not None else None,
+                tv_scores_pred_np=batch_scores, n_x=size, no_of_treat_dr=no_of_treat_dr,
+                iv=iv, print_progress=print_progress and len(devices) == 1)
+            pot_y[batch] = values
+            if pot_y_m_ate is not None:
+                pot_y_m_ate[batch] = differences
+            if pot_y_var is not None:
+                # Packed contrast arrays can be created on first assignment by any worker.
+                with output_lock:
+                    mcf_vi.assign(pot_y_var, batch, var)
+                    if pot_y_m_ate_var is not None:
+                        mcf_vi.assign(pot_y_m_ate_var, batch, diff_var)
+            for batch_stats in stats:
+                diagnostics = add_weight_totals(diagnostics, (*batch_stats, censored * size))
+            del batch_weights, values, var, differences, diff_var
+        return diagnostics
+
+    # Device results follow row order, independent of worker completion.
+    for diagnostics in mcf_cuda.run_on_devices(devices, estimate_rows, executor=session.executor):
+        totals = add_weight_totals(totals, diagnostics)
+    return totals
 
 
 def iate_func1_many_obs_backend(*, obs_idx: Any,
@@ -673,11 +803,11 @@ def iate_effects_print(mcf_: 'ModifiedCausalForest',
         for idx in iterator_idx:
             match (se, m_ate):
                 case (True, True):
-                    y_pot_v = y_pot_var[idx]
+                    y_pot_v = mcf_vi.take(y_pot_var, idx)
                     y_pot_m = y_pot_m_ate[idx]
-                    y_pot_m_v = y_pot_m_ate_var[idx]
+                    y_pot_m_v = mcf_vi.take(y_pot_m_ate_var, idx)
                 case (True, False):
-                    y_pot_v = y_pot_var[idx]
+                    y_pot_v = mcf_vi.take(y_pot_var, idx)
                     y_pot_m = None
                     y_pot_m_v = None
                 case (False, True):
@@ -730,9 +860,10 @@ def iate_effects_print(mcf_: 'ModifiedCausalForest',
                         ray_iate_func2_for_mp_single.remote(idx,
                                                             **kw_args,
                                                             pot_y_i=y_pot[idx],
-                                                            pot_y_var_i=y_pot_var[idx],
+                                                            pot_y_var_i=mcf_vi.take(y_pot_var, idx),
                                                             pot_y_m_ate_i=y_pot_m_ate[idx],
-                                                            pot_y_m_ate_var_i=y_pot_m_ate_var[idx],
+                                                            pot_y_m_ate_var_i=(
+                                                                mcf_vi.take(y_pot_m_ate_var, idx)),
                                                             iate_se_flag=True, iate_m_ate_flag=True,
                                                             d_sub_values=d_sub_values,
                                                             )
@@ -743,10 +874,11 @@ def iate_effects_print(mcf_: 'ModifiedCausalForest',
                         ray_iate_func2_for_mp_mult.remote(idx_ch,
                                                           **kw_args,
                                                           pot_y_chunk=y_pot[idx_ch],
-                                                          pot_y_var_chunk=y_pot_var[idx_ch],
+                                                          pot_y_var_chunk=(
+                                                              mcf_vi.take(y_pot_var, idx_ch)),
                                                           pot_y_m_ate_chunk=y_pot_m_ate[idx_ch],
                                                           pot_y_m_ate_var_chunk
-                                                              =y_pot_m_ate_var[idx_ch],
+                                                              =mcf_vi.take(y_pot_m_ate_var, idx_ch),
                                                           iate_se_flag=True, iate_m_ate_flag=True,
                                                           d_sub_values=d_sub_values,
                                                           )
@@ -758,7 +890,7 @@ def iate_effects_print(mcf_: 'ModifiedCausalForest',
                         ray_iate_func2_for_mp_single.remote(idx,
                                                             **kw_args,
                                                             pot_y_i=y_pot[idx],
-                                                            pot_y_var_i=y_pot_var[idx],
+                                                            pot_y_var_i=mcf_vi.take(y_pot_var, idx),
                                                             pot_y_m_ate_i=None,
                                                             pot_y_m_ate_var_i=None,
                                                             iate_se_flag=True,
@@ -772,7 +904,8 @@ def iate_effects_print(mcf_: 'ModifiedCausalForest',
                         ray_iate_func2_for_mp_mult.remote(idx_ch,
                                                           **kw_args,
                                                           pot_y_chunk=y_pot[idx_ch],
-                                                          pot_y_var_chunk=y_pot_var[idx_ch],
+                                                          pot_y_var_chunk=(
+                                                              mcf_vi.take(y_pot_var, idx_ch)),
                                                           pot_y_m_ate_chunk=None,
                                                           pot_y_m_ate_var_chunk=None,
                                                           iate_se_flag=True, iate_m_ate_flag=False,
@@ -911,11 +1044,12 @@ def iate_effects_print(mcf_: 'ModifiedCausalForest',
                                       kwargs={'idx': idx,
                                               'kw_args': kw_args,
                                               'pot_y_i': y_pot[idx],
-                                              'pot_y_var_i': (y_pot_var[idx] if iate_se_flag
-                                                             else None),
+                                              'pot_y_var_i': (mcf_vi.take(y_pot_var, idx)
+                                                             if iate_se_flag else None),
                                               'pot_y_m_ate_i': (y_pot_m_ate[idx] if iate_m_ate_flag
                                                                 else None),
-                                              'pot_y_m_ate_var_i': (y_pot_m_ate_var[idx]
+                                              'pot_y_m_ate_var_i': (
+                                                  mcf_vi.take(y_pot_m_ate_var, idx)
                                                   if iate_se_flag and iate_m_ate_flag else None),
                                               'iate_se_flag': iate_se_flag,
                                               'iate_m_ate_flag': iate_m_ate_flag,
@@ -960,11 +1094,13 @@ def iate_effects_print(mcf_: 'ModifiedCausalForest',
                                       kwargs={'idx_chunk': idx_ch,
                                               'kw_args': kw_args,
                                               'pot_y_chunk': y_pot[idx_ch],
-                                              'pot_y_var_chunk': (y_pot_var[idx_ch] if iate_se_flag
-                                                                  else None),
+                                              'pot_y_var_chunk': (
+                                                  mcf_vi.take(y_pot_var, idx_ch)
+                                                  if iate_se_flag else None),
                                               'pot_y_m_ate_chunk': (y_pot_m_ate[idx_ch]
                                                                     if iate_m_ate_flag else None),
-                                              'pot_y_m_ate_var_chunk': (y_pot_m_ate_var[idx_ch]
+                                              'pot_y_m_ate_var_chunk': (
+                                                  mcf_vi.take(y_pot_m_ate_var, idx_ch)
                                                                         if iate_se_flag
                                                                         and iate_m_ate_flag
                                                                         else None),
@@ -1017,8 +1153,12 @@ def iate_effects_print(mcf_: 'ModifiedCausalForest',
                             pbar.close()
     if gen_cfg.with_output:
         report_tables = [] if report is not None else None
+        display_pairs = effect_list
+        if gen_tv_cfg.yes:
+            labels = mcf_ps.treatment_label_map(mcf_)
+            display_pairs = [[labels[str(left)], labels[str(right)]] for left, right in effect_list]
         txt_iate_long, txt_iate = mcf_ps.print_iate(iate, iate_se,
-                                                  iate_p=iate_p, effect_list=effect_list,
+                                                  iate_p=iate_p, effect_list=display_pairs,
                                                   gen_cfg=gen_cfg, p_cfg=p_cfg,
                                                   var_cfg=var_cfg, extra_title=extra_title,
                                                   gen_tv_cfg_yes=gen_tv_cfg.yes,
@@ -1060,9 +1200,17 @@ def iate_effects_print(mcf_: 'ModifiedCausalForest',
             y_tree_name = var_cfg.y_tree_name[0]
         else:
             y_tree_name = var_cfg.y_tree_name
-        y_pred_x_np = mcf_gp.to_numpy_big_data(y_pred_x_df, int_cfg.obs_bigdata)
+        y_pred_x_np = mcf_gp.to_numpy_big_data(y_pred_x_df, int_cfg.obs_bigdata,
+                                               preserve_outcome_levels=True)
     else:
         name_pot_unlc = y_tree_name = name_y_pot_unlc = y_pred_x_np = None
+
+    reference_codes = np.asarray(effect_list)[:, 1]
+    if gen_tv_cfg.yes:
+        relative_to_first = reference_codes == d_values_pot[0]
+    else:
+        relative_to_first = np.isclose(reference_codes, d_values_dr[0],
+                                       atol=zero_tol, rtol=zero_tol)
 
     for o_idx, o_name in enumerate(var_cfg.y_name):
         for t_idx, t_name in enumerate(d_values_pot):
@@ -1075,11 +1223,11 @@ def iate_effects_print(mcf_: 'ModifiedCausalForest',
 
                 jdx_unlc += 1
             if p_cfg.iate_se:
-                y_pot_se_np[:, jdx] = np.sqrt(y_pot_var[:, t_idx, o_idx])
+                y_pot_se_np[:, jdx] = np.sqrt(mcf_vi.take(y_pot_var, (slice(None), t_idx, o_idx)))
             jdx += 1
         for t2_idx, t2_name in enumerate(effect_list):
             name_eff += [o_name + str(t2_name[0]) + 'vs' + str(t2_name[1])]
-            if np.isclose(t2_name[1], d_values_dr[0], atol=zero_tol, rtol=zero_tol):
+            if relative_to_first[t2_idx]:
                 # Usually, control
                 name_eff0 += [o_name + str(t2_name[0]) + 'vs' + str(t2_name[1])]
             iate_np[:, j2dx] = iate[:, o_idx, t2_idx, 0]
@@ -1175,9 +1323,9 @@ def iate_effects_print(mcf_: 'ModifiedCausalForest',
 def iate_func2_single_backend(*, idx: int,
                               kw_args: dict[str, Any],
                               pot_y_i: Any,
-                              pot_y_var_i: Any,
+                              pot_y_var_i: mcf_vi.Variance,
                               pot_y_m_ate_i: Any,
-                              pot_y_m_ate_var_i: Any,
+                              pot_y_m_ate_var_i: mcf_vi.Variance,
                               iate_se_flag: bool,
                               iate_m_ate_flag: bool,
                               d_sub_values: Any,
@@ -1197,9 +1345,9 @@ def iate_func2_mult_backend(*,
                             idx_chunk: Any,
                             kw_args: dict[str, Any],
                             pot_y_chunk: Any,
-                            pot_y_var_chunk: Any,
+                            pot_y_var_chunk: mcf_vi.Variance,
                             pot_y_m_ate_chunk: Any,
-                            pot_y_m_ate_var_chunk: Any,
+                            pot_y_m_ate_var_chunk: mcf_vi.Variance,
                             iate_se_flag: bool,
                             iate_m_ate_flag: bool,
                             d_sub_values: Any,
@@ -1215,10 +1363,34 @@ def iate_func2_mult_backend(*,
                                   )
 
 
+def diagnostic_weights(indices: NDArray[np.integer],
+                       weights: NDArray[Any], *,
+                       clusters: NDArray[Any] | None = None,
+                       zero_tol: float = 1e-10,
+                       sum_tol: float = 1e-8,
+                       ) -> NDArray[np.float64]:
+    """Retain stored donor or cluster coefficients in the order of the full row."""
+    weights = np.asarray(weights, dtype=np.float64).reshape(-1)
+    if np.any(indices[1:] <= indices[:-1]):
+        order = np.argsort(indices, kind='stable')
+        indices = indices[order]
+        # Match the dense assignment, which keeps the last value for a repeated donor.
+        keep = np.r_[indices[:-1] != indices[1:], True]
+        indices, weights = indices[keep], weights[order[keep]]
+    if clusters is not None:
+        use = np.abs(weights) > zero_tol
+        _, codes = np.unique(clusters[indices[use]], return_inverse=True)
+        weights = np.bincount(codes.ravel(), weights=weights[use]).astype(np.float64, copy=False)
+        total = weights.sum()
+        if not -sum_tol < total < sum_tol:
+            weights = weights / total
+    return weights
+
+
 def iate_func1_for_mp(idx: int,
                       weights_i: list[Any], *,
-                      cl_dat: ArrayLike,
-                      no_of_cluster: int,
+                      cl_dat: 'ArrayLike | mcf_vi.ClusterIndex',
+                      no_of_cluster: int | None,
                       w_dat: ArrayLike,
                       w_ate: ArrayLike,
                       y_dat: NDArray[Any],
@@ -1233,11 +1405,8 @@ def iate_func1_for_mp(idx: int,
                       se_boot_iate: int,
                       iate_m_ate_flag: bool,
                       iv: bool = False,
-                      ) -> tuple[int,
-                                 NDArray[Any], ArrayLike, ArrayLike, ArrayLike,
-                                 tuple[NDArray[Any] | str, ...],
-                                 NDArray[Any],
-                                 ]:
+                      ) -> tuple[int, NDArray[Any], mcf_vi.Variance, NDArray[Any] | None, 
+                          mcf_vi.Variance, tuple[NDArray[Any] | str, ...], NDArray[Any]]:
     """
     Compute function to be looped over observations for Multiprocessing.
 
@@ -1267,17 +1436,6 @@ def iate_func1_for_mp(idx: int,
     pot_y_m_ate_var_i: Numpy array.
     l1_to_9: Tuple of lists.
     """
-    def get_walli(w_index: NDArray[np.integer],
-                   n_y: int,
-                   w_i: NDArray[Any],
-                   w_i_unc: NDArray[Any],
-                   ) -> tuple[NDArray[Any], NDArray[Any]]:
-        w_all_i = np.zeros(n_y)
-        w_all_i[w_index] = w_i
-        w_all_i_unc = np.zeros_like(w_all_i)
-        w_all_i_unc[w_index] = w_i_unc
-        return w_all_i, w_all_i_unc
-
     def get_weights_idx(weights_i: list[Any],
                          t_idx: int,
                          weight_as_sparse: bool,
@@ -1320,11 +1478,16 @@ def iate_func1_for_mp(idx: int,
     max_weight_share = p_cfg.max_weight_share
     gen_tv = gen_tv_cfg.yes
     p_ba = p_ba_cfg.yes
+    ba_residuals = getattr(ba_data, 'residuals', None)
 
     weight_var = mcf_est.weight_var   # This is shortcut name for a function
-    aggregate_cluster_nonzero_w = mcf_est.aggregate_cluster_nonzero_w
 
     cluster_std = p_cfg.cluster_std if iate_se_flag else False
+    cluster_contrasts = cluster_std and gen_cfg.d_type == 'discrete' and no_of_cluster < n_y
+    if cluster_contrasts:
+        clusters = mcf_vi.cluster_index(cl_dat)
+        cl_dat = clusters.codes
+        cluster_weights, cluster_uncapped = [], []
 
     def weight_var_iate(w_i: NDArray[Any],
                         w_index: NDArray[np.integer],
@@ -1357,6 +1520,8 @@ def iate_func1_for_mp(idx: int,
         est, variance, w_ret = weight_var(
             w_use, y_use, cl_use, p_cfg,
             residual_dat=r_use, se_yes=iate_se_flag, bootstrap=se_boot_iate,
+            auxiliary_residuals=ba_residuals is not None,
+            keep_point_weights=p_ba,
             keep_all=keep_w0, normalize=not iv, zero_tol=zero_tol, sum_tol=sum_tol,
             seed=123345, min_obs=5,
             )
@@ -1397,24 +1562,12 @@ def iate_func1_for_mp(idx: int,
     else:
         pot_y_var_i = pot_y_m_ate_var_i = None
 
-    tmp_diff = np.zeros(n_y)  # new: reusable scratch for w_diff (non-cluster)
+    tmp_diff = np.zeros(n_y) if iate_m_ate_flag and not continuous else None
 
-    if p_ba and p_ba_cfg.adj_method == 'w_obs' and not continuous:
-        # Computing evaluation weights requires access to all weights
-        w_iate = np.zeros((no_of_treat, n_y), dtype=np.float64)
-        for t_idx in range(no_of_treat):
-            w_i, w_index = get_weights_idx(weights_i, t_idx, weight_as_sparse)
-            if weighted:
-                w_i, _ = adjust_for_weighting(w_i, w_dat, w_index, weight_as_sparse)
-
-            if not (continuous or iv):
-                w_i = normalise_w(w_i, sum_tol)
-            w_iate[t_idx, w_index] = w_i
-        ba_data.weights_eval = mcf_ba.get_weights_eval_ba(w_iate, no_of_treat, zero_tol=zero_tol)
+    if p_ba and not continuous:
+        ba_target = mcf_ba.target_ba_data(ba_data, rows=slice(idx, idx + 1))
     share_i = np.zeros(pot_y_i.shape[0])
-    w_add = (np.zeros((pot_y_i.shape[0], no_of_cluster)) if cluster_std
-             else np.zeros((pot_y_i.shape[0], n_y))
-             )
+    rows_for_report = []
     # From here onwards, distinguish between main and subtreated
     no_of_m_treat = no_of_treat
     if gen_tv:
@@ -1423,7 +1576,15 @@ def iate_func1_for_mp(idx: int,
         no_treat_per_main = [1] * no_of_m_treat   # No treatment versions
 
     t_idx = 0    # All treatments
+    pot_y_var_i = mcf_vi.wrap(pot_y_var_i, gen_tv, adjacent=continuous)
+    pot_y_m_ate_var_i = mcf_vi.wrap(pot_y_m_ate_var_i, gen_tv, adjacent=continuous)
+    previous_level = previous_uncapped = previous_reference = None
+    if continuous and iate_se_flag:
+        dose_se = {'bootstrap': se_boot_iate, 'keep_all': int_cfg.keep_w0,
+                   'zero_tol': zero_tol, 'sum_tol': sum_tol}
     for t_m_idx in range(no_of_m_treat):
+        tv_start = t_idx
+        tv_weights, tv_unc, tv_residuals = [], [], []
 
         extra_weight_p1 = continuous and t_m_idx < no_of_m_treat-1
         w_i_t, w_index = get_weights_idx(weights_i, t_m_idx, weight_as_sparse)
@@ -1452,22 +1613,93 @@ def iate_func1_for_mp(idx: int,
             w_i = w_i * w_t
 
             if extra_weight_p1:
-                w_i_p1 = w_i_p1 * w_t
+                # Each knot represents a conditional mean with unit donor mass.
+                w_i = normalise_dose_weights(w_i)
+                w_i_p1 = normalise_dose_weights(w_i_p1 * w_t)
 
-        if not (continuous or iv):
+        if continuous:
+            # Each final dose has one set of weights shared by every outcome.
+            following = w_i_p1 if extra_weight_p1 else None
+            clusters = cl_dat[w_index_both] if cluster_std else None
+            for i, (w01, w10) in enumerate(zip(i_w01, i_w10)):
+                dose = index_full[t_m_idx, i]
+                uncapped = interpolate_dose_weights(w_i, following, w10, w01)
+                level = uncapped
+                if max_weight_share < 1:
+                    level, _, share = bound_norm_weights(
+                        uncapped, max_weight_share=max_weight_share,
+                        zero_tol=zero_tol, sum_tol=sum_tol)
+                    if i == 0:
+                        share_i[t_m_idx] = share
+
+                if gen_cfg.with_output:
+                    rows_for_report.append(diagnostic_weights(
+                        w_index_both, level, clusters=cl_dat if cluster_std else None,
+                        zero_tol=zero_tol, sum_tol=sum_tol))
+                if iate_se_flag or iate_m_ate_flag:
+                    level_row = np.zeros(n_y)
+                    level_row[w_index_both] = level
+                if iate_m_ate_flag:
+                    if max_weight_share >= 1:
+                        individual = level_row
+                    else:
+                        individual = np.zeros(n_y)
+                        individual[w_index_both] = uncapped
+                    reference = None
+                    if w_ate is not None:
+                        next_ate = w_ate[t_m_idx + 1] if extra_weight_p1 else None
+                        reference = interpolate_dose_weights(w_ate[t_m_idx], next_ate, w10, w01)
+                    difference = individual if reference is None else individual - reference
+
+                for o_idx in range(no_of_out):
+                    y_col = y_dat[:, o_idx]
+                    point, variance, _ = weight_var_iate(level, w_index_both, y_col, clusters, None)
+                    pot_y_i[dose, o_idx] = point
+                    if iate_se_flag:
+                        mcf_vi.assign(pot_y_var_i, (dose, o_idx), variance)
+                    if iate_m_ate_flag:
+                        point, variance, _ = weight_var(
+                            difference, y_col, cl_dat, p_cfg,
+                            normalize=reference is None and not iv,
+                            w_reference=reference, unit_reference=True, bootstrap=se_boot_iate,
+                            se_yes=iate_se_flag,
+                            keep_all=int_cfg.keep_w0, zero_tol=zero_tol, sum_tol=sum_tol)
+                        pot_y_m_ate_i[dose, o_idx] = point
+                        if iate_se_flag:
+                            mcf_vi.assign(pot_y_m_ate_var_i, (dose, o_idx), variance)
+
+                if iate_se_flag:
+                    if previous_level is not None:
+                        pot_y_var_i.adjacent[dose - 1] = mcf_vi.dose_variance(
+                            (level_row, previous_level), y_dat, cl_dat, p_cfg, **dose_se)
+                        if iate_m_ate_flag:
+                            rows = (individual, previous_uncapped)
+                            if reference is not None:
+                                rows += (reference, previous_reference)
+                            pot_y_m_ate_var_i.adjacent[dose - 1] = mcf_vi.dose_variance(
+                                rows, y_dat, cl_dat, p_cfg, **dose_se)
+                    previous_level = level_row
+                    if iate_m_ate_flag:
+                        previous_uncapped, previous_reference = individual, reference
+                if not extra_weight_p1:
+                    break
+            continue
+
+        if not iv:
             w_i = normalise_w(w_i, sum_tol)
 
-        if p_ba:
-            # Bias correction
+        # A joint version fit starts from the original positive forest weights.
+        if p_ba and not gen_tv:
             w_i = mcf_ba.bias_correction_wregr(w_i,
                                                y_dat[w_index, 0],
-                                               ba_data,
+                                               ba_target,
                                                int_dtype=np.float64, out_dtype=np.float32,
                                                pos_weights_only=p_ba_cfg.pos_weights_only,
                                                w_index=w_index,
                                                zero_tol=zero_tol,
                                                ridge=p_ba_cfg.ridge,
                                                cv_k=p_ba_cfg.cv_k,
+                                               treatment_index=t_m_idx,
                                                )
         # Select prediction scores in prediction-row order, not outcome-weight order.
         scores_pred_t = None
@@ -1504,12 +1736,14 @@ def iate_func1_for_mp(idx: int,
                                    allow_local_version_scores=False,
                                    scores_pred=scores_pred_t,
                                    use_train_score_cache=True,
+                                   ba_data=ba_target if p_ba else None, ba_cfg=p_ba_cfg,
                                    )
             else:
                 version_res_dat = None
             w_i_unc = w_i.copy()
 
-            if max_weight_share < 1 and not continuous and not p_ba:
+            if max_weight_share < 1:
+                # Regression weights use a threshold relative to total absolute weight.
                 denom_abs = np.sum(np.abs(w_i))
                 if denom_abs > sum_tol:
                     max_share_now = np.max(np.abs(w_i)) / denom_abs
@@ -1531,21 +1765,21 @@ def iate_func1_for_mp(idx: int,
                 else:
                     share_i[t_idx] = 0.0
 
-            if extra_weight_p1:
-                w_i_unc_p1 = np.copy(w_i_p1)
-            if cluster_std:
-                weight_index = w_index_both if extra_weight_p1 else w_index
-                w_all_i, w_all_i_unc = get_walli(
-                    weight_index, n_y, w_i, w_i_unc)
-                cl_i = cl_dat[weight_index]
+            cl_i = cl_dat[w_index] if cluster_std else None
+            if cluster_std and gen_cfg.with_output:
+                rows_for_report.append(diagnostic_weights(w_index, w_i, clusters=cl_dat))
 
-                if extra_weight_p1:
-                    w_all_i_p1, w_all_i_unc_p1 = get_walli(w_index_both, n_y, w_i_p1, w_i_unc_p1)
-                    cl_i_both = cl_dat[w_index_both]
-                else:
-                    cl_i_both = cl_i
-            else:
-                cl_i = cl_i_both = None
+            if cluster_contrasts:
+                # Donor positions differ across arms, even when their cluster IDs match.
+                row_ptr = np.array([0, len(w_index)])
+                cluster_weights.append(csr_matrix((w_i, w_index, row_ptr), shape=(1, n_y)))
+                if iate_m_ate_flag:
+                    cluster_uncapped.append(csr_matrix((w_i_unc, w_index, row_ptr), shape=(1, n_y)))
+
+            if gen_tv and iate_se_flag:
+                tv_weights.append(w_i)
+                tv_unc.append(w_i_unc)
+                tv_residuals.append(version_res_dat)
 
             for o_idx in range(no_of_out):
                 y_col = y_dat[:, o_idx]
@@ -1553,197 +1787,123 @@ def iate_func1_for_mp(idx: int,
                     vres = version_res_dat
                 else:
                     vres = version_res_dat[:, o_idx]
-                if continuous:
-                    y_dat_cont = y_col[w_index_both]
-                    for i, (w01, w10) in enumerate(zip(i_w01, i_w10)):
-                        if extra_weight_p1:
-                            w_i_cont = w10 * w_i + w01 * w_i_p1
-                            w_i_unc_cont = w10 * w_i_unc + w01 * w_i_unc_p1
-                            cl_i_cont = cl_i_both
-                        else:
-                            w_i_cont, cl_i_cont = w_i, cl_i_both
-                            w_i_unc_cont = w_i_unc
-                        w_i_cont = w_i_cont / np.sum(w_i_cont)
-                        w_i_unc_cont = w_i_unc_cont / np.sum(w_i_unc_cont)
-
-                        if max_weight_share < 1:
-                            if iv:
-                                (w_i_cont, _, share_cont
-                                 ) = bound_norm_weights_not_one(w_i_cont, max_weight_share,
-                                                                zero_tol=zero_tol, sum_tol=sum_tol,
-                                                                )
-                            else:
-                                w_i_cont, _, share_cont = bound_norm_weights(
-                                    w_i_cont,
-                                    max_weight_share=max_weight_share, zero_tol=zero_tol,
-                                    sum_tol=sum_tol, negative_weights_possible=p_ba or gen_tv,
-                                    )
-                            if i == 0:
-                                share_i[t_idx] = share_cont
-                        ret = weight_var_iate(w_i_cont, w_index_both, y_col,
-                                              cl_i_cont, vres, y_local=y_dat_cont,
-                                              )
-                        ti_idx = index_full[t_idx, i]  # pylint: disable=E1136
-                        pot_y_i[ti_idx, o_idx] = ret[0]
-                        if iate_se_flag:
-                            pot_y_var_i[ti_idx, o_idx] = ret[1]
-                        if cluster_std:
-                            w_cont = ((w10 * w_all_i + w01 * w_all_i_p1) if extra_weight_p1
-                                      else w_all_i
-                                      )
-                            if o_idx == 0:
-                                ret2 = aggregate_cluster_nonzero_w(cl_dat, w_cont,
-                                                                   y_dat=y_col, sweights=w_dat,
-                                                                   )
-                                w_add[ti_idx, :] = ret2[0].copy()
-
-                                if iate_m_ate_flag:
-                                    if w_ate is None:
-                                        w_diff = ((w10 * w_all_i_unc + w01 * w_all_i_unc_p1)
-                                                  if extra_weight_p1 else w_all_i_unc
-                                                  )
-                                    else:
-                                        if extra_weight_p1:
-                                            w_ate_cont = (
-                                                w10 * w_ate[t_idx, :] + w01 * w_ate[t_idx+1, :]
-                                                )
-                                            w_ate_cont /= np.sum(w_ate_cont)
-                                            w_diff = (w10 * w_all_i_unc + w01 * w_all_i_unc_p1
-                                                      - w_ate_cont
-                                                      )
-                                        else:
-                                            w_diff = w_all_i_unc - w_ate[t_idx, :]
-                            if iate_m_ate_flag:
-                                ret = weight_var(w_diff, y_col, cl_dat, p_cfg,
-                                                 residual_dat=None, normalize=False,
-                                                 bootstrap=se_boot_iate, se_yes=iate_se_flag,
-                                                 keep_all=keep_w0,
-                                                 zero_tol=zero_tol, sum_tol = sum_tol,
-                                                 seed=123345, min_obs=5,
-                                                 )
-                        else:
-                            if o_idx == 0:
-                                w_add[ti_idx, w_index_both] = ret[2]
-                                if iate_m_ate_flag:
-                                    # build normalized uncentered weights directly
-                                    # into scratch
-                                    tmp_diff.fill(0.0)
-                                    tmp_diff[w_index_both] = w_i_unc_cont
-                                    s_unc = tmp_diff[w_index_both].sum()
-                                    if not (1 - sum_tol) < s_unc < (1 + sum_tol):
-                                        tmp_diff[w_index_both] /= s_unc
-
-                                    if w_ate is None:
-                                        w_diff = tmp_diff
-                                    else:
-                                        if extra_weight_p1:
-                                            w_ate_cont = (w10 * w_ate[t_idx, :]
-                                                          + w01 * w_ate[t_idx+1, :]
-                                                          )
-                                            w_ate_cont /= np.sum(w_ate_cont)
-                                            w_diff = tmp_diff - w_ate_cont
-                                        else:
-                                            w_diff = tmp_diff - w_ate[t_idx, :]
-
-                            if iate_m_ate_flag:
-                                ret = weight_var(w_diff, y_col, None, p_cfg,
-                                                 residual_dat=None, normalize=False,
-                                                 bootstrap=se_boot_iate, se_yes=iate_se_flag,
-                                                 keep_all=keep_w0, zero_tol=zero_tol,
-                                                 sum_tol=sum_tol, seed=123345, min_obs=5,
-                                                 )
-                        if iate_m_ate_flag:
-                            pot_y_m_ate_i[ti_idx, o_idx] = ret[0]
-                        if iate_se_flag and iate_m_ate_flag:
-                            pot_y_m_ate_var_i[ti_idx, o_idx] = ret[1]
-                        if not extra_weight_p1:
-                            break
-                else:  # discrete treatment
-                    ret = weight_var_iate(w_i, w_index, y_col, cl_i, vres)
-                    pot_y_i[t_idx, o_idx] = ret[0]
-                    if iate_se_flag:
-                        pot_y_var_i[t_idx, o_idx] = ret[1]
-                    if cluster_std:
-                        if o_idx == 0:
-                            ret2 = aggregate_cluster_nonzero_w(cl_dat, w_all_i,
-                                                               y_dat=y_col, sweights=w_dat,
-                                                               )
-                            w_add[t_idx, :] = ret2[0].copy()
-                            if w_ate is None:
-                                w_diff = w_all_i_unc  # Dummy if no w_ate
-                            else:
-                                w_diff = w_all_i_unc - w_ate[t_idx, :]
-                        if iate_m_ate_flag:
-                            ret = weight_var(
-                                w_diff, y_col, cl_dat, p_cfg,
-                                residual_dat=None, normalize=False,
-                                bootstrap=se_boot_iate,
-                                se_yes=iate_se_flag, keep_all=keep_w0,
-                                zero_tol=zero_tol, sum_tol=sum_tol,
-                                seed=123345, min_obs=5,
-                                )
-                    else:
-                        if o_idx == 0:
-                            w_add[t_idx, w_index] = ret[2]
-                            if iate_m_ate_flag:
-                                # build normalized uncentered weights directly
-                                # into scratch
-                                tmp_diff.fill(0.0)
-                                tmp_diff[w_index] = w_i_unc
-                                s_unc = tmp_diff[w_index].sum()
-                                if not (1 - sum_tol) < s_unc < (1 + sum_tol):
-                                    tmp_diff[w_index] /= s_unc
-
-                                w_diff = tmp_diff if w_ate is None else tmp_diff - w_ate[t_idx, :]
-                        if iate_m_ate_flag:
-                            ret = weight_var(
-                                w_diff, y_col, None, p_cfg,
-                                residual_dat=None, normalize=False,
-                                bootstrap=se_boot_iate, se_yes=iate_se_flag,
-                                keep_all=keep_w0,
-                                zero_tol=zero_tol, sum_tol=sum_tol,
-                                seed=123345, min_obs=5,
-                                )
+                ba_residual = (None if ba_residuals is None
+                               else ba_residuals[:, o_idx])
+                if ba_residual is not None:
+                    vres = ba_residual[w_index]
+                ret = weight_var_iate(w_i, w_index, y_col, cl_i, vres)
+                pot_y_i[t_idx, o_idx] = ret[0]
+                if iate_se_flag:
+                    mcf_vi.assign(pot_y_var_i, (t_idx, o_idx), ret[1])
+                if cluster_std:
+                    if o_idx == 0 and iate_m_ate_flag:
+                        tmp_diff.fill(0.0)
+                        tmp_diff[w_index] = w_i_unc
+                        w_diff = tmp_diff if w_ate is None else tmp_diff - w_ate[t_idx, :]
                     if iate_m_ate_flag:
-                        pot_y_m_ate_i[t_idx, o_idx] = ret[0]
-                    if iate_m_ate_flag and iate_se_flag:
-                        pot_y_m_ate_var_i[t_idx, o_idx] = ret[1]
+                        w_ref = (None if iv or w_ate is None else
+                                 w_ate[t_idx, :])
+                        ret = weight_var(
+                            w_diff, y_col, cl_dat, p_cfg,
+                            residual_dat=ba_residual, normalize=w_ate is None and not iv,
+                            auxiliary_residuals=ba_residual is not None,
+                            keep_point_weights=p_ba,
+                            w_reference=w_ref, unit_reference=True,
+                            bootstrap=se_boot_iate,
+                            se_yes=iate_se_flag, keep_all=keep_w0,
+                            zero_tol=zero_tol, sum_tol=sum_tol,
+                            seed=123345, min_obs=5,
+                            )
+                else:
+                    if o_idx == 0:
+                        if gen_cfg.with_output:
+                            rows_for_report.append(diagnostic_weights(w_index, ret[2]))
+                        if iate_m_ate_flag:
+                            # build normalized uncentered weights directly
+                            # into scratch
+                            tmp_diff.fill(0.0)
+                            tmp_diff[w_index] = w_i_unc
+                            s_unc = tmp_diff[w_index].sum()
+                            # IV weights retain their first-stage scale in deviations.
+                            if not iv and not (1 - sum_tol) < s_unc < (1 + sum_tol):
+                                tmp_diff[w_index] /= s_unc
+
+                            w_diff = tmp_diff if w_ate is None else tmp_diff - w_ate[t_idx, :]
+                    if iate_m_ate_flag:
+                        w_ref = (None if iv or w_ate is None else
+                                 w_ate[t_idx, :])
+                        ret = weight_var(
+                            w_diff, y_col, None, p_cfg,
+                            residual_dat=ba_residual, normalize=w_ate is None and not iv,
+                            auxiliary_residuals=ba_residual is not None,
+                            keep_point_weights=p_ba,
+                            w_reference=w_ref, unit_reference=True,
+                            bootstrap=se_boot_iate, se_yes=iate_se_flag,
+                            keep_all=keep_w0,
+                            zero_tol=zero_tol, sum_tol=sum_tol,
+                            seed=123345, min_obs=5,
+                            )
+                if iate_m_ate_flag:
+                    pot_y_m_ate_i[t_idx, o_idx] = ret[0]
+                if iate_m_ate_flag and iate_se_flag:
+                    mcf_vi.assign(pot_y_m_ate_var_i, (t_idx, o_idx), ret[1])
             t_idx += 1
 
-    l1_to_9 = mcf_est.analyse_weights(w_add, None, gen_cfg, p_cfg,
-                                      gen_tv_total_treat=
-                                          gen_tv_cfg.no_of_treat_all if gen_tv else None,
-                                      ate=False, continuous=continuous,
-                                      no_of_treat_cont=no_of_treat_dr, d_values_cont=d_values_dr,
-                                      zero_tol=zero_tol,
-                                      )
+        if gen_tv and iate_se_flag:
+            mcf_vi.update_iate(pot_y_var_i, tv_weights, tv_residuals, y_dat, w_index,
+                               tv_start, p_cfg, bootstrap=se_boot_iate,
+                               auxiliary_residuals=ba_residuals, keep_all=keep_w0,
+                               zero_tol=zero_tol, sum_tol=sum_tol)
+            if iate_m_ate_flag and w_ate is not None:
+                mcf_vi.update_iate(pot_y_m_ate_var_i, tv_unc, None, y_dat, w_index,
+                                   tv_start, p_cfg, reference=w_ate,
+                                   auxiliary_residuals=ba_residuals,
+                                   bootstrap=se_boot_iate, keep_all=keep_w0,
+                                   zero_tol=zero_tol, sum_tol=sum_tol)
+
+    if cluster_contrasts:
+        inference = {'bootstrap': se_boot_iate, 'keep_all': keep_w0,
+                     'zero_tol': zero_tol, 'sum_tol': sum_tol}
+        pot_y_var_i = mcf_vi.cluster_variance(pot_y_var_i, vstack(cluster_weights, format='csr'),
+                                              y_dat, clusters, p_cfg, normalize=not iv, **inference)
+        if iate_m_ate_flag:
+            pot_y_m_ate_var_i = mcf_vi.cluster_variance(
+                pot_y_m_ate_var_i, vstack(cluster_uncapped, format='csr'), y_dat, clusters,
+                p_cfg, reference=w_ate, normalize=not iv and w_ate is not None, **inference,
+                )
+
+    l1_to_9 = ()
+    if gen_cfg.with_output:
+        l1_to_9 = mcf_est.analyse_weights(
+            rows_for_report, None, gen_cfg, p_cfg, gen_tv_total_treat=pot_y_i.shape[0],
+            ate=False, n_total=no_of_cluster if cluster_std else n_y, zero_tol=zero_tol)
     return idx, pot_y_i, pot_y_var_i, pot_y_m_ate_i, pot_y_m_ate_var_i, l1_to_9, share_i
 
 
+
 def assign_ret_all_i(pot_y: NDArray[Any],
-                     pot_y_var: ArrayLike,
+                     pot_y_var: mcf_vi.Variance,
                      pot_y_m_ate: ArrayLike,
-                     pot_y_m_ate_var: ArrayLike, *,
-                     l1_to_9: tuple[NDArray[Any], ..., str],
-                     share_censored: float,
-                     ret_all_i: Any,
-                     n_x: int,
-                     idx: int | None = None
-                     ) -> tuple[NDArray[Any], ArrayLike, ArrayLike, ArrayLike, Any, Any]:
-    """Use to avoid duplicate code."""
-    if idx is None:
-        idx = ret_all_i[0]
+                     pot_y_m_ate_var: mcf_vi.Variance,
+                     ret_all_i: IateRow,
+                     ) -> None:
+    """Store one prediction and its requested variances."""
+    idx = ret_all_i[0]
     pot_y[idx, :, :] = ret_all_i[1]
     if pot_y_m_ate is not None:
         pot_y_m_ate[idx, :, :] = ret_all_i[3]
     if pot_y_var is not None:
-        pot_y_var[idx, :, :] = ret_all_i[2]
+        mcf_vi.assign(pot_y_var, idx, ret_all_i[2])
     if pot_y_m_ate_var is not None:
-        pot_y_m_ate_var[idx, :, :] = ret_all_i[4]
-    l1_to_9[idx] = ret_all_i[5]
-    share_censored += ret_all_i[6] / n_x
+        mcf_vi.assign(pot_y_m_ate_var, idx, ret_all_i[4])
 
-    return pot_y, pot_y_var, pot_y_m_ate, pot_y_m_ate_var, l1_to_9, share_censored
+def add_weight_totals(totals: WeightTotals, values: tuple[NDArray[Any], ...]) -> WeightTotals:
+    """Accumulate diagnostics as rows or completed worker batches arrive."""
+    if not totals:
+        return tuple(np.array(value, dtype=np.float64, copy=True) for value in values)
+    for total, value in zip(totals, values, strict=True):
+        total += value
+    return totals
 
 
 # @ray.remote
@@ -1771,14 +1931,31 @@ ray_iate_func1_for_mp_many_obs = (ray.remote(_ray_iate_func1_for_mp_many_obs_imp
                                   )
 
 
-def iate_func1_for_mp_many_obs(idx_list, weights_list, *,
-                               cl_dat, no_of_cluster, w_dat, w_ate, y_dat, no_of_out, n_y, ct_cfg,
-                               int_cfg, gen_cfg, p_cfg, ba_data, p_ba_cfg, gen_tv_data, gen_tv_cfg,
-                               iate_se_flag, se_boot_iate, iate_m_ate_flag,
-                               iv=False
-                               ):
-    """Compute IATE for several obs in one loop (MP)."""
+def iate_func1_for_mp_many_obs(idx_list: NDArray[np.integer],
+                               weights_list: list[Any], *,
+                               cl_dat: 'ArrayLike | mcf_vi.ClusterIndex',
+                               no_of_cluster: int | None,
+                               w_dat: ArrayLike,
+                               w_ate: ArrayLike,
+                               y_dat: NDArray[Any],
+                               no_of_out: int,
+                               n_y: int,
+                               ct_cfg: 'CtGrid',
+                               int_cfg: 'IntCfg',
+                               gen_cfg: 'GenCfg',
+                               p_cfg: 'PCfg',
+                               ba_data: 'mcf_ba.BaData | None',
+                               p_ba_cfg: 'PBaCfg',
+                               gen_tv_data: GenTvData | None,
+                               gen_tv_cfg: 'GenTvCfg',
+                               iate_se_flag: bool,
+                               se_boot_iate: int,
+                               iate_m_ate_flag: bool,
+                               iv: bool = False,
+                               ) -> tuple[list[IateRow], WeightTotals]:
+    """Return the prediction rows and one diagnostic total for the worker batch."""
     ret_all = []
+    totals: WeightTotals = ()
     if int_cfg.weight_as_sparse:
         iterator = len(weights_list)
     for i, idx_org in enumerate(idx_list):
@@ -1794,9 +1971,11 @@ def iate_func1_for_mp_many_obs(idx_list, weights_list, *,
                                 gen_tv_cfg=gen_tv_cfg, iate_se_flag=iate_se_flag,
                                 se_boot_iate=se_boot_iate, iate_m_ate_flag=iate_m_ate_flag, iv=iv,
                                 )
-        ret_all.append(ret)
+        ret_all.append(ret[:5])
+        if gen_cfg.with_output:
+            totals = add_weight_totals(totals, (*ret[5][:9], ret[6]))
 
-    return ret_all
+    return ret_all, totals
 
 
 # @ray.remote
@@ -1837,12 +2016,20 @@ def iate_func2_for_mp_single(idx, *,
 
 
 # @ray.remote
-def _ray_iate_func2_for_mp_mult_impl(idx_list, *,
-                                    no_of_out, pot_y_chunk, pot_y_var_chunk, pot_y_m_ate_chunk,
-                                    pot_y_m_ate_var_chunk, d_type, d_values, no_of_treat,
-                                    iate_se_flag,
-                                    iate_m_ate_flag, d_sub_values=None
-                                    ):
+def _ray_iate_func2_for_mp_mult_impl(idx_list: list[int] | NDArray[np.integer], *,
+                        no_of_out: int,
+                        pot_y_chunk: NDArray[Any],
+                        pot_y_var_chunk: mcf_vi.Variance,
+                        pot_y_m_ate_chunk: NDArray[Any] | None,
+                        pot_y_m_ate_var_chunk: mcf_vi.Variance,
+                        d_type: str,
+                        d_values: list[int | float] | NDArray[Any],
+                        no_of_treat: int,
+                        iate_se_flag: bool,
+                        iate_m_ate_flag: bool,
+                        d_sub_values: list[list[int]] | None = None,
+                        ) -> list[tuple[int, NDArray[Any], NDArray[Any] | None,
+                                        NDArray[Any] | None, Any]]:
     """Make function compatible with Ray for multiple indices."""
     if pot_y_var_chunk is None and pot_y_m_ate_chunk is None and pot_y_m_ate_var_chunk is None:
         iate_list = [iate_func2_for_mp(idx, no_of_out=no_of_out, pot_y_i=pot_y_chunk[pos],
@@ -1864,7 +2051,8 @@ def _ray_iate_func2_for_mp_mult_impl(idx_list, *,
                      ]
     elif pot_y_m_ate_chunk is None and pot_y_m_ate_var_chunk is None:
         iate_list = [iate_func2_for_mp(idx, no_of_out=no_of_out, pot_y_i=pot_y_chunk[pos],
-                                       pot_y_var_i=pot_y_var_chunk[pos], pot_y_m_ate_i=None,
+                                       pot_y_var_i=mcf_vi.take(pot_y_var_chunk, pos),
+                                       pot_y_m_ate_i=None,
                                        pot_y_m_ate_var_i=None, d_type=d_type, d_values=d_values,
                                        no_of_treat=no_of_treat, iate_se_flag=iate_se_flag,
                                        iate_m_ate_flag=iate_m_ate_flag,
@@ -1874,9 +2062,9 @@ def _ray_iate_func2_for_mp_mult_impl(idx_list, *,
                      ]
     else:
         iate_list = [iate_func2_for_mp(idx, no_of_out=no_of_out, pot_y_i=pot_y_chunk[pos],
-                                       pot_y_var_i=pot_y_var_chunk[pos],
+                                       pot_y_var_i=mcf_vi.take(pot_y_var_chunk, pos),
                                        pot_y_m_ate_i=pot_y_m_ate_chunk[pos],
-                                       pot_y_m_ate_var_i=pot_y_m_ate_var_chunk[pos],
+                                       pot_y_m_ate_var_i=mcf_vi.take(pot_y_m_ate_var_chunk, pos),
                                        d_type=d_type, d_values=d_values,
                                        no_of_treat=no_of_treat, iate_se_flag=iate_se_flag,
                                        iate_m_ate_flag=iate_m_ate_flag,
@@ -1893,11 +2081,20 @@ ray_iate_func2_for_mp_mult = (ray.remote(_ray_iate_func2_for_mp_mult_impl) if ra
                               )
 
 
-def iate_func2_for_mp_mult(idx_list, *,
-                           no_of_out, pot_y_chunk, pot_y_var_chunk, pot_y_m_ate_chunk,
-                           pot_y_m_ate_var_chunk, d_type, d_values, no_of_treat, iate_se_flag,
-                           iate_m_ate_flag, d_sub_values=None
-                           ):
+def iate_func2_for_mp_mult(idx_list: list[int] | NDArray[np.integer], *,
+                        no_of_out: int,
+                        pot_y_chunk: NDArray[Any],
+                        pot_y_var_chunk: mcf_vi.Variance,
+                        pot_y_m_ate_chunk: NDArray[Any] | None,
+                        pot_y_m_ate_var_chunk: mcf_vi.Variance,
+                        d_type: str,
+                        d_values: list[int | float] | NDArray[Any],
+                        no_of_treat: int,
+                        iate_se_flag: bool,
+                        iate_m_ate_flag: bool,
+                        d_sub_values: list[list[int]] | None = None,
+                        ) -> list[tuple[int, NDArray[Any], NDArray[Any] | None,
+                                        NDArray[Any] | None, Any]]:
     """Make function compatible with Ray for multiple indices."""
     if pot_y_var_chunk is None and pot_y_m_ate_chunk is None and pot_y_m_ate_var_chunk is None:
         iate_list = [iate_func2_for_mp(idx, no_of_out=no_of_out, pot_y_i=pot_y_chunk[pos],
@@ -1919,7 +2116,8 @@ def iate_func2_for_mp_mult(idx_list, *,
                      ]
     elif pot_y_m_ate_chunk is None and pot_y_m_ate_var_chunk is None:
         iate_list = [iate_func2_for_mp(idx, no_of_out=no_of_out, pot_y_i=pot_y_chunk[pos],
-                                       pot_y_var_i=pot_y_var_chunk[pos], pot_y_m_ate_i=None,
+                                       pot_y_var_i=mcf_vi.take(pot_y_var_chunk, pos),
+                                       pot_y_m_ate_i=None,
                                        pot_y_m_ate_var_i=None, d_type=d_type, d_values=d_values,
                                        no_of_treat=no_of_treat, iate_se_flag=iate_se_flag,
                                        iate_m_ate_flag=iate_m_ate_flag,
@@ -1929,9 +2127,9 @@ def iate_func2_for_mp_mult(idx_list, *,
                      ]
     else:
         iate_list = [iate_func2_for_mp(idx, no_of_out=no_of_out, pot_y_i=pot_y_chunk[pos],
-                                       pot_y_var_i=pot_y_var_chunk[pos],
+                                       pot_y_var_i=mcf_vi.take(pot_y_var_chunk, pos),
                                        pot_y_m_ate_i=pot_y_m_ate_chunk[pos],
-                                       pot_y_m_ate_var_i=pot_y_m_ate_var_chunk[pos],
+                                       pot_y_m_ate_var_i=mcf_vi.take(pot_y_m_ate_var_chunk, pos),
                                        d_type=d_type, d_values=d_values,
                                        no_of_treat=no_of_treat, iate_se_flag=iate_se_flag,
                                        iate_m_ate_flag=iate_m_ate_flag,
@@ -1943,11 +2141,20 @@ def iate_func2_for_mp_mult(idx_list, *,
 
 
 
-def iate_func2_for_mp(idx, *,
-                      no_of_out, pot_y_i, pot_y_var_i, pot_y_m_ate_i, pot_y_m_ate_var_i,
-                      d_type, d_values, no_of_treat, iate_se_flag, iate_m_ate_flag,
-                      d_sub_values=None,
-                      ):
+def iate_func2_for_mp(idx: int, *,
+                        no_of_out: int,
+                        pot_y_i: NDArray[Any],
+                        pot_y_var_i: mcf_vi.Variance,
+                        pot_y_m_ate_i: NDArray[Any] | None,
+                        pot_y_m_ate_var_i: mcf_vi.Variance,
+                        d_type: str,
+                        d_values: list[int | float] | NDArray[Any],
+                        no_of_treat: int,
+                        iate_se_flag: bool,
+                        iate_m_ate_flag: bool,
+                        d_sub_values: list[list[int]] | None = None,
+                        ) -> tuple[int, NDArray[Any], NDArray[Any] | None,
+                                   NDArray[Any] | None, Any]:
     """
     Do computations for IATE with MP. Second chunck.
 
@@ -1991,10 +2198,12 @@ def iate_func2_for_mp(idx, *,
             for jdx in range(iterator):
                 if jdx == 0:
                     pot_y_ao = pot_y_i[:, o_i]
-                    pot_y_var_ao = pot_y_var_i[:, o_i] if iate_se_flag else None
+                    pot_y_var_ao = (mcf_vi.take(pot_y_var_i, (slice(None), o_i))
+                                    if iate_se_flag else None)
                 else:
                     pot_y_ao = pot_y_m_ate_i[:, o_i]
-                    pot_y_var_ao = pot_y_m_ate_var_i[:, o_i] if iate_se_flag else None
+                    pot_y_var_ao = (mcf_vi.take(pot_y_m_ate_var_i, (slice(None), o_i))
+                                    if iate_se_flag else None)
                 ret = mcf_est.effect_from_potential(pot_y_ao, pot_y_var_ao, d_values,
                                                     se_yes=iate_se_flag,
                                                     continuous=d_type == 'continuous',

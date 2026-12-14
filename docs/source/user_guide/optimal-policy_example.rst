@@ -4,7 +4,7 @@ Learning an optimal policy
 Different types of policy rules
 -------------------------------
 
-The :py:class:`~optpolicy_main.OptimalPolicy` class offers three methods:
+The :py:class:`~mcf.optpolicy_main.OptimalPolicy` class offers three methods:
 
 - ``policy_tree`` learns an interpretable rule from decision variables.
 - ``best_policy_score`` assigns treatments from supplied scores, accounting for
@@ -32,7 +32,7 @@ example. The code blocks in each example are intended to be read in sequence.
 
     import os
     from mcf.example_data import example_data
-    from mcf.optpolicy_main import OptimalPolicy
+    from mcf import OptimalPolicy
     from mcf.reporting import McfOptPolReport
 
     # Generate the data.
@@ -45,7 +45,7 @@ example. The code blocks in each example are intended to be read in sequence.
 Estimating an optimal policy tree
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Next, we initialize an instance by calling the :py:class:`~optpolicy_main.OptimalPolicy` class to estimate an optimal policy tree with maximum depth two (at most four leaves).
+Next, we initialize an instance by calling the :py:class:`~mcf.optpolicy_main.OptimalPolicy` class to estimate an optimal policy tree with maximum depth two (at most four leaves).
 
 .. code-block:: python
 
@@ -122,7 +122,8 @@ After initializing a class instance, we use it to solve for an optimal allocatio
 
     results_eva_pred=myoptp.evaluate(
         allocation_result['allocation_df'],
-        prediction_df,
+        (prediction_df.iloc[allocation_result['retained_positions']]
+         if 'retained_positions' in allocation_result else prediction_df),
         data_title='prediction'
         )
 
@@ -150,9 +151,81 @@ For the constrained example, inspect the allocation shares before calling
 Inference for different allocations
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-The method ``predict_different_allocations`` enables the prediction of average potential outcomes and variances for different allocations. See :py:meth:`~mcf_main.ModifiedCausalForest.predict_different_allocations` for its data requirements and supported settings.
+``OptimalPolicy.evaluate()`` summarises a specified allocation using evaluation scores. For model-based values, standard errors and joint contrasts, train a ``ModifiedCausalForest`` and call ``predict_different_allocations()`` on the policies together. A policy value is the mean original-scale outcome under its assignment rule for the evaluated population.
 
-The combined example in :doc:`../user_guide` illustrates this method. Train the forest first and provide evaluation rows and allocations in matching positional order.
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - Input after ``data_df``
+     - Meaning
+   * - ``allocations_df=None``
+     - Optional table of named deterministic policies, one trained treatment code per row. For ordinary treatments use codes after training recoding. Align all policy inputs with every input prediction row **by position before** cleaning/support selection.
+   * - ``allocation_probabilities=None``
+     - A dictionary of named probability DataFrames. Columns must be the trained ordinary treatment codes in exactly ``forest.gen_cfg.d_values`` order. Supply finite, nonnegative probabilities with row sums one, up to the numerical tolerance. The estimate integrates the lottery, with no simulated assignments. Deterministic and probability names must be distinct ignoring case and must avoid data-column names.
+   * - ``observed_outcomes=None``, ``observed_policy_masks=None``
+     - Supply original-scale outcomes with original trained outcome names and order on independent prediction observations. Each Boolean mask uses observed Y on True rows and that policy’s modelled contribution on False rows. An all-True policy can have only a mask. A partial mask needs a matching deterministic or probability policy. Deterministic codes may be missing on masked rows. Supply all available outcomes, including finite values on every used row.
+   * - ``regional_prediction_variance=False``
+     - Special opt-in for one constant deterministic treatment, one outcome, ordinary discrete treatments and independent observations. ``regional_prediction_variance`` in the return is a **separate variance component** for sampling prediction covariates. Fewer than two retained rows give NaN.
+
+
+This example assumes a fitted binary-treatment forest with treatment codes 0 and 1, an independent complete prediction frame ``evaluation`` with outcome ``y``, and a learned rule and fallback mask ``ai_codes`` and ``defer_to_human`` in the same row order. The modelling frame ``features`` contains the required forest prediction variables for those same rows.
+
+.. code-block:: python
+
+    import pandas as pd
+
+    assignments = pd.DataFrame({'ai': ai_codes, 'hybrid': ai_codes})
+    masks = pd.DataFrame({'human': True, 'hybrid': defer_to_human},
+                         index=evaluation.index)
+    lottery = pd.DataFrame({0: 0.3, 1: 0.7}, index=evaluation.index)
+
+    values = forest.predict_different_allocations(
+        features, assignments,
+        allocation_probabilities={'lottery': lottery},
+        observed_outcomes=evaluation[['y']], observed_policy_masks=masks)
+    estimates = values['alloc_df'].loc['est']
+    standard_errors = values['alloc_df'].loc['var'].pow(0.5)
+
+``alloc_df`` contains each policy and every pairwise difference, indexed by ``est`` and ``var``. A column ending in ``<first>_m_<second>`` is first minus second. It is ``None`` when there are no supplied policies. ``ate``, ``ate_se`` and ``ate_effect_list`` refer to constant-treatment comparisons. ``retained_positions``, ``retained_ids``, ``n_input`` and ``n_retained`` identify the rows actually evaluated. Select source rows using ``data_df.iloc[values['retained_positions']]``.
+
+For deterministic **version allocations**, enumerate all main-treatment/version pairs from 0 in fitted order and check ``allocation_treatment_map`` before passing codes. ``effect_treatment_map`` identifies codes used in effect contrasts, which may differ. Match ``OptimalPolicyVersions.policyscores_dict`` key order and each within-key score order to the fitted forest. For example, one version of main treatment A and two of B occupy three allocation codes, 0, 1 and 2. Check the maps when original labels are sparse or nonconsecutive. Version policy learning requires ``solve()`` before ``allocate()``, including for best score. The retained-position rule also applies to version best-score allocations.
+
+If you use bias adjustment, the relevant population for each treatment
+consists of the people assigned to it. For a lottery, each person contributes
+according to their probability of receiving that treatment. The overall value
+is the average across treatments weighted by their shares.
+
+When the rule retains a human decision, the observed outcome enters directly.
+If this happens for everyone, the value is the mean observed outcome among
+the retained observations. The standard error may differ from the usual
+standard error of a sample mean when local centering is used.
+
+Supplied allocations require discrete treatments without ``gen_weighted`` or ``p_choice_based_sampling``. Probability and observed policies require ordinary treatments. Observed policies additionally require independent training/prediction samples, unclustered observations and ``lc_uncenter_po=True`` when local centering is enabled. Deterministic treatment-version allocations support bias adjustment.
+
+In the `regional evaluation example <https://github.com/MCFpy/mcf/blob/main/examples/mcf_optpol_trustworthy.py>`__,
+``predict_regions()`` identifies the leaves of the fitted policy tree. A leaf
+requires at least two retained prediction observations in sample C and two
+observed outcomes in sample D. The lower confidence bound for the gain must
+be strictly positive. Where the evidence is insufficient, one rule assigns
+the most frequent treatment observed in the learning sample for that leaf.
+The other retains actual human decisions. Both compare the learned rule
+with observed human outcomes in sample D.
+
+Certification includes uncertainty from sampling the characteristics in C.
+Final evaluation uses a separate sample E and conditions on its retained
+prediction characteristics. See :ref:`bias adjustment and inference <adjusted-inference>` for the interpretation
+of standard errors.
+
+Use ``estrisk_adjust()`` and its returned ``data_estrisk_df``. Scores are adjusted by subtracting ``estrisk_value`` times the corresponding score SE. Finite Python and NumPy scalar multipliers follow the same rule, including zero. Match score and SE columns in treatment order. Report which score block defines welfare when comparing adjustments.
+
+Tree/classifier prediction uses the selected decision variables. The classifier uses fitted categorical levels, accepts subsets and numerically equivalent integer/float codes and rejects unseen levels.
+
+To examine the role of a decision variable, shuffle its values across the
+evaluation sample and apply the same fitted tree again. Compare the resulting
+welfare with that under the original assignments. Use ``welfare_vi_groups``
+to shuffle related variables together. The default is five repetitions.
+See the `welfare example <https://github.com/MCFpy/mcf/blob/main/examples/optpolicy_welfare_importance_example.py>`__.
 
 
 Estimate a policy tree under uncertainty
@@ -260,7 +333,7 @@ Estimating a policy rule using the best-score method
 
     import os
     from mcf.example_data import example_data
-    from mcf.optpolicy_main import OptimalPolicy
+    from mcf import OptimalPolicy
     from mcf.reporting import McfOptPolReport
 
 .. code-block:: python
@@ -303,7 +376,8 @@ Estimating a policy rule using the best-score method
 
     results_eva_pred=myoptp.evaluate(
         allocation_result['allocation_df'],
-        prediction_df,
+        (prediction_df.iloc[allocation_result['retained_positions']]
+         if 'retained_positions' in allocation_result else prediction_df),
         data_title='prediction'
         )
 

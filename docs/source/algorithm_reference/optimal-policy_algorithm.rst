@@ -4,7 +4,7 @@ Optimal Policy Allocation
 
 The evaluation of the IATEs makes it possible to detect potential heterogeneous effects across sub-groups of the population.
 If heterogeneity is observed, certain individuals may either benefit or not from a particular treatment.
-To address this, the mcf introduces the :py:class:`~optpolicy_main.OptimalPolicy` class.
+To address this, the mcf introduces the :py:class:`~mcf.optpolicy_main.OptimalPolicy` class.
 
 To determine an optimal policy allocation, you can choose between three methods:
 
@@ -67,6 +67,13 @@ Here is a step-by-step explanation on how ``policy_tree`` works:
 
    After considering all features and all candidate splits, return the best reward and the corresponding policy tree.
 
+The specified depth is a maximum. One branch may stop earlier than another.
+A leaf receives a single treatment, so the realised treatment shares can
+exceed a proposed limit. Inspect these shares in the evaluation sample.
+For comparison, a restricted best-score rule with 100 eligible observations
+and shares of 29%, 29% and 42% has 29, 29 and 42 places available.
+See :doc:`../user_guide/optimal-policy_example` for an application.
+
 Example
 ~~~~~~~
 
@@ -76,7 +83,7 @@ See :doc:`../user_guide/optimal-policy_example` for fitting and evaluation.
 .. code-block:: python
 
     from mcf.example_data import example_data
-    from mcf.optpolicy_main import OptimalPolicy
+    from mcf import OptimalPolicy
 
     # Generate example data using the built-in function `example_data()`
     training_df, prediction_df, name_dict = example_data()
@@ -96,7 +103,7 @@ Algorithm 2: Best Policy Score
 To opt for this method, set ``gen_method`` to ``best_policy_score``.
 Note that this is the **default method**.
 
-Without share restrictions, this method assigns units to the treatment with the highest supplied policy score net of costs. 
+Without share restrictions, this method assigns units to the treatment with the highest supplied policy score net of costs.
 This algorithm is computationally cheap, but comes with the downside of a low interpretability for the allocation rules.
 
 Example
@@ -105,7 +112,7 @@ Example
 .. code-block:: python
 
     from mcf.example_data import example_data
-    from mcf.optpolicy_main import OptimalPolicy
+    from mcf import OptimalPolicy
 
     # Generate example data using the built-in function `example_data()`
     training_df, prediction_df, name_dict = example_data()
@@ -135,7 +142,7 @@ The output is a decision rule that depends on features only and does not require
 Parameters for the Optimal Policy Tree
 ============================================
 
-You can adjust different parameters defined in the :py:class:`~optpolicy_main.OptimalPolicy` class.
+You can adjust different parameters defined in the :py:class:`~mcf.optpolicy_main.OptimalPolicy` class.
 
 General parameters
 ------------------
@@ -170,7 +177,7 @@ How these restrictions are applied depends on the selected method:
 can calibrate additional costs. Costs must be in the same units as policy scores.
 ``other_costs_of_treat_mult`` requires a sequence of finite positive values,
 one per treatment; a scalar is not accepted. A multiplier above one increases a
-positive calibrated cost increment and discourages assignment to that treatment. See the :py:class:`API <optpolicy_main.OptimalPolicy>` for details.
+positive calibrated cost increment and discourages assignment to that treatment. See the :py:class:`API <mcf.optpolicy_main.OptimalPolicy>` for details.
 
 Example
 ~~~~~~~
@@ -178,7 +185,7 @@ Example
 .. code-block:: python
 
    from mcf.example_data import example_data
-   from mcf.optpolicy_main import OptimalPolicy
+   from mcf import OptimalPolicy
 
    # Generate example data using the built-in function `example_data()`
    training_df, prediction_df, name_dict = example_data()

@@ -17,6 +17,7 @@ from sklearn.neighbors import KernelDensity
 from mcf import mcf_estimation_generic as mcf_gf
 from mcf import mcf_print_stats as mcf_ps
 from mcf import optpolicy_fair_add as optp_fair_add
+from mcf.optpolicy_data import fair_complete_cases
 
 if TYPE_CHECKING:
     from mcf.optpolicy_init import GenCfg, VarCfg, FairCfg
@@ -1015,24 +1016,65 @@ def fair_adjust_data_for_pred(fair_cfg: 'FairCfg',
     fair_adjustvar = (gen_cfg.method != 'best_policy_score'
                       and fair_cfg.adjust_target in ('xvariables', 'scores_xvariables')
                       )
-    fair_decision_var_na = any(elem not in data_df.columns
-                               for elem in [*var_cfg.x_ord_name, *var_cfg.x_unord_name]
-                               )
+    fair_decision_var_na = any(name not in data_df.columns for name in var_cfg.x_name)
     fair_adjust_scores = (gen_cfg.method == 'best_policy_score'
                           and fair_cfg.adjust_target in ('scores', 'scores_xvariables')
                           )
     fair_score_na = any(name not in data_df.columns for name in var_cfg.polscore_name)
-    needs_adjustment = (fair_adjust_decision_vars or (fair_adjustvar and fair_decision_var_na)
-                        or (fair_adjust_scores and fair_score_na)
-                        )
-    if (needs_adjustment and var_cfg.protected_unord_name
+    if fair_adjustvar and fair_decision_var_na:
+        # If adjusted variables are not available,they must be created and added to the data
+        # Add explanations to report file
+        txt += ('\n\nFairness adjusted variables were not available in the '
+                'data provided to compute allocations (prediction data). '
+                'Therefore, they are computed with the prediction data.'
+                )
+        fair_adjust_decision_vars = True
+
+    if fair_adjust_decision_vars:
+        var_cfg_temp = deepcopy(var_cfg)
+        var_cfg_temp.x_ord_name = fair_cfg.org_name_dict['x_ord_name']
+        var_cfg_temp.x_unord_name = fair_cfg.org_name_dict['x_unord_name']
+        if fair_adjustvar:
+            fitted_names = set(var_cfg.x_name)
+            var_cfg_temp.x_ord_name = [name for name in var_cfg_temp.x_ord_name
+                                       if name + '_fair' in fitted_names]
+            var_cfg_temp.x_unord_name = [name for name in var_cfg_temp.x_unord_name
+                                         if name + '_fair' in fitted_names]
+
+    adjust_scores_now = fair_adjust_scores and fair_score_na
+    if not (fair_adjust_decision_vars or adjust_scores_now):
+        return data_df, fair_cfg, txt
+
+    required = []
+    for ordered, unordered, encoded in (
+            (var_cfg.protected_ord_name, var_cfg.protected_unord_name, var_cfg.protected_name),
+            (var_cfg.material_ord_name, var_cfg.material_unord_name, var_cfg.material_name)):
+        if any(name not in data_df.columns for name in encoded):
+            required.extend([*ordered, *unordered])
+        else:
+            required.extend(encoded)
+            required.extend(name for name in unordered if name in data_df.columns)
+    if gen_cfg.method == 'best_policy_score':
+        scores = (fair_cfg.org_name_dict['polscore_name'] if adjust_scores_now
+                  else var_cfg.polscore_name)
+        required.extend(scores)
+        if var_cfg.bb_restrict_name:
+            required.extend(name for name in var_cfg.bb_restrict_name if name in data_df.columns)
+    if fair_adjust_decision_vars:
+        required.extend([*var_cfg_temp.x_ord_name, *var_cfg_temp.x_unord_name])
+    data_df = fair_complete_cases(data_df, required, gen_cfg,
+                                  keep_all_rows=gen_cfg.method != 'best_policy_score')
+    source_positions = data_df.index
+    data_df = data_df.copy(deep=False)
+    data_df.index = pd.RangeIndex(len(data_df))
+    if (var_cfg.protected_unord_name
             and any(name not in data_df.columns for name in var_cfg.protected_name)):
         data_df = _align_prediction_dummies(data_df,
                                             var_cfg.protected_unord_name,
                                             var_cfg.protected_ord_name,
                                             var_cfg.protected_name,
                                             )
-    if (needs_adjustment and var_cfg.material_unord_name
+    if (var_cfg.material_unord_name
             and any(name not in data_df.columns for name in var_cfg.material_name)):
         data_df = _align_prediction_dummies(data_df,
                                             var_cfg.material_unord_name,
@@ -1040,7 +1082,7 @@ def fair_adjust_data_for_pred(fair_cfg: 'FairCfg',
                                             var_cfg.material_name,
                                             )
 
-    if fair_adjust_scores and fair_score_na:
+    if adjust_scores_now:
         original_score_names = fair_cfg.org_name_dict['polscore_name']
 
         data_df, score_fair_names, fair_cfg, txt_scores = fair_adjust_cont_disc(
@@ -1065,15 +1107,6 @@ def fair_adjust_data_for_pred(fair_cfg: 'FairCfg',
                 )
         txt += txt_scores
 
-    if fair_adjustvar and fair_decision_var_na:
-        # If adjusted variables are not available,they must be created and added to the data
-        # Add explanations to report file
-        txt += ('\n\nFairness adjusted variables were not available in the '
-                'data provided to compute allocations (prediction data). '
-                'Therefore, they are computed with the prediction data.'
-                )
-        fair_adjust_decision_vars = True
-
     if fair_adjust_decision_vars:
         data_train_df = fair_cfg.data_train_for_pred_df
         add_train_data = len(data_train_df) > len(data_df) * 2
@@ -1083,25 +1116,30 @@ def fair_adjust_data_for_pred(fair_cfg: 'FairCfg',
                     'variable fairness adjustments, training data will be '
                     'added to the prediction data.'
                     )
-            data_temp_df = pd.concat((data_df[data_train_df.columns], data_train_df,), axis=0
-                                     ).reset_index(drop=True)
+            # A decision variable can also be a materially relevant conditioning variable.
+            inputs = [*var_cfg_temp.x_ord_name, *var_cfg_temp.x_unord_name,
+                      *var_cfg.protected_name, *var_cfg.material_name]
+            if gen_cfg.with_output:
+                inputs.extend(var_cfg.prot_mat_no_dummy_name)
+            keep = data_train_df.columns.isin(inputs) & ~data_train_df.columns.duplicated()
+            if not keep.all():
+                data_train_df = data_train_df.loc[:, keep]
+            data_temp_df = pd.concat((data_df[data_train_df.columns], data_train_df),
+                                     ignore_index=True)
         else:
             data_temp_df = data_df
 
-        var_cfg_temp = deepcopy(var_cfg)
-        var_cfg_temp.x_ord_name = fair_cfg.org_name_dict['x_ord_name']
-        var_cfg_temp.x_unord_name = fair_cfg.org_name_dict['x_unord_name']
-
-        data_temp_df, _, _, _, fair_cfg, _, = adjust_decision_variables(
+        data_temp_df, x_ord_fair, x_unord_fair, _, fair_cfg, _ = adjust_decision_variables(
             deepcopy(fair_cfg), deepcopy(gen_cfg), var_cfg_temp, data_temp_df.copy(),
             training=False, seed=1234567,
             )
         if add_train_data:
             data_pred_df = data_temp_df.iloc[:len(data_df), :]
-            data_pred_rel_df = data_pred_df[[*var_cfg.x_ord_name, *var_cfg.x_unord_name]]
+            data_pred_rel_df = data_pred_df[[*x_ord_fair, *x_unord_fair]]
             data_df = data_df.reset_index(drop=True).copy()
             data_df[data_pred_rel_df.columns] = data_pred_rel_df.to_numpy(copy=False)
         else:
             data_df = data_temp_df
 
+    data_df.index = source_positions
     return data_df, fair_cfg, txt

@@ -38,8 +38,8 @@ def version_wregr_cuda(weights: list[torch.Tensor] | torch.Tensor, *,
                        d_all_values: torch.Tensor | list[int] | None = None,
                        tv_min_subtreat: int | None = 10,
                        cv_k: int | None = 5,
-                       container_w: list[torch.Tensor] | None = None,
-                       container_r: list[torch.Tensor] | None = None,
+                       container_w: list[torch.Tensor | None] | None = None,
+                       container_r: list[torch.Tensor | None] | None = None,
                        w_index: torch.Tensor | None = None,
                        treat_idx: int = 0,
                        maintreat_idx: int = 0,
@@ -58,9 +58,9 @@ def version_wregr_cuda(weights: list[torch.Tensor] | torch.Tensor, *,
                        allow_local_version_scores: bool = True,
                        use_train_score_cache: bool = False,
                        ) -> tuple[torch.Tensor,
-                                  list[torch.Tensor],
-                                  torch.Tensor,
-                                  list[torch.Tensor],
+                                  list[torch.Tensor | None] | None,
+                                  torch.Tensor | None,
+                                  list[torch.Tensor | None] | None,
                                   int, int,
                                   str,
                                   ]:
@@ -69,7 +69,9 @@ def version_wregr_cuda(weights: list[torch.Tensor] | torch.Tensor, *,
     y_train contains all outcomes in var_cfg.y_name order. cfg.y_tree_index
     selects the outcome for ridge tuning. Residuals have shape (n,) for one
     outcome and (n, n_outcomes) otherwise, with rows aligned to weights after
-    applying w_index when supplied.
+    applying w_index when supplied. Versions below tv_min_subtreat retain the
+    original weights and return None for residuals. Their observations are excluded from fitting
+    and penalty selection after score augmentation.
     """
     require_torch()
 
@@ -181,7 +183,6 @@ def version_wregr_cuda(weights: list[torch.Tensor] | torch.Tensor, *,
                                                         ddof=0, zero_tol=zero_tol,
                                                         )
         y_tr = y_train[select_data]
-        y_tr_tune = y_tr if y_tr.ndim == 1 else y_tr[:, y_tree_index]
         d_sub_tr = d_train[select_data, 1]
         x_tr = x_train[select_data, :] if with_x else None
         w_tr = weights[select_data].to(dtype=int_dtype)
@@ -200,10 +201,11 @@ def version_wregr_cuda(weights: list[torch.Tensor] | torch.Tensor, *,
                     )
             for sub_idx in range(n_sub):
                 container_w[sub_idx] = weights.clone()
-                container_r[sub_idx] = (torch.zeros_like(y_train, dtype=weights.dtype)
-                                        if return_residuals else None
-                                        )
         else:
+            # With an unpenalised constant, residuals and ridge tuning use relative outcomes.
+            y_tr = y_tr.to(dtype=int_dtype)
+            y_tr.sub_(y_tr[0].clone())
+            y_tr_tune = y_tr if y_tr.ndim == 1 else y_tr[:, y_tree_index]
             d_dummy = dummies_ordered_cuda(d_sub_tr, d_sub_only, dtype=int_dtype, unknown='error')
 
             if subtreat_idx_too_small:
@@ -235,6 +237,23 @@ def version_wregr_cuda(weights: list[torch.Tensor] | torch.Tensor, *,
                                               'CUDA path. Use the CPU path or precompute global '
                                               'version scores.'
                                               )
+                if with_x and cfg.addscores and version_scores and global_version_scores:
+                    scores_round = cfg.scores_version_round
+                    if scores_round is not None and 0 <= maintreat_idx < len(scores_round):
+                        global_info_score = scores_round[maintreat_idx]
+                        if (global_info_score is not None
+                                and global_info_score.names is not None
+                                and len(global_info_score.names) == 0
+                                and global_info_score.d_values is not None
+                                and global_info_score.d_values.ndim == 1
+                                and global_info_score.d_values.size < 2):
+                            if (global_info_score.scores_np is not None
+                                    or scores_train is not None or scores_pred is not None):
+                                raise ValueError('Unexpected global version scores for a main '
+                                                 'treatment without fitted version-score models.')
+                            # This tree-building sample could not fit version scores.
+                            version_scores = False
+
                 if with_x and cfg.addscores and version_scores:
                     if not global_version_scores:
                         raise NotImplementedError('Only global version scores are implemented in '
@@ -263,6 +282,17 @@ def version_wregr_cuda(weights: list[torch.Tensor] | torch.Tensor, *,
 
             x_tr_use = None if x_tr is None else x_tr.to(dtype=int_dtype)
             regr_tr = build_tv_regressors_train_cuda(d_dummy, x_tr_use, interacted=interacted)
+
+            # Exclude small versions after scores have been aligned to the original rows.
+            select_fit = select_data
+            if subtreat_idx_too_small:
+                fit_rows = torch.any(d_dummy != 0, dim=1)
+                select_fit = select_data.clone()
+                select_fit[select_data] = fit_rows
+                regr_tr = regr_tr[fit_rows]
+                y_tr = y_tr[fit_rows]
+                y_tr_tune = y_tr_tune[fit_rows]
+                w_tr = w_tr[fit_rows]
 
             regr_eval_list_o = []
             col_1 = 0
@@ -363,27 +393,28 @@ def version_wregr_cuda(weights: list[torch.Tensor] | torch.Tensor, *,
                         return_residuals=return_residuals,
                         )
                     )
+            sum_weights_org = weights.sum()
             col_1 = 0
             for sub_idx in range(n_sub):
                 weights_return = weights.clone()
-                residuals_return = (torch.zeros_like(y_train, dtype=weights.dtype)
-                                    if return_residuals else None
-                                    )
                 if subtreat_idx_too_small and sub_idx in subtreat_idx_too_small:
                     container_w[sub_idx] = weights_return
-                    container_r[sub_idx] = residuals_return
                     continue
 
-                weights_return[select_data] = (weights_tv_list[col_1].reshape(-1)
-                                               .to(dtype=weights.dtype)
-                                               )
+                weights_return[select_data] = 0
+                weights_return[select_fit] = (weights_tv_list[col_1].reshape(-1)
+                                              .to(dtype=weights.dtype)
+                                              )
+                sum_weights_return = weights_return.sum()
+                if bool((sum_weights_return.abs() <= zero_tol).item()):
+                    raise RuntimeError('Treatment-version regression produced zero-sum weights.')
+                weights_return *= sum_weights_org / sum_weights_return
                 container_w[sub_idx] = weights_return
 
                 if return_residuals:
-                    residuals_return[select_data] = resid_tv_list[col_1].to(dtype=weights.dtype)
+                    residuals_return = torch.zeros_like(y_train, dtype=weights.dtype)
+                    residuals_return[select_fit] = resid_tv_list[col_1].to(dtype=weights.dtype)
                     container_r[sub_idx] = residuals_return
-                else:
-                    container_r[sub_idx] = None
 
                 col_1 += 1
 

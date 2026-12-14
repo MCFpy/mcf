@@ -49,13 +49,21 @@ if TYPE_CHECKING:
 def train_forest(mcf_: 'ModifiedCausalForest',
                  tree_df: DataFrame,
                  fill_y_df: DataFrame,
-                 title: str = ''
+                 title: str = '', *,
+                 iv_donor_column: str | None = None,
+                 chunk_sample_size: int | None = None,
                  ) -> tuple['CfCfg', 'PBaCfg', list[list[dict[str, Any]]],
                             float, dict[str, Any] | None]:
     """Train the forest and do variable importance measures."""
     gen_cfg, cf_cfg, forest_list = mcf_.gen_cfg, mcf_.cf_cfg, mcf_.forest
     p_ba_cfg, gen_tv_cfg, var_cfg = mcf_.p_ba_cfg,  mcf_.gen_tv_cfg, mcf_.var_cfg
     seed, time_vi = 9324561, 0
+    if iv_donor_column is not None:
+        # Chunk selection uses index labels. Repeated input labels must not duplicate donor rows.
+        if not tree_df.index.is_unique:
+            tree_df = tree_df.reset_index(drop=True)
+        if not fill_y_df.index.is_unique:
+            fill_y_df = fill_y_df.reset_index(drop=True)
     if gen_cfg.with_output:
         mcf_ps.print_mcf(gen_cfg, '=' * 100 + f'\nTraining of Modified Causal Forest {title}')
     if gen_cfg.any_eff:
@@ -63,7 +71,7 @@ def train_forest(mcf_: 'ModifiedCausalForest',
     else:
         cf_cfg.est_rounds = ('regular', )
 
-    obs = len(tree_df) + len(fill_y_df)
+    obs = len(tree_df) + len(fill_y_df) if chunk_sample_size is None else chunk_sample_size
 
     if p_ba_cfg.yes:
         additional_data = None
@@ -71,7 +79,7 @@ def train_forest(mcf_: 'ModifiedCausalForest',
             additional_data = (centering_data_for_round(mcf_, fill_y_df, additional=True),
                                centering_data_for_round(mcf_, tree_df, additional=True),
                                )
-        prog_r, prop_r, x_r, prog_a, prop_a, x_a = compute_ba_arrays(
+        prog_r, prop_r, x_r, prog_a, prop_a, x_a, ba_feature_maps = compute_ba_arrays(
             mcf_, train_df=tree_df, predict_df=fill_y_df, additional_data=additional_data,
             )
         del additional_data
@@ -199,12 +207,13 @@ def train_forest(mcf_: 'ModifiedCausalForest',
             # Estimate forest structure (regular, efficient IATE)
             if gen_cfg.with_output:
                 print(f'\nBuilding {splits+1} / {folds} forests, {round_}')
-            forest, x_name_mcf, report_ = build_forest(mcf_, tree_fold_df)
+            keep_oob = cf_cfg.vi_oob_yes and gen_cfg.with_output and reg_round and splits == 0
+            forest, x_name_mcf, report_ = build_forest(mcf_, tree_fold_df, keep_oob=keep_oob)
 
             if reg_round and splits == 0:
                 cf_cfg.x_name_mcf = x_name_mcf
             # Variable importance  ONLY REGULAR
-            if cf_cfg.vi_oob_yes and gen_cfg.with_output and reg_round and splits == 0:
+            if keep_oob:
                 time_start = time()
                 mcf_vi.variable_importance(mcf_, tree_fold_df, forest, x_name_mcf)
                 time_vi = time() - time_start
@@ -223,6 +232,23 @@ def train_forest(mcf_: 'ModifiedCausalForest',
                                                     x_ba_dat=x_ba_dat,
                                                     tv_scores_dc=tv_scores_main_dc,
                                                     )
+            if iv_donor_column is not None:
+                forest_dic['iv_donor_ids'] = fill_y_fold_df[iv_donor_column].to_numpy(copy=True)
+            if p_ba_cfg.yes:
+                forest_dic['ba_feature_map'] = ba_feature_maps[round_]
+                forest_dic['ba_ridge_multipliers'] = ba_feature_maps[round_].ridge_multipliers
+                residuals = ba_feature_maps[round_].residuals
+                if residuals is not None and folds > 1:
+                    source_index = fill_y_df.index if reg_round else tree_df.index
+                    chunk_index = (index_folds_y[splits] if reg_round
+                                   else index_folds_tr[splits])
+                    residual_rows = source_index.get_indexer(chunk_index)
+                    if len(residual_rows) != len(fill_y_fold_df) or np.any(residual_rows < 0):
+                        raise ValueError('Cannot align residuals with forest outcomes.')
+                    residuals = residuals[residual_rows]
+                forest_dic['ba_residuals'] = residuals
+                if ba_feature_maps[round_].residual_info.get('version_cells'):
+                    forest_dic['ba_residuals_by_version'] = True
             if tv_scores_version_by_round is not None:
                 scores_version = tv_scores_version_by_round[0 if reg_round else 1]
                 if scores_version is not None:
@@ -252,11 +278,16 @@ def train_forest(mcf_: 'ModifiedCausalForest',
             if gen_cfg.with_output and gen_cfg.verbose and mcf_.int_cfg.memory_print:
                 print_mememory_statistics(gen_cfg, 'Forest Building: End of forests loop.')
 
+    if p_ba_cfg.yes:
+        # Forest dictionaries retain only their aligned cache; avoid a second full-round copy.
+        for feature_map in ba_feature_maps.values():
+            feature_map.residuals = None
     return cf_cfg, p_ba_cfg, forest_list, time_vi, report
 
 
 def build_forest(mcf_: 'ModifiedCausalForest',
-                 tree_df: DataFrame,
+                 tree_df: DataFrame, *,
+                 keep_oob: bool = True,
                  ) -> tuple[list, list, dict]:
     """Build MCF (not yet populated by w and outcomes)."""
     int_cfg, gen_cfg = mcf_.int_cfg, mcf_.gen_cfg
@@ -269,8 +300,9 @@ def build_forest(mcf_: 'ModifiedCausalForest',
         raise RuntimeError('no_ray_in_forest_building=True conflicts with mp_use_old_ray=True.')
 
     (x_name, x_type, x_values, cf_cfg, pen_mult, data_np, y_i, y_nn_i, x_i, x_ind, x_ai_ind, d_i,
-     w_i, cl_i, d_grid_i,
-     ) = mcf_fo_data.prepare_data_for_forest(mcf_, tree_df)
+     w_i, (cluster_codes, n_clusters), d_grid_i,
+     ) = mcf_fo_data.prepare_data_for_forest(mcf_, tree_df, panel_sampling=gen_cfg.panel_in_rf)
+    tree_data = {'data_np': data_np, 'cluster_codes': cluster_codes}
 
     if gen_cfg.mp_parallel < 1.5:
         maxworkers = 1
@@ -290,9 +322,10 @@ def build_forest(mcf_: 'ModifiedCausalForest',
     child_seeds = np.random.SeedSequence(1233456).spawn(cf_cfg.boot)
 
     kw_tree = {'y_i': y_i, 'y_nn_i': y_nn_i, 'x_i': x_i, 'd_i': d_i, 'd_grid_i': d_grid_i,
-               'cl_i': cl_i, 'w_i': w_i, 'x_type': x_type, 'x_values': x_values, 'x_ind': x_ind,
-               'x_ai_ind': x_ai_ind, 'gen_cfg': gen_cfg, 'cf_cfg': cf_cfg, 'ct_cfg': mcf_.ct_cfg,
-               'pen_mult': pen_mult, 'cuda': cuda, 'cython': cython, 'bigdata_train': bigdata_train,
+               'n_clusters': n_clusters, 'w_i': w_i, 'x_type': x_type, 'x_values': x_values,
+               'x_ind': x_ind, 'x_ai_ind': x_ai_ind, 'gen_cfg': gen_cfg, 'cf_cfg': cf_cfg,
+               'ct_cfg': mcf_.ct_cfg, 'pen_mult': pen_mult, 'cuda': cuda, 'cython': cython,
+               'bigdata_train': bigdata_train, 'keep_oob': keep_oob,
                }
     if maxworkers == 1:
         iterator = range(cf_cfg.boot)
@@ -301,7 +334,7 @@ def build_forest(mcf_: 'ModifiedCausalForest',
                             dynamic_ncols=True,
                             )
         for idx in iterator:
-            forest[idx] = build_tree_mcf(data_np,
+            forest[idx] = build_tree_mcf(**tree_data,
                                          **kw_tree,
                                          boot=idx, seedseq=child_seeds[idx],
                                          zero_tol=int_cfg.zero_tol,
@@ -328,10 +361,10 @@ def build_forest(mcf_: 'ModifiedCausalForest',
                 if int_cfg.mem_object_store_1 is not None:
                     mcf_ray.print_object_store(gen_cfg, int_cfg.mem_object_store_1)
 
-                data_np_ref = mcf_ray.ray_put_all(data_np)
+                tree_data_ref = mcf_ray.ray_put_all(tree_data)
 
-                still_running = [ray_build_tree_mcf.remote(data_np_ref,
-                                                           **kw_tree,
+                still_running = [ray_build_tree_mcf.remote(tree_data_ref,
+                                                           kw_tree=kw_tree,
                                                            boot=boot, seedseq=child_seeds[boot],
                                                            zero_tol=int_cfg.zero_tol,
                                                            )
@@ -358,8 +391,8 @@ def build_forest(mcf_: 'ModifiedCausalForest',
                 finally:
                     if pbar is not None:
                         pbar.close()
-                (data_np_ref, finished_res, finished   # pylint: disable=unbalanced-tuple-unpacking
-                 ) = mcf_ray.ray_del_refs(data_np_ref,
+                (tree_data_ref, finished_res, finished  # pylint: disable=unbalanced-tuple-unpacking
+                 ) = mcf_ray.ray_del_refs(tree_data_ref,
                                           f1=finished_res, f2=finished,
                                           mp_ray_del=int_cfg.mp_ray_del,
                                           )
@@ -372,8 +405,7 @@ def build_forest(mcf_: 'ModifiedCausalForest',
                                     )
                 for idx in iterator:
                     forest[idx] = build_tree_mcf(
-                        data_np,
-                        **kw_tree,
+                        **tree_data, **kw_tree,
                         boot=idx, seedseq=child_seeds[idx],
                         zero_tol=int_cfg.zero_tol,
                         )
@@ -395,7 +427,7 @@ def build_forest(mcf_: 'ModifiedCausalForest',
                                             )
             try:
                 forest = build_forest_parallel(executor=executor,
-                                               data_np=data_np,
+                                               tree_data=tree_data,
                                                kw_tree=kw_tree,
                                                child_seeds=child_seeds,
                                                cf_cfg=cf_cfg,
@@ -423,9 +455,8 @@ def build_forest(mcf_: 'ModifiedCausalForest',
     return forest_final, x_name, report
 
 
-def build_forest_parallel(*,
-                          executor: ParallelExecutor,
-                          data_np: Any,
+def build_forest_parallel(*, executor: ParallelExecutor,
+                          tree_data: dict[str, NDArray[Any] | None],
                           kw_tree: dict[str, Any],
                           child_seeds: list[Any],
                           cf_cfg: Any,
@@ -435,10 +466,10 @@ def build_forest_parallel(*,
                           maxworkers: int=1,
                           ) -> list[Any]:
     """Build forest with backend-agnostic parallel tools and progress updates."""
-    data_np_handle = executor.put_shared(data_np, name='tree_build_data')
+    tree_data_handle = executor.put_shared(tree_data, name='tree_build_data')
 
     tasks = [TaskSpec(func=build_tree_mcf_backend,
-                      kwargs={'data_np': data_np_handle,
+                      kwargs={'tree_data': tree_data_handle,
                               'kw_tree': kw_tree,
                               'boot': boot,
                               'seedseq': child_seeds[boot],
@@ -475,29 +506,24 @@ def build_forest_parallel(*,
     return forest
 
 
-def build_tree_mcf_backend(*, data_np: Any,
+def build_tree_mcf_backend(*, tree_data: dict[str, NDArray[Any] | None],
                            kw_tree: dict[str, Any],
                            boot: int,
-                           seedseq: Any,
+                           seedseq: np.random.SeedSequence | int | None,
                            zero_tol: float,
-                           ) -> Any:
-    """Backend-agnostic tree builder for one subsampleing draw."""
-    return build_tree_mcf(data_np, **kw_tree, boot=boot, seedseq=seedseq, zero_tol=zero_tol)
+                           ) -> list[dict]:
+    """Build trees for one subsampling draw using the shared construction data."""
+    return build_tree_mcf(**tree_data, **kw_tree, boot=boot, seedseq=seedseq, zero_tol=zero_tol)
 
 
-def _ray_build_tree_mcf_impl(data_np, *,
-                             y_i, y_nn_i, x_i, d_i, d_grid_i, cl_i, w_i, x_type, x_values, x_ind,
-                             x_ai_ind, gen_cfg, cf_cfg, ct_cfg, boot, pen_mult, cuda, cython,
-                             bigdata_train, seedseq=None, zero_tol=1e-10,
-                             ):
-    """Prepare function for Ray (legacy version of ray only)."""
-    tree = build_tree_mcf(data_np,
-                          y_i=y_i, y_nn_i=y_nn_i, x_i=x_i, d_i=d_i, d_grid_i=d_grid_i, cl_i=cl_i,
-                          w_i=w_i, x_type=x_type, x_values=x_values, x_ind=x_ind, x_ai_ind=x_ai_ind,
-                          gen_cfg=gen_cfg, cf_cfg=cf_cfg, ct_cfg=ct_cfg, boot=boot,
-                          pen_mult=pen_mult, cuda=cuda, cython=cython, bigdata_train=bigdata_train,
-                          seedseq=seedseq, zero_tol=zero_tol,
-                          )
+def _ray_build_tree_mcf_impl(tree_data: dict[str, NDArray[Any] | None], *,
+                             kw_tree: dict[str, Any], boot: int,
+                             seedseq: np.random.SeedSequence | int | None = None,
+                             zero_tol: float = 1e-10,
+                             ) -> tuple[int, list[dict]]:
+    """Return the draw number with the result for the legacy Ray backend."""
+    tree = build_tree_mcf_backend(tree_data=tree_data, kw_tree=kw_tree, boot=boot,
+                                  seedseq=seedseq, zero_tol=zero_tol)
     return boot, tree
 
 
@@ -508,14 +534,15 @@ def build_tree_mcf(data_np: NDArray[np.floating], *,
                    y_i: int, y_nn_i: NDArray[np.intp],
                    x_i: NDArray[np.intp],
                    d_i: int, d_grid_i: int | None,
-                   cl_i: int | None, w_i: int | None,
+                   cluster_codes: NDArray[np.signedinteger] | None, n_clusters: int,
+                   w_i: int | None,
                    x_type: NDArray[np.int8],
                    x_values: list[list],
                    x_ind: NDArray[np.intp],
                    x_ai_ind: NDArray[np.intp] | list[int],
                    gen_cfg: 'GenCfg', cf_cfg: 'CfCfg', ct_cfg: 'CtGrid',
                    boot: int, pen_mult: float | np.floating, cuda: bool, cython: bool,
-                   bigdata_train: bool = False,
+                   bigdata_train: bool = False, keep_oob: bool = True,
                    seedseq: np.random.SeedSequence | int | None = None,
                    zero_tol: float = 1e-10,
                    ) -> list[dict]:
@@ -529,7 +556,8 @@ def build_tree_mcf(data_np: NDArray[np.floating], *,
     x_i : Position of Covariates.
     d_i : Position of Treatment.
     d_grid_i: Position of discretized treatments (continuous case)
-    cl_i : Position of Cluster variable.
+    cluster_codes : Dense integer cluster codes in construction-row order, or None.
+    n_clusters : Number of distinct clusters in this construction sample.
     x_type : List of INT. Type of variable: 0,1,2
     x_values: List of lists. Values of variable (if few or categorical)
     x_ind : List of INT. Identifier of variables
@@ -552,16 +580,17 @@ def build_tree_mcf(data_np: NDArray[np.floating], *,
         rng = np.random.default_rng(seed=(10+boot)**2+121)
     else:
         rng = np.random.default_rng(seed=seedseq)
-    if gen_cfg.panel_in_rf:
-        cl_unique = np.unique(data_np[:, cl_i])
-        n_cl = cl_unique.shape[0]
-        n_train = round(n_cl * cf_cfg.subsample_share_forest)
-        indices_cl = list(rng.choice(cl_unique, size=n_train, replace=False))
-        indices = [i for i in range(n_obs) if data_np[i, cl_i] in indices_cl]
+    if cluster_codes is not None:
+        n_train = round(n_clusters * cf_cfg.subsample_share_forest)
+        selected = np.zeros(n_clusters, dtype=bool)
+        selected[rng.choice(n_clusters, size=n_train, replace=False)] = True
+        in_sample = selected[cluster_codes]
+        indices = np.flatnonzero(in_sample)
+        indices_oob = np.flatnonzero(~in_sample)
     else:
         n_train = round(n_obs * cf_cfg.subsample_share_forest)
-        indices = list(rng.choice(n_obs, size=n_train, replace=False))
-    indices_oob = np.delete(np.arange(n_obs), indices, axis=0)
+        indices = rng.choice(n_obs, size=n_train, replace=False)
+        indices_oob = np.delete(np.arange(n_obs), indices, axis=0)
     tree_empty = mcf_fo_asdict.make_default_tree_dict(np.min(cf_cfg.n_min_values), len(x_i),
                                                       indices, indices_oob,
                                                       bigdata_train=bigdata_train,
@@ -582,7 +611,7 @@ def build_tree_mcf(data_np: NDArray[np.floating], *,
                                                 x_ind=x_ind, x_ai_ind=x_ai_ind, cf_cfg=cf_cfg,
                                                 gen_cfg=gen_cfg, ct_grid_nn_val=ct_cfg.grid_nn_val,
                                                 mmm=m_idx, n_min=n_min, alpha_reg=alpha_reg,
-                                                tree_dict_global=tree_empty,
+                                                tree_dict_global=tree_empty, keep_oob=keep_oob,
                                                 pen_mult=pen_mult, rng=rng, cuda=cuda,
                                                 cython=cython, zero_tol=zero_tol,
                                                 )
@@ -612,6 +641,7 @@ def build_single_tree(data: NDArray[np.float64], *,
                       rng: np.random.Generator,
                       cuda: bool,
                       cython: bool,
+                      keep_oob: bool = True,
                       zero_tol: float = 1e-10,
                       ) -> dict:
     """Build single tree given random sample split.
@@ -733,7 +763,11 @@ def build_single_tree(data: NDArray[np.float64], *,
                                              cf_cfg=cf_cfg, rng=rng, cuda=cuda, cython=cython,
                                              zero_tol=zero_tol,
                                              )
-    tree_dict = mcf_fo_asdict.cut_back_empty_cells_tree(tree_dict)
+    # All candidates for this draw use the same OOB observations for permutation importance.
+    tree_dict['oob_indices'] = tree_dict_global['oob_indices'] if keep_oob else None
+    tree_dict = mcf_fo_asdict.cut_back_empty_cells_tree(
+        tree_dict, keep_oob_leaves=keep_oob and gen_cfg.d_type == 'continuous',
+        )
 
     return tree_dict
 

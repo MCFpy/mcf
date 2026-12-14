@@ -9,7 +9,6 @@ Contains the functions needed for computing the GATEs.
 """
 from copy import copy, deepcopy
 from itertools import combinations
-from math import log10, isnan
 from os import listdir
 from pathlib import Path
 from textwrap import fill
@@ -18,10 +17,13 @@ import warnings
 
 import numpy as np
 from numpy.typing import NDArray
+from matplotlib.backend_bases import FigureManagerBase
+from matplotlib.figure import Figure
 import matplotlib.pyplot as plt
 import pandas as pd
 from scipy.stats import norm
 
+from mcf import mcf_version_inference as mcf_vi
 from mcf import mcf_estimation as mcf_est
 from mcf import mcf_general as mcf_gp
 from mcf import mcf_general_sys as mcf_sys
@@ -51,6 +53,7 @@ def make_gate_figures_discr(titel: str,
                             gate_type: str = 'GATE',
                             z_smooth: bool = False,
                             display_title: str | None = None,
+                            iv_labels: tuple[str, str] | None = None,
                             x_values_unord_org: dict | None = None,
                             ) -> Path:
     """Generate the figures for GATE results (discrete treatments).
@@ -67,16 +70,13 @@ def make_gate_figures_discr(titel: str,
     p_cfg : PCfg dataclass. Parameters.
     Additional keyword parameters.
     """
-    z_values = z_vals.copy()
-    if mcf_ps.find_precision(z_values) == 0:  # usually adjusted
-        z_values, z_name = mcf_gp.recode_if_all_prime(z_values.copy(),
-                                                      z_name,
-                                                      x_values_unord_org
-                                                      )
-    z_name_ = mcf_ps.del_added_chars(z_name, prime=True)
-    titel_f = titel.replace(' ', '')
-    titel_f = titel_f.replace('-', 'M')
-    titel_f = titel_f.replace('.', '')
+    if isinstance(z_type, (list, tuple, np.ndarray)):
+        z_type = z_type[0]
+    z_values, z_name_ = z_vals, mcf_ps.del_added_chars(z_name, prime=True)
+    if z_type > 0:
+        z_values, _ = mcf_gp.recode_if_all_prime(z_vals, z_name, x_values_unord_org)
+    x_values, tick_labels = gate_axis_values(z_values, z_smooth)
+    titel_f = gate_file_stem(titel)
 
     file_name_jpeg, file_name_pdf, file_name_csv = gate_fig_file_helper(p_cfg, gate_type, titel_f)
 
@@ -84,8 +84,6 @@ def make_gate_figures_discr(titel: str,
     ate_label = reference_label
     gate_str_y = label_y = 'Effect - average' if ate_se is None else 'Effect'
     ate *= np.ones((len(z_values), 1))
-    if isinstance(z_type, (list, tuple, np.ndarray)):
-        z_type = z_type[0]
     cint = norm.ppf(p_cfg.ci_level + 0.5 * (1 - p_cfg.ci_level))
     upper, lower = effects + stderr * cint, effects - stderr * cint
     if ate_se is not None:
@@ -121,26 +119,26 @@ def make_gate_figures_discr(titel: str,
             mcf_sys.delete_file_if_exists(file_name_f_pdf)
             figs.savefig(file_name_f_jpeg, dpi=int_cfg.dpi, bbox_inches='tight')
             figs.savefig(file_name_f_pdf, dpi=int_cfg.dpi, bbox_inches='tight')
-            if int_cfg.show_plots:
-                plt.show()
-            plt.close()
+            _finish_gate_figure(figs, int_cfg.show_plots)
         e_line, u_line, l_line = '_-', 'v-', '^-'
     else:
         e_line, u_line, l_line = 'o', 'v', '^'
     connect_y, connect_x = np.empty(2), np.empty(2)
     fig, axe = plt.subplots()
-    for idx, i_lab in enumerate(z_values):
+    for idx, i_lab in enumerate(x_values):
         connect_y[0], connect_y[1] = upper[idx], lower[idx]
         connect_x[0], connect_x[1] = i_lab, i_lab
         axe.plot(connect_x, connect_y, 'b-', linewidth=0.7)
-    axe.plot(z_values, effects, e_line + 'b', label=gate_str)
+    axe.plot(x_values, effects, e_line + 'b', label=gate_str)
     axe.set_ylabel(gate_str_y)
-    axe.plot(z_values, upper, u_line + 'b', label=label_ci_effect)
-    axe.plot(z_values, lower, l_line + 'b', label='_nolegend_')
-    axe.plot(z_values, ate, '-' + 'r', label=ate_label)
+    axe.plot(x_values, upper, u_line + 'b', label=label_ci_effect)
+    axe.plot(x_values, lower, l_line + 'b', label='_nolegend_')
+    axe.plot(x_values, ate, '-' + 'r', label=ate_label)
     if ate_se is not None:
-        axe.plot(z_values, ate_upper, '--' + 'r', label=label_ci_reference)
-        axe.plot(z_values, ate_lower, '--' + 'r', label='_nolegend_')
+        axe.plot(x_values, ate_upper, '--' + 'r', label=label_ci_reference)
+        axe.plot(x_values, ate_lower, '--' + 'r', label='_nolegend_')
+    if tick_labels is not None:
+        axe.set_xticks(x_values, tick_labels, rotation=30, ha='right')
     axe.legend(loc=int_cfg.legend_loc, shadow=True, fontsize=int_cfg.fontsize)
     titel_tmp = titel.replace('vs', ' vs ') if display_title is None else display_title
     axe.set_title(titel_tmp, fontsize=int_cfg.fontsize)
@@ -150,31 +148,51 @@ def make_gate_figures_discr(titel: str,
     mcf_sys.delete_file_if_exists(file_name_pdf)
     fig.savefig(file_name_jpeg, dpi=int_cfg.dpi, bbox_inches='tight')
     fig.savefig(file_name_pdf, dpi=int_cfg.dpi, bbox_inches='tight')
-    if int_cfg.show_plots:
-        plt.show()
-    else:
-        plt.close()
-    effects = effects.reshape(-1, 1)
-    upper, lower = upper.reshape(-1, 1), lower.reshape(-1, 1)
-    z_values_np = np.array(z_values, copy=True).reshape(-1, 1)
+    _finish_gate_figure(fig, int_cfg.show_plots, keep_interactive=True)
+    datasave = pd.DataFrame({'upper': upper.ravel(), 'effects': effects.ravel(),
+                             'lower': lower.ravel(), 'ate': ate.ravel()})
     if ate_se is not None:
-        ate_upper = ate_upper.reshape(-1, 1)
-        ate_lower = ate_lower.reshape(-1, 1)
-        effects_et_al = np.concatenate(
-            (upper, effects, lower, ate, ate_upper, ate_lower, z_values_np),
-            axis=1)
-        cols = ['upper', 'effects', 'lower', 'ate', 'ate_upper', 'ate_lower', 'z_values']
-    else:
-        cols = ['upper', 'effects', 'lower', 'ate', 'z_values']
-        effects_et_al = np.concatenate(
-            (upper, effects, lower, ate, z_values_np), axis=1)
-    datasave = pd.DataFrame(data=effects_et_al, columns=cols)
+        datasave['ate_upper'] = ate_upper.ravel()
+        datasave['ate_lower'] = ate_lower.ravel()
+    datasave['z_values'] = z_values
+    if iv_labels is not None:
+        datasave['treatment_comparison'], datasave['reference_population'] = iv_labels
     mcf_sys.delete_file_if_exists(file_name_csv)
     datasave.to_csv(file_name_csv, index=False)
 
     file_name = file_name_jpeg if file_name_f_jpeg is None else file_name_f_jpeg
 
     return file_name
+
+
+def _finish_gate_figure(fig: Figure, show_plots: bool, *, keep_interactive: bool = False) -> None:
+    """Display a saved GATE figure and release it when no GUI needs it."""
+    if show_plots:
+        backend = plt.get_backend().casefold()
+        if backend == 'inline' or backend.endswith('.backend_inline'):
+            # The notebook backend's pyplot.show() also closes the user's other figures.
+            from IPython.display import display
+            display(fig)
+        elif type(fig.canvas.manager).show is not FigureManagerBase.show:
+            plt.show()
+            if keep_interactive:
+                return
+    plt.close(fig)
+
+
+def gate_axis_values(z_values: list, z_smooth: bool) -> tuple[list | NDArray, list[str] | None]:
+    """Use labelled positions when a numerical axis cannot resolve the observed groups."""
+    values = np.asarray(z_values)
+    if z_smooth:
+        return z_values, None
+    if values.dtype.kind in 'biuf':
+        coordinates = values.astype(np.float64)
+        low, high = float(np.min(coordinates)), float(np.max(coordinates))
+        # Matplotlib expands nearly constant numerical axes relative to their magnitude.
+        if (len(z_values) == 1 or (len(np.unique(coordinates)) == len(z_values)
+                and high - low > 1e-12 * max(abs(low), abs(high)))):
+            return z_values, None
+    return np.arange(len(z_values)), [str(value) for value in z_values]
 
 
 def make_gate_figures_cont(titel: str,
@@ -186,6 +204,8 @@ def make_gate_figures_cont(titel: str,
                            ate: FloatScalar | None = None,
                            gate_type: str = 'GATE',
                            d_values: list | None = None,
+                           z_type: int = 0,
+                           z_smooth: bool = False,
                            x_values_unord_org: dict | None = None
                            ) -> Path:
     """Generate the figures for GATE results (continuous treatments).
@@ -199,17 +219,12 @@ def make_gate_figures_cont(titel: str,
     p_cfg : PCfg dataclass. Parameters.
     Additional keyword parameters.
     """
-    z_values = z_vals.copy()
-    if mcf_ps.find_precision(z_values) == 0:  # usually adjusted
-        _, z_name = mcf_gp.recode_if_all_prime(z_values.copy(),
-                                               z_name,
-                                               x_values_unord_org
-                                               )
-    z_name_ = mcf_ps.del_added_chars(z_name, prime=True)
+    z_values, z_name_ = z_vals, mcf_ps.del_added_chars(z_name, prime=True)
+    if z_type > 0:
+        z_values, _ = mcf_gp.recode_if_all_prime(z_vals, z_name, x_values_unord_org)
+    x_values, tick_labels = gate_axis_values(z_values, z_smooth)
     titel = 'Dose response ' + titel
-    titel_f = titel.replace(' ', '')
-    titel_f = titel_f.replace('-', 'M')
-    titel_f = titel_f.replace('.', '')
+    titel_f = gate_file_stem(titel)
 
     match gate_type:
         case 'GATE' | 'CBGATE' | 'BGATE' as gt:
@@ -221,129 +236,73 @@ def make_gate_figures_cont(titel: str,
                           'BGATE': 'avg(BGATE)'
                           }
             gate_str = gt if ate is not None else f'{gt}-{suffix_map[gt]}'
+            if ate is None and p_cfg.gates_minus_previous:
+                gate_str = f'{gt}(change)'
         case _:
             file_name_jpeg = file_name_pdf = gate_str = None
 
     fig, axe = plt.subplots(subplot_kw={"projection": "3d"})
     z_plt = np.transpose(effects)
-    x_plt, y_plt = np.meshgrid(z_values, d_values[1:])
+    x_plt, y_plt = np.meshgrid(x_values, d_values[1:])
     surf = axe.plot_surface(x_plt, y_plt, z_plt, cmap='coolwarm_r',
                             linewidth=0, antialiased=False)
     plt.title(titel)
-    axe.set_ylabel('Treatment levels')
-    axe.set_zlabel(gate_str)
+    axe.set_ylabel('Dose (upper endpoint)')
+    axe.set_zlabel(f'{gate_str} between adjacent doses')
+    if tick_labels is not None:
+        axe.set_xticks(x_values, tick_labels, rotation=30, ha='right')
     axe.set_xlabel(z_name_)
     fig.colorbar(surf, shrink=0.5, aspect=5)
     mcf_sys.delete_file_if_exists(file_name_jpeg)
     mcf_sys.delete_file_if_exists(file_name_pdf)
     fig.savefig(file_name_jpeg, dpi=int_cfg.dpi)
     fig.savefig(file_name_pdf, dpi=int_cfg.dpi)
-    if int_cfg.show_plots:
-        plt.show()
-    plt.close()
+    _finish_gate_figure(fig, int_cfg.show_plots)
 
     return file_name_jpeg
 
 
-def gate_tables_nice(p_cfg: 'PCfg', d_values: ListTupleNdArray, gate_type: str = 'GATE') -> None:
-    """
-    Show the nice tables.
-
-    Parameters
-    ----------
-    p_cfg : PCfg dataclass.
-        Parameters.
-    gate : Boolean. Optional.
-        Define is gate (True) or bgate/cbgate (False). The default is True.
-
-    Returns
-    -------
-    None.
-
-    """
-    match gate_type:
-        case 'GATE' | 'BGATE' | 'CBGATE' as gt:
-            folder = p_cfg.paths[f'{gt.lower()}_fig_pfad_csv']
-        case _:
-            raise ValueError('Wrong gate_type variable.')
-
-    try:
-        file_list = listdir(folder)
-    except OSError:
-        print(f'Folder {folder} not found.', f' No nice printing of {gate_type}')
-        return None
-
-    gate_tables_nice_by_hugo_bodory(folder, file_list, d_values)
+def gate_file_stem(title: str) -> str:
+    """Use the same filename convention for plot data and the compact tables."""
+    return title.replace(' ', '').replace('-', 'M').replace('.', '')
 
 
-def count_digits(x_tuple: tuple[int, ...]) -> int:
-    """
-    Count digits of numbers in tuple including minus signs.
-
-    Parameters
-    ----------
-    x_tuple : TUPLE
-        Integers of smallest treatment comparison group.
-
-    Returns
-    -------
-    digits : Integers
-        Digits of numbers in tuple.
-
-    """
-    digits = 0
-    for i in range(2):
-        if x_tuple[i] > 0:
-            digits += int(log10(x_tuple[i])) + 1
-        elif x_tuple[i] == 0:
-            digits += 1
-        else:
-            digits += int(log10(-x_tuple[i])) + 2  # +1 without minus sign
-
-    return digits
+def gate_tables_nice(p_cfg: 'PCfg', d_values: ListTupleNdArray, gate_type: str = 'GATE', *,
+                     prefixes: set[str] | None = None,
+                     treatment_names: list[str] | None = None,
+                     ) -> None:
+    """Write one compact table per grouping variable, outcome, reference and effect type."""
+    if gate_type not in ('GATE', 'BGATE', 'CBGATE'):
+        raise ValueError('Wrong gate_type variable.')
+    folder = p_cfg.paths[f'{gate_type.lower()}_fig_pfad_csv']
+    filenames = []
+    if prefixes is None:
+        try:
+            filenames = listdir(folder)
+        except OSError:
+            print(f'Folder {folder} not found.', f' No nice printing of {gate_type}')
+            return
+    gate_tables_nice_by_hugo_bodory(folder, filenames, d_values, prefixes=prefixes,
+                                    treatment_names=treatment_names)
 
 
-def gate_tables_nice_by_hugo_bodory(path: Path, filenames: Path, treatments: list[int]) -> None:
-    """
-    Generate a wrapper for tables.py.
-
-    Parameters
-    ----------
-    path : Pathlib object
-        Directory storing CSV files for GATEs or CBGATEs
-        For example: r'D:/uni/wia0/cbgate/csv
-    filenames : LIST
-         CSV file names including the extension '.csv'
-    treatments : Sorted LIST of integers
-        All possible treatment values.
-
-    Returns
-    -------
-        None
-
-    """
-    filenames = [f_name for f_name in filenames if f_name[0] != '_']
-    filenames.sort()
-    number_of_treatments = len(treatments)
-    treatments.sort()
-    combi = list(combinations(treatments, 2))
-    number_of_combi = len(combi)
-
-    params = {}  # Parameter dictionary
-    params['path'] = path
-    params['number_of_treatments'] = number_of_treatments
-    params['number_of_stats'] = 3  # Effects and lower/upper confidence bounds.
-    params['number_of_decimal_places'] = 3  # Decimals for statistics.
-    params['multiplier_rows'] = 2  # Multiplier to print confidence intervals.
-    params['combi'] = combi
-    params['number_of_combi'] = number_of_combi
-
-    # Length of file ending of first treatment combination
-    len_end = 13 + count_digits(combi[0])
-
-    for i_name in range(0, len(filenames), number_of_combi):
-        params['effect_name'] = filenames[i_name][:-len_end]
-        tables(params)
+def gate_tables_nice_by_hugo_bodory(path: Path, filenames: list[str], treatments: ListTupleNdArray,
+                                    *, prefixes: set[str] | None = None,
+                                    treatment_names: list[str] | None = None) -> None:
+    """Write the requested tables, or discover them from existing plot-data CSV files."""
+    comparisons = list(combinations(treatments, 2))
+    if not comparisons:
+        return
+    if prefixes is None:
+        first, second = comparisons[0]
+        suffix = gate_file_stem(f'{second}vs{first}') + 'plotdat.csv'
+        prefixes = {name[:-len(suffix)] for name in filenames
+                    if name.endswith(suffix) and not name.startswith('_')}
+    for prefix in sorted(prefixes):
+        tables({'path': path, 'effect_name': prefix, 'combi': comparisons,
+                'treatment_names': treatment_names, 'number_of_combi': len(comparisons),
+                'number_of_stats': 3,
+                'number_of_decimal_places': 3, 'multiplier_rows': 2})
 
 
 def generate_treatment_names(combi: Any) -> list[str]:
@@ -365,106 +324,63 @@ def generate_treatment_names(combi: Any) -> list[str]:
     return columns
 
 
-def generate_gate_table(params: dict, label_row: bool = False) -> pd.DataFrame:
-    """
-    Generate a dataframe.
-
-    The dataframe includes the effects and confidence bounds for all
-    possible combinations of treatment levels.
-
-    Parameters
-    ----------
-    params : dictionary
-        combi = LIST of tuples. Treatment combinations.
-        number_of_stats = INTEGER. Number of statisticss.
-        number_of_decimal_places = INTEGER. Decimal points.
-        directory_effect : STRING. Directory including CVS filename for table.
-        treatment_names : STRING. Names for comparisons of treatment groups.
-    label_row : BOOLEAN, optional
-        User-defined index for new dataframe. The default is False.
-
-    Returns
-    -------
-    df_new : PANDAS DATAFRAME
-        New dataframe.
-
-    """
+def generate_gate_table(params: dict, label_row: list | pd.Index | bool = False
+                        ) -> pd.DataFrame | None:
+    """Align each comparison's effect and confidence limits on the same group values."""
     name = params['directory_effect']
-
-    for i_co, j_co in enumerate(params['combi']):
-        if i_co == 0:
-            file_name = f'{name}{j_co[1]}vs{j_co[0]}plotdat.csv'
-            try:
-                data = pd.DataFrame(pd.read_csv(file_name))
-            except FileNotFoundError:
+    statistics = ['effects', 'lower', 'upper']
+    labels = list(params['treatment_names'])
+    # pandas 3.1 unified the CSV float parsers. Earlier versions need round-trip precision
+    # to retain adjacent group values when aligning treatment comparisons.
+    pandas_version = tuple(map(int, pd.__version__.split('.')[:2]))
+    read_options = {'float_precision': 'round_trip'} if pandas_version < (3, 1) else {}
+    comparisons = []
+    for idx, (lower, upper) in enumerate(params['combi']):
+        suffix = gate_file_stem(f'{upper}vs{lower}') + 'plotdat.csv'
+        try:
+            data = pd.read_csv(f'{name}{suffix}', **read_options)
+        except FileNotFoundError:
+            return None
+        if 'z_values' not in data and 'x_values' in data:
+            data = data.rename(columns={'x_values': 'z_values'})
+        data = data.set_index('z_values')
+        if data.empty or not data.index.is_unique or data.index.hasnans:
+            return None
+        if comparisons:
+            groups = comparisons[0].index
+            if len(data) != len(groups) or not groups.isin(data.index).all():
                 return None
-            if 'x_values' in data.columns:
-                data = data.rename(columns={'x_values': 'z_values'})
-            data['d'] = i_co
-        else:
-            file_name = f'{name}{j_co[1]}vs{j_co[0]}plotdat.csv'
-            try:
-                dat = pd.DataFrame(pd.read_csv(file_name))
-            except FileNotFoundError:
+            data = data.reindex(groups)
+        if 'reference_population' in data:
+            metadata = data[['treatment_comparison', 'reference_population']].drop_duplicates()
+            if len(metadata) != 1:
                 return None
-            if 'x_values' in dat.columns:
-                dat = dat.rename(columns={'x_values': 'z_values'})
-            dat['d'] = i_co
-            data = pd.concat((data, dat))
-    has_duplicates = data['z_values'].duplicated().any()
-    if has_duplicates:
-        return None
+            pair, reference = metadata.iloc[0]
+            labels[idx] = f'{pair} (reference population: {reference})'
+        comparisons.append(data[statistics])
 
-    data_0 = np.array(data.pivot(index='z_values', columns="d", values="effects"))
-    data_lower = np.array(data.pivot(index='z_values', columns="d", values="lower"))
-    data_upper = np.array(data.pivot(index='z_values', columns="d", values="upper"))
-    results = np.concatenate((data_0, data_lower, data_upper), axis=1)
-    df_new = pd.DataFrame(np.round(results, params['number_of_decimal_places']))
-    df_new.columns = params['number_of_stats'] * params['treatment_names']
-    if not label_row:
-        if len(params['combi']) > 1:
-            # dat.drop_duplicates(subset=['z_values'])
-            df_new.index = dat.z_values
-        else:
-            df_new.index = data.z_values
-    else:
-        df_new.index = label_row
-
-    return df_new
+    parts = [frame[stat] for stat in statistics for frame in comparisons]
+    result = pd.concat(parts, axis=1).round(params['number_of_decimal_places'])
+    result.columns = labels * len(statistics)
+    if label_row is not False:
+        result.index = label_row
+    return result
 
 
 def create_dataframe_for_results(data: pd.DataFrame, n_1: int = 2, n_2: int = 3) -> pd.DataFrame:
-    """
-    Create an empty dataframe.
-
-    Parameters
-    ----------
-    data : PANDAS DATAFRAME
-        Dateframe with treatment effects and confidence bounds.
-    n_1 : INTEGER, optional
-        Multiplier to increase the number of rows. The default is 2.
-    n_2 : INTEGER, optional
-        Constant by which the number of columns has to be divided to obtain
-        the number of columns with treatment effects only . Default: 3.
-
-    Returns
-    -------
-    df_empty : PANDAS DATAFRAME
-        Empty DataFrame with index and column names.
-
-    """
-    nrows = n_1 * data.shape[0]  # Number of rows for new dataframe.
-    ncols = int(data.shape[1] / n_2)  # Number of cols for new dataframe.
-    matrix = np.empty([nrows, ncols], dtype=np.float64)
-    df_empty = pd.DataFrame(matrix, dtype=object)
-    df_empty.columns = data.columns[:ncols]
-    # df_empty['idx'] = ''
-    df_empty['idx'] = 0.0
-    for i in range(0, len(df_empty), n_1):
-        df_empty.loc[i, 'idx'] = data.index[int(i / n_1)]
-    df_empty.set_index('idx', inplace=True)
-
-    return df_empty
+    """Allocate alternating effect and confidence-interval rows, preserving exact group labels."""
+    groups = data.index
+    filler = 0.0 if pd.api.types.is_float_dtype(groups.dtype) else 0
+    index = np.full(n_1 * len(groups), filler, dtype=object)
+    index[::n_1] = groups.to_numpy(dtype=object)
+    columns = data.columns[:data.shape[1] // n_2]
+    index_name = 'idx'
+    if len(columns) == 1 and pd.api.types.is_numeric_dtype(groups.dtype):
+        # Existing single-comparison tables leave the header empty for integral group values.
+        if (groups % 1 == 0).any():
+            index_name = None
+    return pd.DataFrame(index=pd.Index(index, name=index_name, dtype=object),
+                        columns=columns, dtype=object)
 
 
 def create_confidence_interval(x_var: FloatScalar, y_var: FloatScalar) -> str:
@@ -513,7 +429,8 @@ def tables(params: dict) -> None:
         None
 
     """
-    params['treatment_names'] = generate_treatment_names(params['combi'])
+    if params.get('treatment_names') is None:
+        params['treatment_names'] = generate_treatment_names(params['combi'])
     params['directory_effect'] = params['path'] / params['effect_name']
     stats_table = generate_gate_table(params)
     if stats_table is not None:
@@ -530,10 +447,6 @@ def tables(params: dict) -> None:
                     stats_table.iloc[int(k_int / params['multiplier_rows']),
                                      l_int + 2 * params['number_of_combi']])
                 d_f.iloc[int(k_int) + 1, l_int] = c_int
-            if not isnan(d_f.index[k_int]) and d_f.index[k_int] == int(d_f.index[k_int]):
-                # No decimal if int.
-                idx_list = d_f.index.tolist()
-                d_f.index = idx_list[:k_int] + [int(d_f.index[k_int])] + idx_list[int(k_int) + 1:]
         directory_table = params['path'] / ('_' + params['effect_name'] + '_table.csv')
         d_f.to_csv(directory_table)
 
@@ -560,6 +473,7 @@ def gate_effects_print(mcf_: 'ModifiedCausalForest', *,
     txt_all = effect_dic['txt_weights']
     m_ate_yes = effect_m_ate_dic is not None
     figure_list = []
+    table_prefixes = set()
     if m_ate_yes:
         y_pot_m_ate_all = effect_m_ate_dic['y_pot']
         y_pot_m_ate_var_all = effect_m_ate_dic['y_pot_var']
@@ -574,15 +488,25 @@ def gate_effects_print(mcf_: 'ModifiedCausalForest', *,
     d_values_dr = gate_est_dic['d_values_dr']
     treat_comp_label = gate_est_dic['treat_comp_label']
     treat_comp_display: list[str] = []
+    ref_pop_lab = gate_est_dic['ref_pop_lab']
+    ref_display_labels = ref_pop_lab
     if gen_cfg.with_output and not continuous:
-        labels_by_code = mcf_ps.treatment_label_map(mcf_)
+        if mcf_.gen_tv_cfg.yes:
+            main_labels, labels_by_code = mcf_ps.version_display_labels(
+                mcf_ps.version_treatment_map(mcf_))
+            ref_display_labels = ['All', *main_labels]
+        elif iv:
+            labels = mcf_ps.iv_treatment_labels(mcf_)
+            labels_by_code = {str(code): f'T{label}' for code, label in
+                              zip(d_values_dr, labels, strict=True)}
+        else:
+            labels_by_code = mcf_ps.treatment_label_map(mcf_)
         for comparison in treat_comp_label:
             left, right = comparison.split('vs')
             treat_comp_display.append(f'{labels_by_code[left]} vs {labels_by_code[right]}')
 
     no_of_out, var_cfg = gate_est_dic['no_of_out'], gate_est_dic['var_cfg']
     var_x_values, p_cfg = gate_est_dic['var_x_values'], gate_est_dic['p_cfg']
-    ref_pop_lab = gate_est_dic['ref_pop_lab']
     iv_lab = 'L' if iv else ''
     if p_cfg.gates_minus_previous:
         effect_type_label = iv_lab + gate_type, iv_lab + gate_type + '(change)'
@@ -599,10 +523,8 @@ def gate_effects_print(mcf_: 'ModifiedCausalForest', *,
         if gate_est_dic['smooth_yes']:
             z_smooth_l[zj_idx] = z_name in gate_est_dic['z_name_smooth']
 
-    old_filters = warnings.filters.copy()
-    warnings.filterwarnings('error', category=RuntimeWarning)
-    try:
-        for z_name_j, z_name in enumerate(var_cfg.z_name):
+    for z_name_j, z_name in enumerate(var_cfg.z_name):
+        with warnings.catch_warnings(action='error', category=RuntimeWarning):
             z_name_ = mcf_ps.del_added_chars(z_name, prime=True)
             z_type = z_type_l[z_name_j]
             y_pot = deepcopy(y_pot_all[z_name_j])
@@ -630,14 +552,14 @@ def gate_effects_print(mcf_: 'ModifiedCausalForest', *,
                     txt += '\n' + '-' * 100 + F'\nOutcome variable: {var_cfg.y_name[o_idx]}      '
                 for a_idx in range(gate_est_dic['no_of_tgates']):
                     if gen_cfg.with_output:
-                        txt += f'Reference population: {ref_pop_lab[a_idx]}'
+                        txt += f'Reference population: {ref_display_labels[a_idx]}'
                         txt += '\n' + '- ' * 50
                     ret_gate = [None for _ in range(no_of_zval)]
                     ret_gate_mate = [None for _ in range(no_of_zval)]
                     for zj_idx, _ in enumerate(z_values):
                         ret = mcf_est.effect_from_potential(
                             y_pot[zj_idx, a_idx, :, o_idx].reshape(-1),
-                            y_pot_var[zj_idx, a_idx, :, o_idx].reshape(-1),
+                            mcf_vi.take(y_pot_var, (zj_idx, a_idx, slice(None), o_idx)),
                             d_values_dr, continuous=continuous)
                         ret_gate[zj_idx] = ret
                         gate_z[zj_idx, o_idx, a_idx, :] = ret[0]
@@ -645,7 +567,7 @@ def gate_effects_print(mcf_: 'ModifiedCausalForest', *,
                         if m_ate_yes:
                             ret = mcf_est.effect_from_potential(
                                 y_pot_m_ate[zj_idx, a_idx, :, o_idx].reshape(-1),
-                                y_pot_m_ate_var[zj_idx, a_idx, :, o_idx].reshape(-1),
+                                mcf_vi.take(y_pot_m_ate_var, (zj_idx, a_idx, slice(None), o_idx)),
                                 d_values_dr, continuous=continuous
                                 )
                             gate_z_mate[zj_idx, o_idx, a_idx, :] = ret[0]
@@ -660,7 +582,7 @@ def gate_effects_print(mcf_: 'ModifiedCausalForest', *,
                                 )
                         txt += (f'\nHeterogeneity: {z_name_} Outcome: '
                                 + f'{var_cfg.y_name[o_idx]} Ref. pop.: '
-                                + f'{ref_pop_lab[a_idx]}\n')
+                                + f'{ref_display_labels[a_idx]}\n')
                         if z_type > 0:
                             z_values_org = (
                                 gate_est_dic['var_x_values_unord_org'][z_name_]
@@ -671,105 +593,117 @@ def gate_effects_print(mcf_: 'ModifiedCausalForest', *,
                             ret_gate, ret_gate_mate, z_values, gate_type, ate_type,
                             iv=iv,
                             gates_minus_previous=p_cfg.gates_minus_previous,
-                            z_values_org=z_values_org,
+                            z_values_org=z_values_org, z_smooth=z_smooth,
+                            comparison_labels=treat_comp_display if iv or mcf_.gen_tv_cfg.yes
+                            else None,
                             gen_tv_cfg_yes=mcf_.gen_tv_cfg.yes,
                             )
                         txt += '\n' + mcf_ps.print_se_info(p_cfg.cluster_std, p_cfg.se_boot_gate)
                         if not p_cfg.gates_minus_previous:
                             txt += mcf_ps.print_minus_ate_info(gen_cfg.weighted)
-            if gen_cfg.with_output:
-                for a_idx, a_lab in enumerate(ref_pop_lab):
-                    gatet_yes = not a_idx == 0
-                    for o_idx, o_lab in enumerate(var_cfg.y_name):
-                        for t_idx, t_lab in enumerate(treat_comp_label):
-                            for e_idx, e_lab in enumerate(effect_type_label):
-                                figure_disc = figure_cont = None
-                                if e_idx == 0:
-                                    effects = gate_z[:, o_idx, a_idx, t_idx]
-                                    ste = gate_z_se[:, o_idx, a_idx, t_idx]
-                                    ate_f = ate[o_idx, a_idx, t_idx]
-                                    ate_f_se = ate_se[o_idx, a_idx, t_idx]
+        if gen_cfg.with_output:
+            for a_idx, a_lab in enumerate(ref_pop_lab):
+                gatet_yes = not a_idx == 0
+                if iv and gatet_yes:
+                    # Keep filesystem identifiers numeric even for arbitrary treatment names.
+                    a_lab = str(d_values_dr[a_idx - 1])
+                for o_idx, o_lab in enumerate(var_cfg.y_name):
+                    for t_idx, t_lab in enumerate(treat_comp_label):
+                        # A single continuous-treatment surface shows all adjacent contrasts.
+                        if continuous and t_idx < len(treat_comp_label) - 1:
+                            continue
+                        for e_idx, e_lab in enumerate(effect_type_label):
+                            figure_disc = figure_cont = None
+                            if e_idx == 0:
+                                effects = gate_z[:, o_idx, a_idx, t_idx]
+                                ste = gate_z_se[:, o_idx, a_idx, t_idx]
+                                ate_f = ate[o_idx, a_idx, t_idx]
+                                ate_f_se = ate_se[o_idx, a_idx, t_idx]
+                            else:
+                                ate_f, ate_f_se = 0, None
+                                if m_ate_yes and not p_cfg.gates_minus_previous:
+                                    effects = gate_z_mate[:, o_idx, a_idx, t_idx]
+                                    ste = gate_z_mate_se[:, o_idx, a_idx, t_idx]
                                 else:
-                                    ate_f, ate_f_se = 0, None
-                                    if m_ate_yes and not p_cfg.gates_minus_previous:
-                                        effects = gate_z_mate[:, o_idx, a_idx, t_idx]
-                                        ste = gate_z_mate_se[:, o_idx, a_idx, t_idx]
-                                    else:
-                                        effects = ste = None
-                                z_values_f = var_x_values[z_name].copy()
+                                    effects = ste = None
+                            z_values_f = var_x_values[z_name].copy()
 
-                                if not continuous and effects is not None:
-                                    plot_effect = ('GATET' if gatet_yes and gate_type == 'GATE'
-                                                   else gate_type
-                                                   )
-                                    plot_reference = ('ATET' if gatet_yes and gate_type == 'GATE'
-                                                      else 'ATE'
-                                                      )
-                                    plot_effect = iv_lab + plot_effect
-                                    plot_reference = iv_lab + plot_reference
-                                    if e_idx == 1:
-                                        if gate_type != 'GATE':
-                                            plot_reference = f'avg.({plot_effect})'
-                                        plot_effect = f'{plot_effect}-{plot_reference}'
-                                        plot_reference = '_nolegend_'
-                                    ref_display = 'All' if a_idx == 0 else f'T{a_lab}'
-                                    title_parts = (f'{plot_effect}: {treat_comp_display[t_idx]}',
-                                                   f'Outcome: {o_lab}; grouped by: {z_name_}',
-                                                   f'Reference population: {ref_display}',
-                                                   )
-                                    display_title = '\n'.join(fill(part, width=70)
-                                                             for part in title_parts)
-                                    figure_disc = make_gate_figures_discr(
-                                        e_lab + ' ' + z_name_ + ' ' + a_lab + ' ' + o_lab + ' '
-                                        + t_lab,
-                                        z_name, z_values_f, z_type,
-                                        effects=effects, stderr=ste, int_cfg=int_cfg, p_cfg=p_cfg,
-                                        effect_label=plot_effect, reference_label=plot_reference,
-                                        display_title=display_title,
-                                        ate=ate_f, ate_se=ate_f_se, gate_type=gate_type,
-                                        z_smooth=z_smooth,
-                                        x_values_unord_org=gate_est_dic['var_x_values_unord_org']
-                                        )
-                                if continuous and t_idx == len(treat_comp_label)-1:
-                                    if e_idx == 0:
-                                        ate_f = ate[o_idx, a_idx, :]
-                                        effects = gate_z[:, o_idx, a_idx, :]
-                                    else:
-                                        ate_f = None
-                                        effects = gate_z_mate[:, o_idx, a_idx, :]
-                                    figure_cont = make_gate_figures_cont(
-                                        e_lab + ' ' + z_name_ + ' ' + a_lab + ' ' + o_lab, z_name,
-                                        z_values_f,
-                                        effects=effects, int_cfg=int_cfg, p_cfg=p_cfg, ate=ate_f,
-                                        gate_type=gate_type, d_values=d_values_dr,
-                                        x_values_unord_org=gate_est_dic['var_x_values_unord_org'],
-                                        )
-                                figure_file = figure_disc if figure_cont is None else figure_cont
-                                reference_label = str(d_values_dr[0])
-                                vs0 = continuous or t_lab.endswith('vs' + reference_label)
-                                if a_idx == 0 and vs0 and ((m_ate_yes and e_idx == 1)
-                                                           or (not m_ate_yes and e_idx == 0)
-                                                           ):
-                                    figure_list.append(figure_file)
+                            if not continuous and effects is not None:
+                                plot_effect = ('GATET' if gatet_yes and gate_type == 'GATE'
+                                               else gate_type
+                                               )
+                                plot_reference = ('ATET' if gatet_yes and gate_type == 'GATE'
+                                                  else 'ATE'
+                                                  )
+                                plot_effect = iv_lab + plot_effect
+                                plot_reference = iv_lab + plot_reference
+                                if e_idx == 1:
+                                    if gate_type != 'GATE':
+                                        plot_reference = f'avg.({plot_effect})'
+                                    plot_effect = f'{plot_effect}-{plot_reference}'
+                                    plot_reference = '_nolegend_'
+                                ref_display = ('All' if a_idx == 0
+                                               else f'T{ref_display_labels[a_idx]}')
+                                title_parts = (f'{plot_effect}: {treat_comp_display[t_idx]}',
+                                               f'Outcome: {o_lab}; grouped by: {z_name_}',
+                                               f'Reference population: {ref_display}',
+                                               )
+                                display_title = '\n'.join(fill(part, width=70)
+                                                         for part in title_parts)
+                                prefix = f'{e_lab} {z_name_} {a_lab} {o_lab} '
+                                table_prefixes.add(gate_file_stem(prefix))
+                                figure_disc = make_gate_figures_discr(
+                                    prefix + t_lab,
+                                    z_name, z_values_f, z_type,
+                                    effects=effects, stderr=ste, int_cfg=int_cfg, p_cfg=p_cfg,
+                                    effect_label=plot_effect, reference_label=plot_reference,
+                                    display_title=display_title,
+                                    iv_labels=(treat_comp_display[t_idx], ref_display)
+                                    if iv else None,
+                                    ate=ate_f, ate_se=ate_f_se, gate_type=gate_type,
+                                    z_smooth=z_smooth,
+                                    x_values_unord_org=gate_est_dic['var_x_values_unord_org']
+                                    )
+                            if continuous and (e_idx == 0 or m_ate_yes):
+                                if e_idx == 0:
+                                    ate_f = ate[o_idx, a_idx, :]
+                                    effects = gate_z[:, o_idx, a_idx, :]
+                                else:
+                                    ate_f = None
+                                    effects = gate_z_mate[:, o_idx, a_idx, :]
+                                figure_cont = make_gate_figures_cont(
+                                    e_lab + ' ' + z_name_ + ' ' + a_lab + ' ' + o_lab, z_name,
+                                    z_values_f,
+                                    effects=effects, int_cfg=int_cfg, p_cfg=p_cfg, ate=ate_f,
+                                    gate_type=gate_type, d_values=d_values_dr,
+                                    z_type=z_type, z_smooth=z_smooth,
+                                    x_values_unord_org=gate_est_dic['var_x_values_unord_org'],
+                                    )
+                            figure_file = figure_disc if figure_cont is None else figure_cont
+                            reference_label = str(d_values_dr[0])
+                            vs0 = continuous or t_lab.endswith('vs' + reference_label)
+                            if a_idx == 0 and vs0 and ((m_ate_yes and e_idx == 1)
+                                                       or (not m_ate_yes and e_idx == 0)
+                                                       ):
+                                figure_list.append(figure_file)
 
-            gate[z_name_j], gate_se[z_name_j] = gate_z, gate_z_se
-            if m_ate_yes:
-                gate_diff[z_name_j] = gate_z_mate
-                gate_se_diff[z_name_j] = gate_z_mate_se
+        gate[z_name_j], gate_se[z_name_j] = gate_z, gate_z_se
+        if m_ate_yes:
+            gate_diff[z_name_j] = gate_z_mate
+            gate_se_diff[z_name_j] = gate_z_mate_se
+        else:
+            gate_diff = gate_se_diff = None
+        if gen_cfg.with_output:
+            if gate_type in ('CBGATE', 'BGATE'):
+                mcf_ps.print_mcf(gen_cfg, txt, summary=True)
             else:
-                gate_diff = gate_se_diff = None
-            if gen_cfg.with_output:
-                if gate_type in ('CBGATE', 'BGATE'):
-                    mcf_ps.print_mcf(gen_cfg, txt, summary=True)
-                else:
-                    mcf_ps.print_mcf(gen_cfg, txt_weight + txt, summary=False)
-                    mcf_ps.print_mcf(gen_cfg, txt, summary=True, non_summary=False)
+                mcf_ps.print_mcf(gen_cfg, txt_weight + txt, summary=False)
+                mcf_ps.print_mcf(gen_cfg, txt, summary=True, non_summary=False)
 
-    finally:
-        warnings.filters = old_filters
-    # warnings.resetwarnings()
-    if gen_cfg.with_output:
-        gate_tables_nice(p_cfg, gate_est_dic['d_values'], gate_type=gate_type)
+    if gen_cfg.with_output and not continuous:
+        gate_tables_nice(p_cfg, gate_est_dic['d_values'], gate_type=gate_type,
+                         prefixes=table_prefixes,
+                         treatment_names=treat_comp_display if mcf_.gen_tv_cfg.yes else None)
 
     return gate, gate_se, gate_diff, gate_se_diff, figure_list
 

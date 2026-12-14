@@ -9,6 +9,9 @@ Created on Mon Dec  4 14:34:33 2023
 """
 from __future__ import annotations
 
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from typing import Any
 
 import numpy as np
@@ -31,6 +34,62 @@ def require_torch() -> Any:
 def torch_available() -> bool:
     """Return True if PyTorch is importable."""
     return torch is not None
+
+
+def selected_cuda_devices(limit: int | None = None) -> tuple[torch.device, ...]:
+    """Select visible CUDA devices for this run, starting with the caller's current device."""
+    if torch is None or not torch.cuda.is_available():
+        return ()
+    count = torch.cuda.device_count()
+    if count == 0:
+        return ()
+
+    try:
+        current = torch.cuda.current_device()
+    except AssertionError:
+        current = 0
+    if not 0 <= current < count:
+        current = 0
+    indices = [current, *(index for index in range(count) if index != current)]
+    return tuple(torch.device('cuda', index) for index in indices[:limit])
+
+
+def run_on_devices[Result](devices: tuple[torch.device, ...],
+                           worker: Callable[[int, torch.device], Result], *,
+                           executor: ThreadPoolExecutor | None = None) -> list[Result]:
+    """Run one worker per selected device and return results in device order."""
+    if not devices:
+        return []
+
+    def run(index: int) -> Result:
+        device = devices[index]
+        binding = torch.cuda.device(device) if device.type == 'cuda' else nullcontext()
+        with binding:
+            return worker(index, device)
+
+    if len(devices) == 1:
+        return [run(0)]
+
+    # PyTorch's autocast setting is thread-local. Preserve the precision of a one-device run.
+    kind = devices[0].type
+    amp = torch.is_autocast_enabled() if kind == 'cuda' else torch.is_autocast_enabled(kind)
+    dtype = None
+    if amp:
+        dtype = (torch.get_autocast_dtype(kind) if hasattr(torch, 'get_autocast_dtype')
+                 else torch.get_autocast_gpu_dtype())
+    cache_enabled = torch.is_autocast_cache_enabled()
+    inference = torch.is_inference_mode_enabled()
+    grad_enabled = torch.is_grad_enabled()
+
+    def run_thread(index: int) -> Result:
+        with (torch.inference_mode(inference), torch.set_grad_enabled(grad_enabled),
+              torch.autocast(kind, dtype=dtype, enabled=amp, cache_enabled=cache_enabled)):
+            return run(index)
+
+    if executor is not None:
+        return list(executor.map(run_thread, range(len(devices))))
+    with ThreadPoolExecutor(max_workers=len(devices)) as pool:
+        return list(pool.map(run_thread, range(len(devices))))
 
 
 def tdtype(type_: str = 'float', precision: int = 32) -> torch.dtype:

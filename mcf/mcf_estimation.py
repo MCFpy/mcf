@@ -18,6 +18,8 @@ from sklearn.base import BaseEstimator, is_classifier
 from sklearn.preprocessing import StandardScaler
 from sklearn.ensemble import RandomForestClassifier
 
+from mcf.mcf_cluster_inference import score_variance
+from mcf import mcf_version_inference as mcf_vi
 from mcf import mcf_print_stats as mcf_ps
 from mcf import mcf_estimation_generic as mcf_est_g
 
@@ -31,15 +33,15 @@ type ScoreInst =  BaseEstimator | float | np.floating | int | np.integer | None
 type ScoreScaler = StandardScaler | None
 
 
-def effect_from_potential(
-        pot_y: NDArray[Any],
-        pot_y_var: NDArray[Any],
+def effect_from_potential(pot_y: NDArray[Any],
+        pot_y_var: mcf_vi.Variance,
         d_values_in: list[int, float] | NDArray[np.floating | np.integer], *,
         se_yes: bool = True,
         continuous: bool = False,
         return_comparison: bool = True,
         sequential: bool = False,
         sequential_dic: dict | None = None,
+        effect_var: NDArray[Any] | None = None,
         d_sub_values: list[int, float] | NDArray[np.floating | np.integer] | None = None,
         ) -> tuple[NDArray[Any],
                    NDArray[Any] | list[Any] | None,
@@ -71,13 +73,18 @@ def effect_from_potential(
     d_values = d_values_in if d_sub_values is None else joint_d_values(
         d_values_in, d_sub_values)
 
+    if effect_var is not None and (continuous or sequential):
+        raise ValueError('Explicit effect variances require discrete treatment contrasts.')
+    if effect_var is not None and effect_var.shape != (len(d_values) * (len(d_values)-1) // 2,):
+        raise ValueError('Incorrect effect variance shape or comparison count.')
+
     if sequential:
         if continuous:
             raise NotImplementedError('QIATEs are not yet implemented for continuous treatments.')
         # dim of pot_y: (no_of_comparisons, 2)
         est = pot_y[:, 1] - pot_y[:, 0]
         if se_yes:
-            var = pot_y_var[:, 1] + pot_y_var[:, 0]
+            var = mcf_vi.pair_variance(pot_y_var, 0, 1, axis=1)
             stderr, t_val, p_val = compute_inference(est, var)
         else:
             stderr = t_val = p_val = None
@@ -94,33 +101,9 @@ def effect_from_potential(
             comparison = None
     else:
         if continuous:
-            # This legazy code for the continuous case is not yet optimized
-            # no_of_comparisons = len(d_values) - 1
-            # est = np.empty(no_of_comparisons)
-            # if se_yes:
-            #     var = np.empty_like(est)
-            # comparison = [None for _ in range(no_of_comparisons)]
-            # j = 0
-            # for idx, treat1 in enumerate(d_values):
-            #     for jnd, treat2 in enumerate(d_values):
-            #         if jnd <= idx:
-            #             continue
-            #         est[j] = pot_y[jnd] - pot_y[idx]
-            #         if se_yes:
-            #             var[j] = pot_y_var[jnd] + pot_y_var[idx]
-            #         comparison[j] = [treat2, treat1]
-            #         j += 1
-            #         break
-            # if se_yes:
-            #     stderr, t_val, p_val = compute_inference(est, var)
-            # else:
-            #     stderr = t_val = p_val = None
-            # Adjacent differences only (same semantics as legacy loop)
             est = pot_y[1:] - pot_y[:-1]
             if se_yes:
-                var = pot_y_var[1:] + pot_y_var[:-1]
-                # guard tiny negative variance due to roundoff)
-                var = np.maximum(var, 0)
+                var = mcf_vi.adjacent_effect_variance(pot_y_var)
                 stderr, t_val, p_val = compute_inference(est, var)
             else:
                 stderr = t_val = p_val = None
@@ -139,7 +122,8 @@ def effect_from_potential(
             idx, jnd = np.triu_indices(no_of_treat, k=1)
             est = pot_y[jnd] - pot_y[idx]
             if se_yes:
-                var = pot_y_var[jnd] + pot_y_var[idx]
+                var = (mcf_vi.effect_variance(pot_y_var) if effect_var is None
+                       else effect_var)
                 stderr, t_val, p_val = compute_inference(est, var)
             else:
                 stderr = t_val = p_val = None
@@ -215,7 +199,7 @@ def compute_inference_080(estimate: NDArray[Any],
 
 def compute_inference(estimate: NDArray[Any],
                       variance: NDArray[Any], *,
-                      var_floor: float = 1e-6
+                      var_floor: float = 0.0
                       ) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any]]:
     """Compute inference."""
     est = np.array(estimate, dtype=float, copy=True)  # local copy
@@ -260,22 +244,25 @@ def aggregate_pots(mcf_: 'ModifiedCausalForest',
         effect_dic['y_pot'] = [y_pot[idx] + val for idx, val in enumerate(y_pot_f)]
         if y_pot_var_f is not None:
             y_pot_var = deepcopy(effect_dic['y_pot_var'])
-            effect_dic['y_pot_var'] = [y_pot_var[idx] + val for idx, val in enumerate(y_pot_var_f)]
+            effect_dic['y_pot_var'] = [mcf_vi.add(y_pot_var[idx], val)
+                                     for idx, val in enumerate(y_pot_var_f)]
     else:
         effect_dic['y_pot'] += y_pot_f
         if y_pot_var_f is not None:
-            effect_dic['y_pot_var'] += y_pot_var_f
+            effect_dic['y_pot_var'] = mcf_vi.add(effect_dic['y_pot_var'], y_pot_var_f)
     if last_fold:   # counting folds starts with 0
         if pot_is_list:
             y_pot = deepcopy(effect_dic['y_pot'])
             effect_dic['y_pot'] = [x / (fold + 1) for x in y_pot]
             if y_pot_var_f is not None:
                 y_pot_var = deepcopy(effect_dic['y_pot_var'])
-                effect_dic['y_pot_var'] = [x / ((fold + 1) ** 2) for x in y_pot_var]
+                effect_dic['y_pot_var'] = [mcf_vi.scale(x, 1 / ((fold + 1) ** 2))
+                                         for x in y_pot_var]
         else:
             effect_dic['y_pot'] /= (fold + 1)
             if y_pot_var_f is not None:
-                effect_dic['y_pot_var'] /= ((fold + 1) ** 2)
+                effect_dic['y_pot_var'] = mcf_vi.scale(
+                    effect_dic['y_pot_var'], 1 / ((fold + 1) ** 2))
     if pot_is_list:
         txt_all = deepcopy(effect_dic['txt_weights'])
         effect_dic['txt_weights'] = [txt_all[idx] + w_text + val for idx, val in enumerate(txt)]
@@ -300,10 +287,10 @@ def average_vals(dict_list: dict) -> dict:
             for idx, est0_ in enumerate(est0):
                 est[idx] = (est0_ + est1[idx]) / 2
                 if var0 is not None:
-                    var[idx] = (var0[idx] + var1[idx]) / 2
+                    var[idx] = mcf_vi.scale(mcf_vi.add(var0[idx], var1[idx]), 0.5)
         else:
             est = (est0 + est1) / 2
-            var = (var0 + var1) / 2 if var0 is not None else None
+            var = mcf_vi.scale(mcf_vi.add(var0, var1), 0.5) if var0 is not None else None
 
         return est, var
 
@@ -358,6 +345,8 @@ def weight_var(w0_dat: NDArray[Any],
                p_cfg: 'PCfg', *,
                normalize: bool = True,
                w_for_diff: NDArray[Any] | None = None,
+               w_reference: NDArray[Any] | None = None,
+               unit_reference: bool = False,
                bootstrap: int = 0,
                keep_some_0: bool = False,
                se_yes: bool = True,
@@ -365,6 +354,8 @@ def weight_var(w0_dat: NDArray[Any],
                zero_tol: float = 1e-10,
                sum_tol: float = 1e-8,
                residual_dat: NDArray[Any] | None = None,
+               auxiliary_residuals: bool = False,
+               keep_point_weights: bool = False,
                seed: int = 123345,
                min_obs: int = 5,
                ) -> tuple[NDArray[Any] | float, NDArray[Any] | float | None, NDArray[Any],]:
@@ -379,7 +370,9 @@ def weight_var(w0_dat: NDArray[Any],
     normalize : Boolean. Normalisation. Default is True.
     w_for_diff : Numpy array. weights used for difference when clustering.
                  Default is None.
-    no_agg :   Boolean. No aggregation of weights. Default is False.
+    w_reference : Numpy array or None. Weights of the subtracted normalized mean.
+                  Supply with normalize=False for joint contrast inference.
+    unit_reference : Boolean. Both components of the contrast represent unit-mass means.
     bootstrap: Int. If > 1: Use bootstrap instead for SE estimation.
     keep_some_0, se_yes, keep_all: Booleans.
     ...
@@ -387,8 +380,35 @@ def weight_var(w0_dat: NDArray[Any],
     Returns
     -------
     est, variance, w_ret
+
+    Notes
+    -----
+    For analytic SEs of normalized means, center outcomes at their weighted mean
+    before estimating conditional moments or weighted contributions. This is a
+    ratio linearization; point estimates use the original outcomes. Auxiliary
+    residuals change only the analytic variance. With keep_point_weights, the BA
+    point estimate uses every supplied coefficient; variance filtering is unchanged.
+    With w_reference, use joint ratio linearisation for a difference of normalised
+    means unless auxiliary residuals are supplied. IV-scaled weights retain their
+    existing variance calculation.
     """
-    w_dat = w0_dat.copy()
+    if w_reference is not None:
+        if normalize or w_for_diff is not None:
+            raise ValueError('Contrast inference requires normalize=False and w_for_diff=None.')
+        return weight_var_contrast(w0_dat, y_dat, cl_dat, p_cfg, w_reference,
+                                  bootstrap=bootstrap, keep_some_0=keep_some_0, se_yes=se_yes,
+                                  keep_all=keep_all, zero_tol=zero_tol, sum_tol=sum_tol,
+                                  seed=seed, min_obs=min_obs, residual_dat=residual_dat,
+                                  unit_reference=unit_reference)
+
+    if (p_cfg.cluster_std and cl_dat is not None and bootstrap < 1
+            and w_for_diff is None):
+        return weight_var_clustered(w0_dat, y_dat, cl_dat, p_cfg,
+                                    normalize=normalize, keep_some_0=keep_some_0, se_yes=se_yes,
+                                    keep_all=keep_all, zero_tol=zero_tol, sum_tol=sum_tol,
+                                    residual_dat=residual_dat, seed=seed, min_obs=min_obs)
+
+    w_dat = np.array(w0_dat, dtype=np.float64 if normalize else None, copy=True)
 
     if p_cfg.cluster_std and cl_dat is not None and bootstrap < 1:
         r_dat = None if residual_dat is None else residual_dat.copy()
@@ -404,29 +424,35 @@ def weight_var(w0_dat: NDArray[Any],
     if not se_yes:
         keep_some_0, bootstrap = False, 0
 
+    origin = 0.
     if normalize:
-        sum_w_dat = np.abs(w_dat.sum())
-        if not ((-sum_tol < sum_w_dat < sum_tol) or (1-sum_tol < sum_w_dat < 1+sum_tol)):
-            w_dat /= sum_w_dat
-    w_ret = np.copy(w_dat)
+        total = w_dat.sum()
+        if abs(total) > sum_tol:
+            w_dat /= abs(total)
+            # Restore the common level exactly, including when small coefficients are filtered.
+            first = 0 if abs(w_dat[0]) > zero_tol else np.argmax(np.abs(w_dat))
+            anchor = np.asarray(y_dat[first], dtype=np.float64)
+            y_dat = np.subtract(y_dat, anchor, dtype=np.float64)
+            origin = anchor if total > 0 else -anchor
+    w_ret = w_dat  # Already a private copy, in the original observation order.
 
-    if (residual_dat is not None and bootstrap < 2
-            and np.any(np.abs(w_dat * residual_dat) > zero_tol)):
-        # Versions estimator
-        est = np.dot(w_dat, y_dat)
-        if se_yes:
-            var = np.dot(w_dat**2, residual_dat**2)  # Variance formula for OLS and Ridge regression
+    residual_vec = None if residual_dat is None else np.asarray(residual_dat).reshape(-1)
+    if residual_vec is not None and residual_vec.shape != w_dat.shape:
+        raise ValueError('Residuals and estimation weights must have equal length.')
 
-            return  est, var, w_ret
-
-        return  est, None, w_ret
+    if residual_vec is not None and bootstrap < 2 and not auxiliary_residuals:
+        # Preserve the existing treatment-version regression residual path.
+        est = np.asarray(origin).item() + np.dot(w_dat, np.asarray(y_dat).reshape(-1))
+        variance = np.dot(w_dat**2, residual_vec**2) if se_yes else None
+        return est, variance, w_ret
 
     # Early fast-path (no SEs, no bootstrap, no conditional var, no clustering)
     if ((not se_yes) and (bootstrap < 1) and (not p_cfg.cond_var) and (not p_cfg.cluster_std)):
-        est = float(w_dat @ y_dat)
+        est = float(origin + w_dat @ y_dat)
 
         return est, None, w_ret
 
+    est_full = origin + np.dot(w_dat, y_dat) if keep_point_weights else None
     if keep_all:
         w_nonzero = np.ones_like(w_dat, dtype=bool)
     else:
@@ -453,7 +479,27 @@ def weight_var(w0_dat: NDArray[Any],
         w_dat2, y_dat = w_dat[w_nonzero], y_dat[w_nonzero]
 
     obs = len(w_dat2)
-    est = np.dot(w_dat2, y_dat)
+    est = est_full if keep_point_weights else np.dot(w_dat2, y_dat)
+    if not keep_point_weights and obs and normalize and abs(total) > sum_tol:
+        if only_copy:
+            est += origin
+        else:
+            # Thresholding can change the mass represented by the retained coefficients.
+            retained = w_dat2.sum()
+            if abs(retained) > sum_tol:
+                est = origin + est * (np.sign(total) / retained)
+            else:
+                est += anchor * retained
+
+    if residual_vec is not None and bootstrap < 2 and auxiliary_residuals:
+        # Variance uses every supplied coefficient independently of point filtering.
+        # Include every supplied coefficient, including small and signed weights.
+        if se_yes:
+            contributions = np.asarray(w_dat, dtype=np.float64) * residual_vec
+            variance = float(np.dot(contributions, contributions))
+        else:
+            variance = None
+        return est, variance, w_ret
 
     if obs < min_obs:
         variance = np.nan if se_yes else None
@@ -482,19 +528,25 @@ def weight_var(w0_dat: NDArray[Any],
                     idx = rng.integers(0, high=obs, size=obs)
                 w_b = w_dat2[idx].copy()
                 if normalize:
-                    sum_w_b = np.abs(np.sum(w_b))
-                    if not ((-sum_tol < sum_w_b < sum_tol) or (1-sum_tol < sum_w_b < 1+sum_tol)):
-                        w_b /= sum_w_b
+                    sum_w_b = np.sum(w_b)
+                    if abs(sum_w_b) <= sum_tol:
+                        return est, np.nan, w_ret
+                    w_b /= sum_w_b
                 est_b[b_idx] = np.dot(w_b, y_dat[idx])
             variance = np.var(est_b)
         else:
+            y_var = np.asarray(y_dat).reshape(-1)
+            sum_w_var = np.sum(w_dat2)
+            if normalize and abs(sum_w_var) > sum_tol:
+                # Linearize the normalized mean: w_i * (y_i - weighted_mean).
+                y_var = y_var - np.dot(w_dat2, y_var) / sum_w_var
             if p_cfg.cond_var:
-                sort_ind = np.argsort(w_dat2)
-                y_s, w_s = y_dat[sort_ind], w_dat2[sort_ind]
+                sort_ind = np.argsort(w_dat2, kind='stable')
+                y_s, w_s = y_var[sort_ind], w_dat2[sort_ind]
                 if p_cfg.knn:
                     k = int(round(p_cfg.knn_const * np.sqrt(obs) * 2))
                     k = max(p_cfg.knn_min_k, min(k, obs // 2))
-                    exp_y_cond_w, var_y_cond_w = mcf_est_g.moving_avg_mean_var(y_s, k)
+                    exp_y_cond_w, var_y_cond_w = mcf_est_g.knn_weight_moments(y_s, w_s, k)
                 else:
                     band = (mcf_est_g.bandwidth_nw_rule_of_thumb(w_s, kernel=p_cfg.nw_kern,
                                                                  zero_tol=zero_tol,
@@ -506,11 +558,206 @@ def weight_var(w0_dat: NDArray[Any],
                                                              )
                 variance = np.dot(w_s**2, var_y_cond_w) + obs * np.var(w_s * exp_y_cond_w)
             else:
-                variance = obs * np.var(w_dat2 * y_dat)
+                variance = obs * np.var(w_dat2 * y_var)
             variance *= obs / (obs-1)  # Finite sample adjustm.
     else:
         variance = None
 
+    return est, variance, w_ret
+
+
+def weight_var_clustered(w0_dat: NDArray[Any],
+                         y_dat: NDArray[Any],
+                         cl_dat: NDArray[Any],
+                         p_cfg: 'PCfg', *,
+                         normalize: bool = True,
+                         keep_some_0: bool = False,
+                         se_yes: bool = True,
+                         keep_all: bool = False,
+                         zero_tol: float = 1e-10,
+                         sum_tol: float = 1e-8,
+                         residual_dat: NDArray[Any] | None = None,
+                         seed: int = 123345,
+                         min_obs: int = 5,
+                         ) -> tuple[float, float | None, NDArray[np.float64]]:
+    """Compute analytical clustered inference without dividing by cluster weight totals.
+
+    Normalized means use cluster sums of ratio-linearized contributions. Regression
+    residuals use sums of weighted residuals. Conditional moments concern the cluster
+    contributions, ordered by cluster weight totals. A cluster with cancelling weights
+    remains in the variance sample if it contains any nonzero individual weights.
+    """
+    weights = np.asarray(w0_dat, dtype=np.float64).reshape(-1)
+    outcome = np.asarray(y_dat, dtype=np.float64).reshape(-1)
+    clusters = np.asarray(cl_dat).reshape(-1)
+    if weights.size != outcome.size or weights.size != clusters.size:
+        raise ValueError('Weights, outcomes and cluster indicators must have equal length.')
+    residual = None if residual_dat is None else np.asarray(residual_dat).reshape(-1)
+    if residual is not None and residual.size != weights.size:
+        raise ValueError('Residuals must contain one value per observation.')
+
+    cluster_values, inverse = np.unique(clusters, return_inverse=True)
+    no_clusters = cluster_values.size
+    nonzero = np.abs(weights) > zero_tol
+    selected = inverse[nonzero]
+    weights, outcome = weights[nonzero], outcome[nonzero]
+    sum_weights = float(weights.sum())
+    valid_total = abs(sum_weights) > sum_tol
+    origin = 0.
+    if normalize and valid_total:
+        weights = weights / sum_weights
+        origin = outcome[0]
+        outcome = outcome - origin
+    w_ret = np.bincount(selected, weights=weights, minlength=no_clusters)
+    est = float(origin + np.dot(weights, outcome))
+    if not se_yes:
+        return est, None, w_ret
+    if not weights.size or (normalize and not valid_total):
+        return est, np.nan, w_ret
+
+    if residual is not None:
+        residual = residual[nonzero]
+        if np.any(np.abs(weights * residual) > zero_tol):
+            # Retain the regression variance convention, without a new small-sample factor.
+            scores = np.bincount(selected, weights=weights * residual, minlength=no_clusters)
+            return est, float(np.dot(scores, scores)), w_ret
+
+    observed = np.zeros(no_clusters, dtype=bool)
+    observed[selected] = True
+    keep = np.ones(no_clusters, dtype=bool) if keep_all else observed
+    if keep_some_0 and not keep_all:
+        zeros = np.flatnonzero(~keep)
+        count = min(zeros.size, round(0.05 * no_clusters))
+        if count:
+            rng = np.random.default_rng(seed)
+            keep[rng.choice(zeros, size=count, replace=False)] = True
+    obs = int(keep.sum())
+    if obs < max(2, min_obs):
+        return est, np.nan, w_ret
+
+    if normalize:
+        centered = outcome - np.dot(weights, outcome) / weights.sum()
+        contributions = weights * centered
+    else:
+        contributions = weights * outcome
+    scores = np.bincount(selected, weights=contributions, minlength=no_clusters)[keep]
+    variance = score_variance(scores, w_ret[keep], p_cfg, zero_tol=zero_tol)
+    return est, variance, w_ret
+
+
+
+def weight_var_contrast(w_diff: NDArray[Any],
+                        y_dat: NDArray[Any],
+                        cl_dat: NDArray[Any] | None,
+                        p_cfg: 'PCfg',
+                        w_reference: NDArray[Any], *,
+                        bootstrap: int = 0,
+                        keep_some_0: bool = False,
+                        se_yes: bool = True,
+                        keep_all: bool = False,
+                        zero_tol: float = 1e-10,
+                        sum_tol: float = 1e-8,
+                        seed: int = 123345,
+                        min_obs: int = 5,
+                        residual_dat: NDArray[Any] | None = None,
+                        unit_reference: bool = False,
+                        ) -> tuple[float, float | None, NDArray[np.float64]]:
+    """Estimate a contrast and its joint ratio-linearized variance.
+
+    The first component has weights w_diff + w_reference, the second w_reference.
+    For a difference of unit-mass means, normalize both rows and remove a common outcome level.
+    Otherwise retain the supplied component totals in the point estimate and bootstrap draws.
+    Conditional moments concern the joint linearized contributions, ordered by
+    contrast weight. Clustering sums contributions before estimating the variance.
+    A bootstrap draw with a zero component denominator makes the variance unavailable.
+    Supplied residuals instead give the analytic conditional variance of the final
+    difference weights. Explicit bootstrap settings retain their existing calculation.
+    """
+    w_diff = np.asarray(w_diff, dtype=np.float64).reshape(-1)
+    w_b = np.asarray(w_reference, dtype=np.float64).reshape(-1)
+    y_dat = np.asarray(y_dat, dtype=np.float64).reshape(-1)
+    if w_diff.shape != w_b.shape or w_diff.shape != y_dat.shape:
+        raise ValueError('Contrast weights, reference weights and outcomes must have equal length.')
+    cl_use = None if cl_dat is None else np.asarray(cl_dat).reshape(-1)
+    if cl_use is not None and cl_use.size != y_dat.size:
+        raise ValueError('Cluster indicators and outcomes must have equal length.')
+
+    w_a = w_diff + w_b
+    if unit_reference:
+        total_a, total_b = w_a.sum(), w_b.sum()
+        if abs(total_a) > sum_tol and abs(total_b) > sum_tol:
+            w_a = w_a / total_a
+            w_b = w_b / total_b
+            w_diff = w_a - w_b
+            first = 0 if abs(w_b[0]) > zero_tol else np.argmax(np.abs(w_b))
+            y_dat = y_dat - y_dat[first]
+    est = float(np.dot(w_diff, y_dat))
+    w_ret = w_diff.copy()
+    clustered = p_cfg.cluster_std and cl_use is not None
+    if clustered and bootstrap < 2:
+        _, inverse_all = np.unique(cl_use, return_inverse=True)
+        w_ret = np.bincount(inverse_all, weights=w_diff)
+    if not se_yes:
+        return est, None, w_ret
+    if residual_dat is not None and bootstrap < 2:
+        residuals = np.asarray(residual_dat, dtype=np.float64).reshape(-1)
+        if residuals.shape != w_diff.shape:
+            raise ValueError('Residuals and contrast weights must have equal length.')
+        contributions = w_diff * residuals
+        if clustered:
+            contributions = np.bincount(inverse_all, weights=contributions)
+        return est, float(np.dot(contributions, contributions)), w_ret
+    if not np.any(w_diff):
+        variance = 0.0 if abs(w_b.sum()) > sum_tol else np.nan
+        return est, variance, w_ret
+
+    # Equal component weights may still have nonzero influence when their means differ.
+    keep = np.ones(w_diff.size, dtype=bool) if keep_all else (
+        (np.abs(w_a) > zero_tol) | (np.abs(w_b) > zero_tol))
+    if keep_some_0 and not keep_all:
+        zeros = np.flatnonzero(~keep)
+        count = min(zeros.size, round(0.05 * w_diff.size))
+        if count:
+            rng_keep = np.random.default_rng(seed)
+            keep[rng_keep.choice(zeros, size=count, replace=False)] = True
+    w_a, w_b, y_use = w_a[keep], w_b[keep], y_dat[keep]
+    difference = w_diff[keep]
+    if not y_use.size:
+        return est, np.nan, w_ret
+
+    # A common anchor improves numerical stability and cancels from each contribution.
+    first = 0 if abs(w_a[0]) > zero_tol or abs(w_b[0]) > zero_tol else np.argmax(np.abs(w_b))
+    y_use = y_use - y_use[first]
+    ay, by = w_a * y_use, w_b * y_use
+    if clustered:
+        _, inverse = np.unique(cl_use[keep], return_inverse=True)
+        w_a = np.bincount(inverse, weights=w_a)
+        w_b = np.bincount(inverse, weights=w_b)
+        ay = np.bincount(inverse, weights=ay)
+        by = np.bincount(inverse, weights=by)
+        difference = np.bincount(inverse, weights=difference)
+
+    obs = w_a.size
+    sum_a, sum_b = float(w_a.sum()), float(w_b.sum())
+    if obs < max(2, min_obs) or abs(sum_a) <= sum_tol or abs(sum_b) <= sum_tol:
+        return est, np.nan, w_ret
+
+    if bootstrap > 1:
+        rng = np.random.default_rng(seed)
+        estimates = np.empty(bootstrap)
+        for idx in range(bootstrap):
+            sample = rng.integers(0, obs, size=obs)
+            den_a, den_b = w_a[sample].sum(), w_b[sample].sum()
+            if abs(den_a) <= sum_tol or abs(den_b) <= sum_tol:
+                return est, np.nan, w_ret
+            estimates[idx] = (sum_a * ay[sample].sum() / den_a
+                              - sum_b * by[sample].sum() / den_b)
+        return est, float(np.var(estimates)), w_ret
+
+    mean_a, mean_b = ay.sum() / sum_a, by.sum() / sum_b
+    influence = (ay - w_a * mean_a) - (by - w_b * mean_b)
+    scale = np.abs(w_a) + np.abs(w_b) if p_cfg.cond_var and p_cfg.knn else None
+    variance = score_variance(influence, difference, p_cfg, zero_tol=zero_tol, weight_scale=scale)
     return est, variance, w_ret
 
 
@@ -556,6 +803,12 @@ def aggregate_cluster_nonzero_w(cl_dat: NDArray[Any],
         q_obs = np.size(y_dat, axis=1)
         y_agg = np.zeros((no_cluster, q_obs))
 
+    if r_dat is not None:
+        r_dat = np.asarray(r_dat)
+        if r_dat.ndim == 1:
+            r_dat = r_dat.reshape(-1, 1)
+        if r_dat.shape != (len(w_dat), 1):
+            raise ValueError('Cluster residuals must have shape (n,) or (n, 1).')
     r_agg = None if r_dat is None else np.zeros((no_cluster, 1))
 
     y2_agg = np.copy(y_agg) if y2_compute else None
@@ -622,7 +875,7 @@ def aggregate_cluster_nonzero_w(cl_dat: NDArray[Any],
     return w_agg, y_agg, w2_agg, y2_agg, r_agg
 
 
-def analyse_weights(weights: NDArray[Any],
+def analyse_weights(weights: NDArray[Any] | list[NDArray[Any]],
                     title: str | None,
                     gen_cfg: 'GenCfg',
                     p_cfg: 'PCfg', *,
@@ -636,11 +889,12 @@ def analyse_weights(weights: NDArray[Any],
                     sum_tol: float = 1e-8,
                     line_length: int = 100,
                     min_obs: int = 5,
+                    n_total: int | None = None,
                     ) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any],
                                NDArray[Any], NDArray[Any], NDArray[Any],
                                NDArray[Any], NDArray[Any], NDArray[Any],
                                str]:
-    """Describe the weights."""
+    """Describe dense rows or stored coefficients with implicit zeros up to n_total."""
     txt = ''
     if ate:
         txt += '\n' * 2 + '=' * line_length
@@ -660,21 +914,18 @@ def analyse_weights(weights: NDArray[Any],
     share_largest_q = np.zeros((no_of_treat, 3))
     sum_larger = np.zeros((no_of_treat, len(p_cfg.q_w)))
     obs_larger = np.zeros_like(sum_larger)
-    sum_weights = np.sum(weights, axis=1)
     for j in range(no_of_treat):
-        if not (((1 - sum_tol) < sum_weights[j] < (1 + sum_tol))
-                or (-zero_tol < sum_weights[j] < zero_tol)
-                ) and not iv:
-            w_j = weights[j] / sum_weights[j]
-        else:
-            w_j = weights[j]
+        w_j = weights[j]
+        sum_w = w_j.sum()
+        if not ((1 - sum_tol < sum_w < 1 + sum_tol) or (-zero_tol < sum_w < zero_tol)) and not iv:
+            w_j = w_j / sum_w
         w_nonzero = w_j[np.abs(w_j) > zero_tol]
         n_nonzero = len(w_nonzero)
         nonzero[j] = n_nonzero
-        n_all = len(w_j)
+        n_all = len(w_j) if n_total is None else n_total
         equalzero[j] = n_all - n_nonzero
         mean_nonzero[j], std_nonzero[j] = np.mean(w_nonzero), np.std(w_nonzero)
-        gini_all[j] = mcf_est_g.gini_coeff_all(w_j)
+        gini_all[j] = mcf_est_g.gini_coeff_all(w_j, n_total=n_total)
         gini_nonzero[j] = mcf_est_g.gini_coeff_all(w_nonzero)
         w_pos = np.abs(w_nonzero)  # Consider absolute size only
         w_pos_sum = w_pos.sum()
@@ -706,14 +957,15 @@ def joint_d_values(main_values: list[int],
                    sub_values: list[list[int]],
                    as_string: bool = False,
                    ) -> list[int] | list[str]:
-    """Create joint labels of main and subtreatments."""
+    """Keep legacy effect codes when unique, otherwise use positions in fitted pair order."""
+    groups = zip(main_values, sub_values, strict=True)
     if as_string:
-        return [f'{main_val}_{sub_val}'
-                for main_idx, main_val in enumerate(main_values) for sub_val in sub_values[main_idx]
-                ]
-    return [main_val * 1000 + sub_val
-            for main_idx, main_val in enumerate(main_values) for sub_val in sub_values[main_idx]
-            ]
+        return [f'{main}_{version}' for main, versions in groups for version in versions]
+
+    codes = [int(main) * 1000 + int(version) for main, versions in groups for version in versions]
+    if len(set(codes)) != len(codes):
+        return list(range(len(codes)))
+    return codes
 
 
 def predict_proba_aligned(classif, x_np: NDArray[Any],

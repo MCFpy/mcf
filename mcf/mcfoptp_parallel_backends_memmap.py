@@ -9,7 +9,7 @@ Memmap for joblib parallelization.
 """
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from gc import collect
 from itertools import count
@@ -19,7 +19,7 @@ from shutil import rmtree
 from tempfile import mkdtemp
 from threading import RLock, Thread
 from time import sleep
-from typing import Any, Literal
+from typing import Any, BinaryIO, Literal
 from uuid import uuid4
 import warnings
 
@@ -55,6 +55,28 @@ class PickleFileRef:
 
     path: str
     cache_marker: str | None = None
+
+
+class _ThresholdPickleWriter:
+    """Keep the pickle prefix in memory until the next write reaches the disk threshold."""
+
+    def __init__(self, threshold: int, open_file: Callable[[], BinaryIO]) -> None:
+        self._threshold = threshold
+        self._open_file = open_file
+        self._prefix = bytearray()
+        self.file: BinaryIO | None = None
+
+    def write(self, data: bytes | pickle.PickleBuffer) -> int:
+        # Protocol 5 can deliver an entire NumPy array in one buffer. raw() is a byte view.
+        block = data.raw() if isinstance(data, pickle.PickleBuffer) else data
+        if self.file is None:
+            if len(self._prefix) + len(block) < self._threshold:
+                self._prefix.extend(block)
+                return len(block)
+            self.file = self._open_file()
+            self.file.write(self._prefix)
+            self._prefix.clear()
+        return self.file.write(block)
 
 
 class _PickleFileCache:
@@ -124,6 +146,7 @@ class _PickleFileCache:
 
 
 _PICKLE_FILE_CACHE = _PickleFileCache()
+_PICKLE_MARKER_LOCK = RLock()
 
 
 @dataclass(slots=True, kw_only=True)
@@ -315,25 +338,35 @@ class MemmapSharedRegistry:
         return self._joblib_temp_dir
 
     def _externalize_pickle_obj(self, obj: Any, *, prefix: str) -> Any:
-        """Externalize large non-NumPy Python objects to pickle files."""
+        """Write a single pickle stream and publish a descriptor only after the file closes."""
+        def open_file() -> BinaryIO:
+            return self._next_pickle_path(prefix=prefix).open('xb')
+
+        writer = _ThresholdPickleWriter(self.pickle_min_bytes, open_file)
+        ref = None
         try:
-            payload = pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
-        except (pickle.PickleError, TypeError, AttributeError, ValueError):
-            return obj
+            try:
+                pickle.dump(obj, writer, protocol=pickle.HIGHEST_PROTOCOL)
+            except (pickle.PickleError, TypeError, AttributeError, ValueError):
+                return obj
+            finally:
+                if writer.file is not None:
+                    writer.file.close()
 
-        if len(payload) < self.pickle_min_bytes:
-            return obj
+            if writer.file is None:
+                return obj
+            # Concurrent registrations in one session share a single cache-lifetime marker.
+            with _PICKLE_MARKER_LOCK:
+                if self._pickle_cache_marker is None:
+                    marker = self._session_dir / f'pickle_cache_active_{uuid4().hex}'
+                    marker.touch(exist_ok=False)
+                    self._pickle_cache_marker = str(marker)
 
-        path = self._next_pickle_path(prefix=prefix)
-        with open(path, 'wb') as file:
-            file.write(payload)
-
-        if self._pickle_cache_marker is None:
-            marker = self._session_dir / f'pickle_cache_active_{uuid4().hex}'
-            marker.touch(exist_ok=False)
-            self._pickle_cache_marker = str(marker)
-
-        return PickleFileRef(path=str(path), cache_marker=self._pickle_cache_marker)
+            ref = PickleFileRef(path=writer.file.name, cache_marker=self._pickle_cache_marker)
+            return ref
+        finally:
+            if writer.file is not None and ref is None:
+                Path(writer.file.name).unlink(missing_ok=True)
 
     def _next_pickle_path(self, *, prefix: str) -> Path:
         """Create the next pickle-backed object path."""

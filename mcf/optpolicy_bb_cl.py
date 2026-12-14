@@ -27,8 +27,14 @@ def bps_classifier_allocation(optp_: 'OptimalPolicy',
     """Compute various Black-Box allocations and return to main programme."""
     alloc_name_bb = allocation_df.columns
 
+    retained = set(optp_.var_cfg.x_name)
+    raw_feature_names = ([name for name in optp_.var_cfg.x_ord_name if name in retained],
+                         [name for name in optp_.var_cfg.x_unord_name if name in retained])
+    category_values = op_data.classifier_categories(data_df, raw_feature_names[1])
     x_dat_scaled_np, x_name, scaler = op_data.prepare_data_for_classifiers(
-        data_df, optp_.var_cfg, scaler=None)
+        data_df, optp_.var_cfg, raw_feature_names=raw_feature_names,
+        category_values=category_values,
+        )
     txt_all = ''
     alloc_all, scikit_obj_all, alloc_name_all, results_dic = [], [], [], {}
     for alloc_name in alloc_name_bb:
@@ -55,6 +61,8 @@ def bps_classifier_allocation(optp_: 'OptimalPolicy',
     results_dic['scikit_obj_dict'] = dict(zip(alloc_name_all, scikit_obj_all))
     optp_.bps_class_dict['scikit_obj_dict'] = results_dic['scikit_obj_dict']
     optp_.bps_class_dict['x_name_train'] = x_name
+    optp_.bps_class_dict['raw_feature_names'] = raw_feature_names
+    optp_.bps_class_dict['category_values'] = category_values
 
     if optp_.gen_cfg.with_output:
         print_mcf(optp_.gen_cfg, txt_all, summary=True)
@@ -67,7 +75,9 @@ def bps_class_prediction_only(optp_: 'OptimalPolicy', data_df: DataFrame) -> tup
     allocs_dict = optp_.bps_class_dict['scikit_obj_dict']
     scaler = next(iter(allocs_dict.values()))[0]  # Getting scaler from for dict
     x_dat_scaled_np, _, _ = op_data.prepare_data_for_classifiers(
-        data_df, optp_.var_cfg, scaler=scaler, x_name_train=optp_.bps_class_dict['x_name_train']
+        data_df, optp_.var_cfg, scaler=scaler, x_name_train=optp_.bps_class_dict['x_name_train'],
+        raw_feature_names=optp_.bps_class_dict.get('raw_feature_names'),
+        category_values=optp_.bps_class_dict.get('category_values'),
         )
     alloc_all, alloc_name_all = [], []
     for key, (_, scikit_obj) in allocs_dict.items():

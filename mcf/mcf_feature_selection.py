@@ -19,8 +19,10 @@ from sklearn.utils.validation import check_consistent_length
 from mcf.mcf_estimation_generic import NumericOutcomeClassifier
 from mcf.mcf_general import to_numpy_big_data
 from mcf.mcf_print_stats import print_mcf
+from mcf.mcf_training_shap import TrainingShap, class_events, training_shap_enabled
 
 if TYPE_CHECKING:
+    from mcf.mcf_main import ModifiedCausalForest
     from mcf.mcf_init import VarCfg as VarCfgMcf
     from mcf.mcf_init import GenCfg as GenCfgMcf
     from mcf.optpolicy_init import VarCfg as VarCfgOptpol
@@ -50,7 +52,7 @@ class FsCfg:
     rel_vi_threshold_y: float = 0.0
     rel_vi_threshold_d: float = 0.0
     rel_vi_keep_if: str = 'y_or_d_relevant'
-    mse_for_classifier: bool = False
+    mse_for_classifier: bool = True
     other_sample: bool = True
     other_sample_share: float = 0.33
 
@@ -79,7 +81,7 @@ class FsCfg:
         """Get input and normalize parameters."""
         # yes only if explicitly True
         yes_b = yes is True
-        mse_for_classifier_b = mse_for_classifier is True
+        mse_for_classifier_b = mse_for_classifier is None or mse_for_classifier is True
 
         # rel_vi_threshold: fraction (0-1)
         default = 0.0
@@ -163,6 +165,7 @@ def feature_selection(data_df: pd.DataFrame, *,
                       replication: IntLike = None,
                       obs_bigdata: NumberLike = 1_000_000,
                       mcf_estimation: bool = True,
+                      shap_mcf: 'ModifiedCausalForest | None' = None,
                       ) -> tuple[pd.DataFrame,
                                  list[str],
                                  Union['VarCfgMcf', 'VarCfgOptpol'],
@@ -187,12 +190,6 @@ def feature_selection(data_df: pd.DataFrame, *,
 
     max_workers = 1 if replication else gen_cfg.mp_parallel
 
-    # Only main treatments
-    if mcf_estimation:
-        d_name = [var_cfg.d_name[0]] if versions else var_cfg.d_name
-    else:
-        d_name = None
-
     # Set aside sample for feature selection
     if fs_cfg.other_sample:
         data_mcf_df, data_fs_df = train_test_split(data_df,
@@ -209,13 +206,22 @@ def feature_selection(data_df: pd.DataFrame, *,
 
     # Test sample is used for variable importance calculations
     if mcf_estimation:
-        (y_train_df, y_test_df, d_train_df, d_test_df, x_train_df, x_test_df
-         ) = train_test_split(data_fs_df[var_cfg.y_tree_name],
-                              data_fs_df[d_name],
-                              data_fs_df[x_names],
-                              test_size=0.25,
-                              random_state=42,
-                              )
+        if gen_cfg.d_type == 'continuous' and fs_cfg.rel_vi_keep_if != 'y_relevant':
+            grid_name = var_cfg.grid_nn_name[0]
+            # Use the fitted matching cells. Integer labels stay exact in large-data mode.
+            cells = pd.Categorical(data_fs_df[grid_name]).codes
+            d_target = pd.DataFrame({grid_name: cells}, index=data_fs_df.index)
+        else:
+            d_name = [var_cfg.d_name[0]] if versions else var_cfg.d_name
+            d_target = data_fs_df[d_name]
+        train_rows, test_rows = train_test_split(np.arange(len(data_fs_df)), test_size=0.25,
+                                                random_state=42)
+        y_target = data_fs_df[var_cfg.y_tree_name]
+        features = data_fs_df[x_names]
+        y_train_df, y_test_df = y_target.iloc[train_rows], y_target.iloc[test_rows]
+        d_train_df, d_test_df = d_target.iloc[train_rows], d_target.iloc[test_rows]
+        x_train_df, x_test_df = features.iloc[train_rows], features.iloc[test_rows]
+        del features
     else:  # Optimal policy
         (scores_train_df, scores_test_df, x_train_df, x_test_df
          ) = train_test_split(data_fs_df[var_cfg.polscore_name].astype(float),
@@ -241,6 +247,11 @@ def feature_selection(data_df: pd.DataFrame, *,
     x_names_to_delete = []
     max_iter = len(x_names_org) - 2   # At least two variables will not be removed
     vi_information = None
+    shap_enabled = training_shap_enabled(shap_mcf)
+    if shap_enabled and max_iter < 1:
+        print_mcf(gen_cfg, '\nFeature-selection SHAP requires an outcome fit. Feature '
+                  'selection starts when there are at least three candidate covariates.',
+                  summary=True)
     for iter_i in range(max_iter):
         # Interate until no more variables are removed
 
@@ -273,6 +284,25 @@ def feature_selection(data_df: pd.DataFrame, *,
                                                                   max_workers=max_workers,
                                                                   obs_bigdata=obs_bigdata,
                                                                   )
+            if iter_i == 0 and shap_enabled:
+                ids = data_fs_df[var_cfg.id_name[0]].to_numpy(copy=False)[test_rows]
+                shap = TrainingShap.from_estimator(shap_mcf, x_names, unordered_dummy_names, ids)
+                if shap is not None:
+                    outcome = y_train_df.columns[0]
+                    if y_as_classifier:
+                        mapping = shap_mcf.var_cfg.d_value_mapping.get(outcome, {})
+                        events = class_events(outcome, y_rf_obj.classes_, mapping)
+                        targets = [f'P({event})' for event in events]
+                        predictor = y_rf_obj.predict_proba
+                    else:
+                        targets = [outcome]
+                        predictor = y_rf_obj.predict
+                    shap.explain(predictor, x_test_df, x_train_df)
+                    shap.report(shap_mcf, key='fs_shap', stem='feature_selection_grouped_shap',
+                                title='Grouped SHAP for feature-selection outcomes',
+                                targets=targets, probabilities=y_as_classifier,
+                                scope='The table describes the first outcome fit in feature '
+                                      'selection. Permutation scores govern covariate deletion.')
         else:
             no_of_scores = scores_train_df.shape[1]
             score_y_full = np.zeros(no_of_scores)
@@ -719,6 +749,8 @@ def print_results_of_feature_selection(gen_cfg: Union['GenCfgMcf', 'GenCfgOptpol
             txt += f'\nScore for y based on all features: {score_y_full:6.3f}. '
             txt += f'Threshold for outcome estimation in %: {threshold_y:4.2%}. '
             if score_d_full is not None:
+                if gen_cfg.d_type == 'continuous':
+                    txt += '\nTreatment classes follow the nearest-neighbour dose grid. '
                 txt += f'Score for d based on all features: {score_d_full:6.3f}. '
                 txt += f'Threshold for propensity score in %: {threshold_d:4.2%}.'
             txt += '\n'

@@ -10,7 +10,7 @@ Michael Lechner & SEW Causal Machine Learning Team
 Swiss Institute for Empirical Economics Research
 University of St. Gallen, Switzerland
 
-Version: 0.11.0
+Version: 0.12.0
 
 Train an MCF and predict for its retained outcome-filling sample.
 These observations come from the training data; this is not an independent

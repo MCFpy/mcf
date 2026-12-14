@@ -14,6 +14,7 @@ from pickle import dump, load
 from shutil import rmtree
 from stat import S_IWRITE
 from sys import getsizeof, stderr
+from tempfile import TemporaryDirectory
 from typing import Any, TYPE_CHECKING
 
 from numpy.typing import NDArray
@@ -46,8 +47,9 @@ def delete_path_or_file_if_exists(path: Path) -> None:
         pass
 
 
-def delete_file_if_exists(file_name: Path) -> None:
+def delete_file_if_exists(file_name: Path | str) -> None:
     """Delete existing file."""
+    file_name = Path(file_name)
     if file_name.exists():
         Path.unlink(file_name)
 
@@ -333,9 +335,12 @@ def save_load(file_name: Path | str,
     object_to_load : Unpickeled Python object (if save=False).
     """
     if save:
-        delete_file_if_exists(file_name)
-        with open(file_name, "wb+") as file:
-            dump(object_to_save, file)
+        target = Path(file_name)
+        with TemporaryDirectory(dir=target.parent) as staging_dir:
+            staged = Path(staging_dir) / 'model.pickle'
+            with staged.open('wb') as file:
+                dump(object_to_save, file)
+            staged.replace(target)
         object_to_load = None
         text = '\nObject saved to '
     else:

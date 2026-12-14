@@ -316,8 +316,7 @@ def compute_reference_data(mcf_: 'ModifiedCausalForest',
     """Compute reference data set."""
     data_reference_df = data_df.sample(
         n=mcf_.blind_dict['obs_ref_data'], replace=False,
-        random_state=mcf_.blind_dict['seed'])
-    data_reference_df.reset_index(drop=True, inplace=True)
+        random_state=mcf_.blind_dict['seed'], ignore_index=True)
     if with_output:
         mcf_ps.print_mcf(mcf_.gen_cfg, '\n' * 2
                          + 'Reference data set (randomly drawn)\n' + '- ' * 50,

@@ -111,6 +111,11 @@ def get_split_values(y_dat: NDArray[np.float64 | np.intp],
     return splits
 
 
+def _outcome_is_constant(y_dat: NDArray[np.floating | np.integer]) -> bool:
+    """Return True if all stored outcomes in the node are equal."""
+    return bool(y_dat.min() == y_dat.max())
+
+
 def term_or_data(data_tr_ns: NDArray[np.float64],
                  data_oob_ns: NDArray[np.float64], *,
                  y_i: int,
@@ -145,7 +150,7 @@ def term_or_data(data_tr_ns: NDArray[np.float64],
     d_grid_i : List of INT. Indices of d_grid in data.
     x_i_ind_split : List of INT. Ind. of x used for splitting. Pos. in data.
     no_of_treat: INT.
-    stop_on_constant_y : Boolean. Stop for approximately constant outcomes.
+    stop_on_constant_y : Boolean. Stop for exactly constant outcomes.
         False when a treatment penalty is active or its node draw is pending.
 
     Returns
@@ -161,7 +166,7 @@ def term_or_data(data_tr_ns: NDArray[np.float64],
     ...
     """
     y_dat = data_tr_ns[:, y_i]
-    if stop_on_constant_y and np.allclose(y_dat, y_dat[0]):
+    if stop_on_constant_y and _outcome_is_constant(y_dat):
         return y_dat, None, None, None, None, None, None, None, True, False, []
     d_grid_dat = None
     y_oob = data_oob_ns[:, y_i]
@@ -191,11 +196,7 @@ def term_or_data(data_tr_ns: NDArray[np.float64],
 
     x_dat = data_tr_ns[:, x_i_ind_split]
 
-    x_first = x_dat[0, :]
-    if np.issubdtype(x_dat.dtype, np.integer):
-        x_no_variation_arr = np.all(x_dat == x_first, axis=0)
-    else:
-        x_no_variation_arr = np.all(np.isclose(x_dat, x_first, rtol=1e-05, atol=1e-08), axis=0)
+    x_no_variation_arr = x_dat.min(axis=0) == x_dat.max(axis=0)
     x_no_variation = x_no_variation_arr.tolist()
 
     terminal_x = bool(np.all(x_no_variation_arr))
@@ -385,7 +386,7 @@ def next_split(data_train: NDArray[np.floating],
     use_penalty = not terminal and mtot == 4 and rng.random() < cf_cfg.p_diff_penalty
     penalty_in_objective = penalty_in_objective or use_penalty
     if defer_y_check and not terminal and not penalty_in_objective:
-        terminal = bool(np.allclose(y_dat, y_dat[0]))
+        terminal = _outcome_is_constant(y_dat)
 
     best_var_i = best_type = best_n_l = best_n_r = best_leaf_l = None
     best_leaf_r = best_leaf_oob_l = best_leaf_oob_r = best_n_oob_l = None
@@ -820,6 +821,7 @@ def oob_in_tree(obs_in_leaf: NDArray[np.integer],
                 treat_values: list[int] | NDArray[np.floating | np.integer],
                 w_yes: bool,
                 cont: bool = False,
+                matched_doses: tuple[NDArray[Any], NDArray[Any]] | None = None,
                 cuda: bool = False,
                 cython: bool = True,
                 compare_only_to_zero: bool = False,
@@ -839,7 +841,8 @@ def oob_in_tree(obs_in_leaf: NDArray[np.integer],
     no_of_treat : Integer.
     treat_values : List of integer.
     w_yes : Boolean.
-    cont : Boolean. Default is False.
+    cont : Whether to compare controls with the positive-dose arm.
+    matched_doses : Row-specific dose-grid labels and fitted nearest-neighbour grid, if continuous.
     cuda : Boolean. MSE computation with Cuda if True. Default is False.
     # cython : Boolean. MSE computation with Cython if True. Default is True.
     compare_only_to_zero : Boolean. Reduced covariance matrix.
@@ -851,6 +854,14 @@ def oob_in_tree(obs_in_leaf: NDArray[np.integer],
 
     """
     leaf_no = np.unique(obs_in_leaf[:, 1])
+    if cont:
+        d_dat = d_dat > zero_tol
+        if mtot in (1, 4) and matched_doses is None and y_nn.shape[1] != 2:
+            raise ValueError('Continuous OOB matching requires the fitted dose grid.')
+    draws = None
+    if matched_doses is not None and mtot in (1, 4):
+        rng = np.random.default_rng(637293)
+        draws = rng.random(len(y_dat))
     mse_mce_tree = np.zeros((no_of_treat, no_of_treat))
     obs_t_tree = np.zeros(no_of_treat)
     for leaf in leaf_no:
@@ -870,10 +881,15 @@ def oob_in_tree(obs_in_leaf: NDArray[np.integer],
                     enough_data_in_leaf = False
 
         if enough_data_in_leaf:
+            matches = y_nn[in_leaf]
+            if draws is not None:
+                grid_labels, fitted_grid = matched_doses
+                matches = mcf_fo_add.match_cont(grid_labels[in_leaf], matches, fitted_grid,
+                                                rng, draws=draws[in_leaf])
             mse_mce_leaf, _, obs_by_treat_leaf = mcf_fo_obj.mcf_mse(
-                y_dat[in_leaf], y_nn[in_leaf], d_dat_in_leaf, w_l,
+                y_dat[in_leaf], matches, d_dat_in_leaf, w_l,
                 n_obs=n_l, mtot=mtot, no_of_treat=no_of_treat, treat_values=treat_values,
-                w_yes=w_yes, splitting=cont, cuda=cuda, cython=cython,
+                w_yes=w_yes, splitting=False, cuda=cuda, cython=cython,
                 compare_only_to_zero=compare_only_to_zero,
                 mce_type=mce_type, zero_tol=zero_tol,
                 )

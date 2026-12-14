@@ -10,7 +10,7 @@ Michael Lechner & SEW Causal Machine Learning Team
 Swiss Institute for Empirical Economics Research
 University of St. Gallen, Switzerland
 
-Version: 0.11.0
+Version: 0.12.0
 
 This example uses the mcf to estimate effects of the main treatments and
 mcf-weighted regressions (OLS or ridge) to estimate effects of treatment versions
@@ -57,7 +57,11 @@ VAR_X_NAME_TV = ('x_cont1', 'x_unord0',)
 
 GEN_TV_ESTIMATOR = None
 # 'ridge' (default): forest-weighted ridge with cross-validated penalty; 'ols': weighted OLS.
-# Versions are incompatible with sampling weights, clustered/panel inference, QIATEs and P_BA.
+# Versions are incompatible with sampling weights, clustered/panel inference and QIATEs.
+
+P_BA = False
+# Set True to add bias adjustment using the default main-treatment propensity and prognostic scores.
+# VAR_X_NAME_TV and its version-specific interactions keep their original regression moments.
 
 GEN_TV_SPECIFICATION = None
 # 'interacted' (default): version dummies and their covariate interactions.
@@ -110,6 +114,7 @@ params = {'gen_outpath': APPLIC_PATH,
           'var_x_name_ord': VAR_X_NAME_ORD,
           'var_x_name_unord': VAR_X_NAME_UNORD,
           'var_x_name_tv': VAR_X_NAME_TV,
+          'p_ba': P_BA,
           'var_z_name_ord': VAR_Z_NAME_ORD,
           'gen_tv_cv_k': GEN_TV_CV_K,
           'gen_tv_estimator': GEN_TV_ESTIMATOR,
@@ -135,7 +140,8 @@ my_report.report()
 # Re-estimate main-treatment effects using the same trained forest.
 # Include no_treatment_versions only to disable versions; omit it to retain them.
 # Any non-None value, including False, disables versions in the current API.
-results2 = mymcf2.predict(prediction_df, new_keywords={'no_treatment_versions': True},)
+# The default weight-based SEs also support the pooled main-treatment prediction.
+results2 = mymcf2.predict(prediction_df, new_keywords={'no_treatment_versions': True})
 results2_with_clusters = mymcf2.analyse(results2)
 my_report2 = McfOptPolReport(mcf=mymcf2, outputpath=results2['path_output'])
 my_report2.report()

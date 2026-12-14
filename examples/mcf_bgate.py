@@ -10,7 +10,7 @@ Michael Lechner & SEW Causal Machine Learning Team
 Swiss Institute for Empirical Economics Research
 University of St. Gallen, Switzerland
 
-Version: 0.11.0
+Version: 0.12.0
 
 Compare GATEs, BGATEs and CBGATEs along x_cont1. The first BGATE balances x_cont2;
 the second also balances x_cont0, reusing the same trained forest.

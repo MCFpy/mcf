@@ -10,7 +10,7 @@ Michael Lechner & SEW Causal Machine Learning Team
 Swiss Institute for Empirical Economics Research
 University of St. Gallen, Switzerland
 
-Version: 0.11.0
+Version: 0.12.0
 
 Estimate QIATEs, their standard errors and differences across quantiles.
 QIATEs require discrete treatments, full-weight prediction and no bias adjustment

@@ -109,7 +109,7 @@ def make_default_tree_dict(n_leaf_min: int,
     return causal_tree_empty_dic
 
 
-def cut_back_empty_cells_tree(tree: dict) -> dict:
+def cut_back_empty_cells_tree(tree: dict, *, keep_oob_leaves: bool = True) -> dict:
     """Trim node storage and detach arrays from unused capacity."""
     no_leaves = 0
     for active in tree['leaf_info_int'][:, 7]:
@@ -120,8 +120,9 @@ def cut_back_empty_cells_tree(tree: dict) -> dict:
     tree['leaf_info_int'] = tree['leaf_info_int'][:no_leaves, :].copy()
     tree['leaf_info_float'] = tree['leaf_info_float'][:no_leaves, :].copy()
     tree['cats_prime'] = tree['cats_prime'][:no_leaves]
-    tree['train_data_list'] = tree['train_data_list'][:no_leaves]
-    tree['oob_data_list'] = tree['oob_data_list'][:no_leaves]
+    tree['train_data_list'] = None
+    # Continuous-dose importance needs the original leaf assignments for controls.
+    tree['oob_data_list'] = tree['oob_data_list'][:no_leaves] if keep_oob_leaves else None
     tree['fill_y_indices_list'] = [None for _ in range(no_leaves)]
 
     return tree

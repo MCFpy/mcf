@@ -14,6 +14,7 @@ from numba import njit, prange
 import numpy as np
 from numpy.typing import NDArray
 import pandas as pd
+from scipy.spatial import cKDTree
 from sklearn.ensemble import RandomForestRegressor
 try:
     import ray
@@ -43,31 +44,28 @@ if TYPE_CHECKING:
 
 def prepare_data_for_forest(mcf_: 'ModifiedCausalForest',
                             data_df: pd.DataFrame,
-                            no_y_nn: bool = False,
-                            ) -> tuple[dict,
-                                       NDArray[np.int8],
-                                       dict, dict,
-                                       int,
-                                       NDArray[Any],
-                                       int,
-                                       NDArray[Any], NDArray[Any],
-                                       NDArray[Any], NDArray[Any],
-                                       int, int, int, int
-                                       ]:
+                            no_y_nn: bool = False, *,
+                            panel_sampling: bool = False,
+                            ) -> tuple[list[str], NDArray[np.int8], list[list[Any]], CfCfg,
+                                       float | np.floating, NDArray[Any], int, NDArray[np.intp],
+                                       NDArray[np.intp], NDArray[np.intp],
+                                       NDArray[np.intp] | list[int], int, int | None,
+                                       tuple[NDArray[np.signedinteger] | None, int], int | None]:
     """Prepare data for Forest and variable importance estimation.
 
     Parameters
     ----------
     data_df : DataFrame. Data.
     no_y_nn : Bool. Default is False.
+    panel_sampling : Bool. Prepare cluster codes for tree construction.
 
     Returns
     -------
-    x_name : Dict.
+    x_name : List of covariate names.
     x_type : NDArray[np.int8]
-    x_values : Dict.
+    x_values : List of covariate value lists.
     cf_cfg : CFCfg dataclass. Parameters (updated).
-    pen_mult : INT. Multiplier for penalty.
+    pen_mult : Multiplier for penalty.
     data_np : Numpy array. Data for estimation.
     y_i : INT. Index of position of y in data_np.
     y_nn_i : Numpy array of INT.
@@ -75,9 +73,9 @@ def prepare_data_for_forest(mcf_: 'ModifiedCausalForest',
     x_ind : Numpy array of INT.
     x_ai_ind : Numpy array of INT.
     d_i : INT.
-    w_i : INT.
-    cl_i : INT.
-    d_grid_i: int
+    w_i : Weight column index or None.
+    panel_clusters : Integer codes in row order and the number of clusters, or (None, 0).
+    d_grid_i : Continuous-treatment grid column index or None.
 
     """
     cf_cfg, var_cfg = mcf_.cf_cfg, mcf_.var_cfg
@@ -98,7 +96,11 @@ def prepare_data_for_forest(mcf_: 'ModifiedCausalForest',
         duplicates = [x for x in list(data_df.columns) if list(data_df.columns).count(x) > 1]
         raise RuntimeError(f'Duplicate variable names.{duplicates}'
                            ' Names are NOT case sensitive')
-    y_dat = data_df[var_cfg.y_tree_name].to_numpy(copy=True)
+    y_dat = data_df[var_cfg.y_tree_name].to_numpy()
+    # Splitting uses within-treatment variation and differences from matched outcomes.
+    # Use the same origin for both before forming squares or casting to single precision.
+    origin = mcf_gp.observed_median(y_dat)
+    y_dat = mcf_gp.offset_column(y_dat.ravel(), origin).reshape(-1, 1)
     pen_mult = cf_cfg.p_diff_penalty * np.var(y_dat) if cf_cfg.mtot == 1 else 0
 
     len_d_name = 1  # Only main treatment used
@@ -120,6 +122,8 @@ def prepare_data_for_forest(mcf_: 'ModifiedCausalForest',
     y_nn = (np.zeros((len(d_dat), len_y_match_name)) if no_y_nn
             else data_df[var_cfg.y_match_name].to_numpy()
             )
+    if not no_y_nn and cf_cfg.mtot in (1, 4):
+        y_nn = np.asarray(y_nn, dtype=np.float64) - origin
     y_nn_i = np.arange(d_i + len_d_name, d_i + len_d_name + len_y_match_name)
     x_dat = data_df[x_name].to_numpy(copy=True)
 
@@ -137,12 +141,6 @@ def prepare_data_for_forest(mcf_: 'ModifiedCausalForest',
         w_i = data_np.shape[1] - 1
     else:
         w_i = None
-    if mcf_.gen_cfg.panel_in_rf:
-        cl_dat = data_df[var_cfg.cluster_name].to_numpy()
-        data_np = np.concatenate((data_np, cl_dat), axis=1)
-        cl_i = data_np.shape[1] - 1
-    else:
-        cl_i = None
     if mcf_.gen_cfg.d_type == 'continuous':
         d_grid_dat = data_df[var_cfg.grid_nn_name].to_numpy()
         data_np = np.concatenate((data_np, d_grid_dat), axis=1)
@@ -153,8 +151,14 @@ def prepare_data_for_forest(mcf_: 'ModifiedCausalForest',
     if mcf_.int_cfg.bigdata_train and data_np.dtype == np.float64:
         data_np = data_np.astype(np.float32)  # Saves some memory
 
+    panel_clusters = (None, 0)
+    if panel_sampling:
+        # Sorted numeric labels preserve the cluster draw order for a given seed.
+        clusters = pd.Categorical(data_df[var_cfg.cluster_name[-1]].to_numpy())
+        panel_clusters = (clusters.codes, len(clusters.categories))
+
     return (x_name, x_type, x_values, cf_cfg, pen_mult, data_np,
-            y_i, y_nn_i, x_i, x_ind, x_ai_ind, d_i, w_i, cl_i, d_grid_i
+            y_i, y_nn_i, x_i, x_ind, x_ai_ind, d_i, w_i, panel_clusters, d_grid_i
             )
 
 
@@ -275,7 +279,10 @@ def nn_matched_outcomes_072(mcf_: 'ModifiedCausalForest',
         case (False, _):    x_df = x_dummies
 
     x_dat = x_df.to_numpy(copy=True)
-    y_dat = data_df[var_cfg.y_tree_name].to_numpy(copy=True)
+    y_dat = data_df[var_cfg.y_tree_name].to_numpy()
+    match_origin = mcf_gp.compact_origin(y_dat.ravel())
+    if match_origin:
+        y_dat = mcf_gp.offset_column(y_dat.ravel(), match_origin).reshape(-1, 1)
     if cf_cfg.match_nn_prog_score:
         y_dat_match = data_df[var_cfg.y_tree_name_unc].to_numpy() if lc_cfg.yes else y_dat
     else:
@@ -290,6 +297,8 @@ def nn_matched_outcomes_072(mcf_: 'ModifiedCausalForest',
         if gen_cfg.with_output and gen_cfg.verbose:
             mcf_ps.print_mcf(gen_cfg, '\nComputing prognostic score for matching', summary=False)
 
+        origin = mcf_gp.observed_median(y_dat_match)
+        y_dat_match = mcf_gp.offset_column(y_dat_match.ravel(), origin)
         x_dat_neu = np.empty((obs, no_of_treat))
 
         params = {'n_estimators': cf_cfg.boot,
@@ -313,6 +322,8 @@ def nn_matched_outcomes_072(mcf_: 'ModifiedCausalForest',
             y_dat_m = y_dat_match[d_m].copy()
             y_rf_obj.fit(x_dat_m, y_dat_m.ravel())
             x_dat_neu[:, midx] = y_rf_obj.predict(x_dat)
+            # Matching only needs the predictions, not the fitted forest.
+            del y_rf_obj, x_dat_m, y_dat_m
         x_dat = x_dat_neu
 
     if (cf_cfg.match_nn_prog_score
@@ -331,12 +342,14 @@ def nn_matched_outcomes_072(mcf_: 'ModifiedCausalForest',
             cov_x_inv = get_inv_cov(x_dat, cf_cfg.nn_main_diag_only, cuda=False)
         else:
             cov_x_inv = np.ones((1, 1))
+        devices = ()
         if int_cfg.cuda and len(cov_x_inv) > gen_cfg.no_of_treat:
-            # GPU leads to massive gains for Mahalanobis matching, but not
-            # when using the low-dimensional prognostic score
-            maxworkers, cuda = 1, True
+            # Low-dimensional prognostic-score matching is faster on the CPU.
+            devices = mcf_c.selected_cuda_devices(getattr(int_cfg, 'cuda_devices', None))
+        cuda = bool(devices)
+        if cuda:
+            maxworkers = 1  # Device workers share the input arrays in this process.
         else:
-            cuda = False
             # If covariance is low dimensional, using prange is fastest
             if (isinstance(cov_x_inv, (int, float))
                 or len(cov_x_inv) <= gen_cfg.no_of_treat
@@ -372,37 +385,21 @@ def nn_matched_outcomes_072(mcf_: 'ModifiedCausalForest',
             if maxworkers > 1:
                 print_runtime_info(gen_cfg, int_cfg, maxworkers, txt_method='matching')
             if int_cfg.cuda and not cuda:
-                txt += (' (GPU is currently not used for NN matching as it is'
-                        ' too slow)')
+                txt += '  CPU matching is used for this configuration.'
             elif cuda:
-                txt += '  GPU is used instead of multiple CPUs.'
+                txt += f'  CUDA devices used for NN matching: {len(devices)}.'
             if txt != '':
                 mcf_ps.print_mcf(gen_cfg, txt, summary=False)
 
         kw_args = {'obs': obs, 'zero_tol': int_cfg.zero_tol}
-        if maxworkers == 1:
+        if cuda:
+            match_on_cuda_devices(y_match, y_dat, x_dat, d_dat, cov_x_inv=cov_x_inv,
+                                  d_values=d_values, devices=devices, zero_tol=int_cfg.zero_tol)
+        elif maxworkers == 1:
             for i_treat, i_value in enumerate(d_values):
-                if cuda:
-                    y_match[:, i_treat] = nn_neighbour_mcf2_cuda(
-                        y_dat, x_dat, d_dat,
-                        obs=obs, cov_x_inv_np=cov_x_inv, treat_value=i_value, i_treat=i_treat,
-                        zero_tol=int_cfg.zero_tol,
-                        )[0].flatten()
-                elif gen_cfg.mp_parallel < 1.5:
-                    y_match[:, i_treat] = nn_neighbour_mcf2(y_dat, x_dat, d_dat,
-                                                            cov_x_inv=cov_x_inv,
-                                                            treat_value=i_value, i_treat=i_treat,
-                                                            **kw_args,
-                                                            )[0].flatten()
-                else:  # Parallelized with prange of Numba (fastest)
-                    y_match[:, i_treat] = nn_neighbour_mcf2_parallel(y_dat.astype(np.float64),
-                                                                     x_dat.astype(np.float64),
-                                                                     d_dat.astype(np.float64),
-                                                                     cov_x_inv=cov_x_inv,
-                                                                     treat_value=i_value,
-                                                                     i_treat=i_treat,
-                                                                     **kw_args,
-                                                                     )[0].flatten()
+                y_match[:, i_treat] = nn_neighbour_cpu(
+                    y_dat, x_dat, d_dat, cov_x_inv=cov_x_inv, treat_value=i_value,
+                    i_treat=i_treat, parallel=gen_cfg.mp_parallel >= 1.5, **kw_args)[0]
         else:
             ray_err_txt='Ray did not start in nearest neighbour matching.'
             if int_cfg.mp_use_old_ray:
@@ -455,6 +452,8 @@ def nn_matched_outcomes_072(mcf_: 'ModifiedCausalForest',
                                                     ),
                                                 ):
                         y_match[:, res[1]] = res[0]
+        if match_origin:
+            y_match += match_origin
     else:
         y_match = np.zeros((obs, no_of_treat))
     treat_val_str = [str(i) for i in d_values]
@@ -487,21 +486,14 @@ def nn_neighbour_mcf2_backend(*, data: dict[str, Any],
                               i_treat: int,
                               kw_args: dict[str, Any],
                               ) -> tuple[Any, int]:
-    """
-    Backend-agnostic wrapper for one treatment-specific nearest-neighbour task.
-
-    Replace `nn_neighbour_mcf2_plain(...)` by the plain non-Ray implementation
-    that contains the actual logic of `ray_nn_neighbour_mcf2`.
-    """
+    """Return the matched-outcome vector and column index for one treatment."""
     y_dat = data['y_dat']
     x_dat = data['x_dat']
     d_dat = data['d_dat']
     cov_x_inv = data['cov_x_inv']
 
-    return nn_neighbour_mcf2(y_dat, x_dat, d_dat,
-                             cov_x_inv=cov_x_inv, treat_value=treat_value, i_treat=i_treat,
-                             **kw_args,
-                             )
+    return nn_neighbour_cpu(y_dat, x_dat, d_dat, cov_x_inv=cov_x_inv, treat_value=treat_value,
+                            i_treat=i_treat, **kw_args)
 
 
 # @ray.remote
@@ -548,14 +540,44 @@ def _ray_nn_neighbour_mcf2_impl(y_dat: NDArray[Any],
                                                 zero_tol=zero_tol,
                                                 )
     else:
-        y_all, i_treat = nn_neighbour_mcf2(y_dat, x_dat, d_dat,
-                                           obs=obs, cov_x_inv=cov_x_inv, treat_value=treat_value,
-                                           i_treat=i_treat, zero_tol=zero_tol,
-                                           )
-    return y_all.flatten(), i_treat
+        y_all, i_treat = nn_neighbour_cpu(y_dat, x_dat, d_dat, obs=obs, cov_x_inv=cov_x_inv,
+                                          treat_value=treat_value, i_treat=i_treat,
+                                          zero_tol=zero_tol)
+    return y_all, i_treat
 
 
 ray_nn_neighbour_mcf2 = ray.remote(_ray_nn_neighbour_mcf2_impl) if ray is not None else None
+
+
+def match_on_cuda_devices(y_match: NDArray[Any],
+                          y_dat: NDArray[Any],
+                          x_dat: NDArray[Any],
+                          d_dat: NDArray[Any], *,
+                          cov_x_inv: NDArray[Any],
+                          d_values: list | tuple | NDArray[Any],
+                          devices: tuple[torch.device, ...],
+                          zero_tol: float,
+                          ) -> None:
+    """Fill disjoint blocks of treatment columns and observation rows on the selected devices."""
+    obs, no_of_treat = y_match.shape
+    cells = obs * no_of_treat
+    worker_count = min(len(devices), cells)
+
+    def match_block(worker: int, device: torch.device) -> None:
+        # Consecutive blocks share at most one treatment column and never share output cells.
+        start = worker * cells // worker_count
+        stop = (worker + 1) * cells // worker_count
+        while start < stop:
+            i_treat, first_row = divmod(start, obs)
+            size = min(stop - start, obs - first_row)
+            rows = slice(first_row, first_row + size)
+            matched, _ = nn_neighbour_mcf2_cuda(
+                y_dat, x_dat, d_dat, obs=obs, cov_x_inv_np=cov_x_inv, treat_value=d_values[i_treat],
+                i_treat=i_treat, zero_tol=zero_tol, rows=rows, device=device)
+            y_match[rows, i_treat] = matched
+            start += size
+
+    mcf_c.run_on_devices(devices[:worker_count], match_block)
 
 
 def nn_neighbour_mcf2_cuda(y_dat_np: NDArray[Any],
@@ -566,63 +588,121 @@ def nn_neighbour_mcf2_cuda(y_dat_np: NDArray[Any],
                            treat_value: list | tuple | NDArray[Any] | int | float,
                            i_treat: int,
                            zero_tol: float = 1e-10,
+                           rows: slice = slice(None),
+                           device: torch.device | str = 'cuda',
                            ) -> tuple[NDArray[Any], int]:
-    """Find nearest neighbour-y in subsamples by value of d (CUDA version)."""
+    """Match the requested rows against all donors in the specified treatment."""
     # Resolve actual treatment value (scalar) from list/array if needed
     if isinstance(treat_value, (list, tuple, np.ndarray)):
         treat_val = treat_value[i_treat]
     else:
         treat_val = treat_value
 
-    # Boolean mask on CPU (cheap relative to GPU launch)
-    mask = np.isclose(d_dat_np, treat_val, atol=zero_tol, rtol=zero_tol).reshape(-1)
+    donors = np.isclose(d_dat_np, treat_val, atol=zero_tol, rtol=zero_tol).reshape(obs)
+    own_treatment = donors[rows]
+    matched = np.zeros(len(own_treatment), dtype=np.float32)
+    if not donors.any():
+        return matched, i_treat
+    outcomes = y_dat_np.ravel()
+    matched[own_treatment] = outcomes[rows][own_treatment]
+    query_rows = ~own_treatment
+    if query_rows.any():
+        dtype = mcf_c.tdtype('float', 32)
+        x_t = torch.as_tensor(x_dat_np[donors], device=device, dtype=dtype)
+        y_t = torch.as_tensor(outcomes[donors], device=device, dtype=dtype)
+        queries = torch.as_tensor(x_dat_np[rows][query_rows], device=device, dtype=dtype)
+        metric = torch.as_tensor(cov_x_inv_np, device=device, dtype=dtype)
+        predictions = torch.empty(len(queries), device=device, dtype=dtype)
+        for idx in range(len(queries)):
+            diff = x_t - queries[idx]
+            dist = torch.sum((diff @ metric) * diff, dim=1)
+            nearest = dist <= torch.min(dist) + zero_tol
+            predictions[idx] = torch.mean(y_t[nearest])
+        matched[query_rows] = predictions.cpu().numpy()
+    return matched, i_treat
 
-    x_t_np = x_dat_np[mask, :]
-    y_t_np = y_dat_np[mask]
 
-    # Early exit if no treated observations for this value
-    if x_t_np.shape[0] == 0:
-        # y_all: treated units keep their y, others remain at 0
-        y_all_np = np.zeros_like(y_dat_np)
-        y_all_np[mask] = y_dat_np[mask]
+def indexed_nearest_donors(donors: NDArray[Any], queries: NDArray[Any], metric: NDArray[Any],
+                           zero_tol: float) -> NDArray[np.intp] | None:
+    """Return separated unique donors; -1 requests the original distance and tie calculation."""
+    n_cols = donors.shape[1]
+    if (not 1 <= n_cols <= 6 or len(donors) < 32 or len(queries) * len(donors) < 100_000
+            or donors.dtype not in (np.float32, np.float64) or zero_tol < 0):
+        return None
 
-        return y_all_np, i_treat
+    # A Cholesky factor embeds the symmetric quadratic form in Euclidean coordinates.
+    # The original distance is calculated from coordinate differences before multiplication.
+    # Bound roundoff from those products by the condition number of the original metric.
+    metric64 = metric.astype(np.float64, copy=False)
+    norm = np.linalg.norm(metric64, ord=np.inf)
+    symmetric = 0.5 * metric64 + 0.5 * metric64.T
+    precision = np.finfo(donors.dtype)
+    safe_scale = precision.max ** 0.25 / 16
+    if not np.isfinite(norm) or norm > safe_scale:
+        return None
+    try:
+        minimum = np.linalg.eigvalsh(symmetric)[0]
+        if minimum <= 0:
+            return None
+        relative = 64 * n_cols**2 * precision.eps * (norm / minimum)
+        if relative >= 0.02:
+            return None
+        factor = np.linalg.cholesky(symmetric)
+    except np.linalg.LinAlgError:
+        return None
 
-    y_all_np = np.zeros_like(y_dat_np)
-    y_all_np[mask] = y_dat_np[mask]
+    # Center in double precision before transforming, including for float32 input.
+    origin = donors[0].astype(np.float64)
+    with np.errstate(over='ignore', invalid='ignore'):
+        centered_donors = donors - origin
+        centered_queries = queries - origin
+    span = np.maximum(np.max(np.abs(centered_donors)), np.max(np.abs(centered_queries)))
+    if not np.isfinite(span) or span > safe_scale:
+        return None
+    # Absolute error in a transformed distance includes cancellation between transformed
+    # points. The last term also covers underflow in the original squared distances.
+    margin = (64 * n_cols**2 * np.finfo(np.float64).eps * span * np.sqrt(norm)
+              + np.sqrt(precision.tiny) * safe_scale)
+    tree = cKDTree(centered_donors @ factor)
+    distances, indices = tree.query(centered_queries @ factor, k=2)
+    nearest_upper = (distances[:, 0] + margin)**2 * (1 + relative)
+    next_lower = np.maximum(distances[:, 1] - margin, 0)**2 * (1 - relative)
+    separated = next_lower > (nearest_upper + zero_tol) * (1 + precision.eps)
+    return np.where(separated, indices[:, 0], -1)
 
-    all_idx = np.arange(obs)
-    non_treat_idx_np = all_idx[~mask]
 
-    prec = 32
-    float_dtype = mcf_c.tdtype('float', prec)
+def nn_neighbour_cpu(y_dat: NDArray[Any], x_dat: NDArray[Any], d_dat: NDArray[Any], *,
+                     obs: int, cov_x_inv: NDArray[Any], treat_value: int | float, i_treat: int,
+                     zero_tol: float = 1e-10, parallel: bool = False) -> tuple[NDArray[Any], int]:
+    """Match separated neighbours directly and evaluate the remaining rows with Numba."""
+    # Numba requires both operands of matrix multiplication to have the same dtype.
+    # Raw covariates can be integers or float32 while the fitted inverse covariance is float64.
+    x_dat = x_dat.astype(cov_x_inv.dtype, copy=False)
+    if parallel:
+        d_dat = d_dat.astype(np.float64, copy=False)
+    match = nn_neighbour_mcf2_parallel if parallel else nn_neighbour_mcf2
+    args = {'cov_x_inv': cov_x_inv, 'treat_value': treat_value, 'i_treat': i_treat,
+            'zero_tol': zero_tol}
+    d_flat = d_dat.reshape(-1)
+    mask = np.isclose(d_flat, treat_value, atol=zero_tol, rtol=zero_tol)
+    donors = None
+    if x_dat.shape[1] <= 6 and (parallel or np.all(d_flat[mask] == treat_value)):
+        donors = indexed_nearest_donors(x_dat[mask], x_dat[~mask], cov_x_inv, zero_tol)
+    if donors is None or not np.any(donors >= 0):
+        return match(y_dat, x_dat, d_dat, obs=obs, **args)
 
-    device = torch.device('cuda')
-
-    # Create tensors on GPU
-    x_dat = torch.from_numpy(x_dat_np).to(device=device, dtype=float_dtype)
-    x_t = torch.from_numpy(x_t_np).to(device=device, dtype=float_dtype)
-    y_t = torch.from_numpy(y_t_np).to(device=device, dtype=float_dtype)
-    y_all = torch.from_numpy(y_all_np).to(device=device, dtype=float_dtype)
-    cov_x_inv = torch.from_numpy(cov_x_inv_np).to(device=device, dtype=float_dtype)
-    non_treat_idx = torch.from_numpy(non_treat_idx_np).to(device=device, dtype=torch.long)
-    # Loop over non-treated units on GPU
-    for idx_t in non_treat_idx:
-        idx = int(idx_t.item())
-        diff = x_t - x_dat[idx, :]
-        # Mahalanobis-type distance: (x - x_i)' * Σ^{-1} * (x - x_i)
-        prod = diff @ cov_x_inv
-        dist = torch.sum(prod * diff, dim=1)
-
-        min_val = torch.min(dist)
-        min_mask = dist <= (min_val + zero_tol)
-
-        y_all[idx] = torch.mean(y_t[min_mask])
-
-    y_all = y_all.to('cpu')
-    y_all_np = y_all.numpy()
-
-    return y_all_np, i_treat
+    result = y_dat.ravel().astype(np.float64)
+    targets = np.flatnonzero(~mask)
+    known = donors >= 0
+    result[targets[known]] = 0.0 + result[mask][donors[known]]
+    if not known.all():
+        # Keep every donor in its original order for averaging at ties.
+        remaining = mask.copy()
+        remaining[targets[~known]] = True
+        matched, _ = match(y_dat[remaining], x_dat[remaining], d_dat[remaining],
+                           obs=int(remaining.sum()), **args)
+        result[remaining] = matched
+    return result, i_treat
 
 
 @njit
@@ -657,9 +737,9 @@ def nn_neighbour_mcf2(y_dat: NDArray[Any],
     """
     mask = np.isclose(d_dat, treat_value, atol=zero_tol, rtol=zero_tol).reshape(-1)
     x_t = x_dat[mask]
-    y_t = y_dat[mask]
-    y_all = np.zeros_like(y_dat)
-    y_all[mask] = y_t
+    # One floating-point matched outcome per row, including fractional means at ties.
+    y_all = y_dat.ravel().astype(np.float64)
+    y_t = y_all[mask]
 
     for i in range(obs):
         if treat_value != d_dat[i]:
@@ -706,9 +786,9 @@ def nn_neighbour_mcf2_parallel(y_dat: NDArray[Any],
     # Currently, does not run if cov_x_inv is matrix (at least a larger one)
     mask = np.isclose(d_dat, treat_value, atol=zero_tol, rtol=zero_tol).reshape(-1)
     x_t = x_dat[mask]
-    y_t = y_dat[mask]
-    y_all = np.zeros_like(y_dat)
-    y_all[mask] = y_dat[mask]
+    # One floating-point matched outcome per row, including fractional means at ties.
+    y_all = y_dat.ravel().astype(np.float64)
+    y_t = y_all[mask]
     all_idx = np.arange(obs)
     non_treat_idx = all_idx[~mask]
     n_obs = len(non_treat_idx)
@@ -793,7 +873,7 @@ def nn_matched_outcomes_issue_17(df: pd.DataFrame, *,
                                  boot: int,
                                  mp_parallel: int,
                                  nn_main_diag_only: bool,
-                                 use_n_gb_memory: int = 8,
+                                 use_n_gb_memory: float = 8,
                                  zero_tol: float = 1e-10,
                                  ) -> tuple[pd.DataFrame, str]:
     """
@@ -827,9 +907,11 @@ def nn_matched_outcomes_issue_17(df: pd.DataFrame, *,
         training the prognostic score model *if* `yes` is True. This might be
         an uncentered version of the outcome. Example: ['outcome_uncentered'].
     ...
-    use_n_gb_memory: int
-        Estimate the amount of GB you want to use to calculate the nearest neighbours.
-        If the matrix-broadcasting is too large, the calculation will be chunked.
+    use_n_gb_memory: float
+        Positive target in GiB for temporary matching arrays, with 20% headroom.
+        Batch sizes account for the actual dtypes and intermediate arrays.
+        Input/output arrays and other memory held by the process are excluded.
+        At least one query row is processed, even if it exceeds this target.
 
     Returns
     -------
@@ -854,6 +936,8 @@ def nn_matched_outcomes_issue_17(df: pd.DataFrame, *,
       The implementation tries to maintain order but relies on Python dictionary
       ordering (guaranteed since Python 3.7).
     - Distance calculations are chunked to manage memory usage.
+      Different batch sizes can affect floating-point rounding when averaging
+      tied neighbours.
     - If the covariance matrix for Mahalanobis distance is singular or
       near-singular,
       regularization is attempted by adding scaled diagonal elements. If this
@@ -864,6 +948,8 @@ def nn_matched_outcomes_issue_17(df: pd.DataFrame, *,
     var_names_ordered = [var_name for var_name, type_ in var_x_type.items() if type_ in [0]]
     var_names_unordered = [var_name for var_name, type_ in var_x_type.items() if type_ in [1, 2]]
     txt = ''
+    if mtot in [1, 4] and (not np.isfinite(use_n_gb_memory) or use_n_gb_memory <= 0):
+        raise ValueError('use_n_gb_memory must be finite and strictly positive.')
     # categorize the unordered variables
     df[var_names_unordered] = df[var_names_unordered].astype("category")
 
@@ -880,7 +966,11 @@ def nn_matched_outcomes_issue_17(df: pd.DataFrame, *,
     else:
         np_x = df_x_o.to_numpy(dtype=np.float32)
 
-    np_y = df[y_tree_name].to_numpy(dtype=np.float32)
+    observed = df[y_tree_name].to_numpy()
+    match_origin = mcf_gp.compact_origin(observed.ravel())
+    if match_origin:
+        observed = mcf_gp.offset_column(observed.ravel(), match_origin).reshape(-1, 1)
+    np_y = observed.astype(np.float32, copy=False)
     np_d = df[d_name].to_numpy(dtype=np.float64)   # Required for the logical comparison below
 
     # Get th amount of observations
@@ -892,7 +982,7 @@ def nn_matched_outcomes_issue_17(df: pd.DataFrame, *,
         if lc_yes:
             np_match_y = df[y_tree_name_unc].values
         else:
-            np_match_y = np_y
+            np_match_y = observed
 
         # Create a pseudo feature matrix
         # If the "number of features" is >= 2 * "number of treatments"
@@ -902,6 +992,8 @@ def nn_matched_outcomes_issue_17(df: pd.DataFrame, *,
         #     4 columns with each a prediction
         if (mtot in [1, 4]) and (np_x.shape[1] >= (2 * no_of_treats)):
             txt += '\nComputing prognostic score for matching'
+            origin = mcf_gp.observed_median(np_match_y)
+            np_match_y = mcf_gp.offset_column(np_match_y.ravel(), origin)
             np_x_pseudo = np.empty((n_observations, no_of_treats))
             params = {"n_estimators": boot,
                       "max_features": "sqrt",
@@ -930,9 +1022,12 @@ def nn_matched_outcomes_issue_17(df: pd.DataFrame, *,
 
                 # predict on the full dataset
                 np_x_pseudo[:, idx] = rfc.predict(np_x)
+                # Release each forest before fitting the next one or matching.
+                del rfc, tmp_np_x, tmp_np_y
 
-            # overwrite np_x
-            np_x = np_x_pseudo.copy()
+            # Matching takes ownership of the scores; no second copy is needed.
+            np_x = np_x_pseudo
+            del np_x_pseudo
 
         else:
             txt += "\nPrognostic scores not used for matching (too few covariates)"
@@ -975,6 +1070,18 @@ def nn_matched_outcomes_issue_17(df: pd.DataFrame, *,
         # Placeholder for the matched outcomes
         np_match_y = np.empty((n_observations, no_of_treats), dtype=np.float32)
 
+        # Allow for x_diff, its matrix product and elementwise product, as well
+        # as distances, the tie mask and its conversion for outcome averaging.
+        # Prognostic scores are float64, whereas raw covariates are float32.
+        distance_itemsize = np.dtype(np.result_type(np_x.dtype, inv_cov_x.dtype)).itemsize
+        mean_itemsize = np.dtype(np.result_type(np.bool_, np_y.dtype)).itemsize
+        bytes_per_pair = (np_x.shape[1] * (np_x.dtype.itemsize + 2 * distance_itemsize)
+                          + distance_itemsize + np.dtype(np.bool_).itemsize + mean_itemsize
+                          )
+        # Per-row minima, counts, averaged outcomes and division results.
+        row_overhead = 4 * max(distance_itemsize, mean_itemsize, np.dtype(np.intp).itemsize)
+        budget_bytes = int(0.8 * use_n_gb_memory * 1024**3)
+
         # Loop over the treatment groups
         for i_treat, i_value in enumerate(d_values):
 
@@ -988,33 +1095,55 @@ def nn_matched_outcomes_issue_17(df: pd.DataFrame, *,
             temp_np_x = np_x[mask, :]
             temp_np_control = np_x[~mask, :]
             temp_np_y = np_y[mask, :]
+            control_idx = np.flatnonzero(~mask)
 
-            # chunk the mask
-            n_chunks = np.ceil((4 * mask[mask].sum() * (~mask).sum()
-                                * np_x.shape[1]) / (use_n_gb_memory * 1024**3)
-                               )
-            chunk_size = int(len(temp_np_control) // n_chunks) + 1
+            # Bound temporary storage per query row, retaining at least one row.
+            bytes_per_row = len(temp_np_x) * bytes_per_pair + row_overhead
+            chunk_size = max(1, min(len(temp_np_control), budget_bytes // bytes_per_row))
 
-            # calculate the differences in chunks
+            donors = None
+            # Budget double-precision coordinates, the tree and its two neighbours per query.
+            tree_bytes = n_observations * (32 * n_cols + 128)
+            if tree_bytes <= budget_bytes and np.all(np.isfinite(temp_np_y)):
+                donors = indexed_nearest_donors(temp_np_x, temp_np_control, inv_cov_x, zero_tol)
             for i_chunk in range(0, len(temp_np_control), chunk_size):
+                batch = slice(i_chunk, i_chunk + chunk_size)
+                queries = temp_np_control[batch]
+                if donors is not None:
+                    matches = donors[batch]
+                    known = matches >= 0
+                    if known.all():
+                        np_match_y[control_idx[batch], i_treat] = 0.0 + temp_np_y[matches, 0]
+                        continue
+                    if known.any():
+                        queries = queries[~known]
 
-                # calculate the diff and distances
-                x_diff = (temp_np_x[None, :, :] - temp_np_control[i_chunk: i_chunk + chunk_size,
-                                                                  None, :]
-                          )  # type: ignore
+                x_diff = temp_np_x[None, :, :] - queries[:, None, :]
                 dist = np.sum((x_diff @ inv_cov_x) * x_diff, axis=2)
-
-                # Find minimal distance matches
+                del x_diff
                 is_min_dist = dist <= (dist.min(axis=1, keepdims=True) + zero_tol)
+                del dist
+                if donors is not None and known.any():
+                    # Preserve the original matrix shape and donor order in the float32 mean.
+                    full_mask = np.zeros((len(matches), len(temp_np_x)), dtype=bool)
+                    full_mask[known, matches[known]] = True
+                    full_mask[~known] = is_min_dist
+                    is_min_dist = full_mask
+                    del full_mask
 
                 # n_element for the mean
                 n_min = is_min_dist.sum(axis=1)
 
                 # calculate the mean
-                np_match_y[np.flatnonzero(~mask)[i_chunk: i_chunk + chunk_size], i_treat] = (
+                np_match_y[control_idx[i_chunk: i_chunk + chunk_size], i_treat] = (
                     (is_min_dist @ temp_np_y).squeeze() / n_min
                     )  # type: ignore
+                del is_min_dist, n_min
 
+            del temp_np_x, temp_np_control, temp_np_y, control_idx
+
+        if match_origin:
+            np_match_y = np_match_y.astype(np.float64) + match_origin
     else:
         np_match_y = np.zeros((n_observations, no_of_treats))
 

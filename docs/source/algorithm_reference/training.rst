@@ -58,7 +58,7 @@ and subject to treatment-specific minima. Continuous treatments use pooled
 balance. The admissible alpha range is :math:`0 \leq \alpha < 0.5`; the default
 one-point grid resolves to 0.10.
 
-``cf_m_grid`` is the number of candidate-count grid values. 
+``cf_m_grid`` is the number of candidate-count grid values.
 Candidate counts follow the share bounds. With
 Poisson randomization, a nominal count :math:`m` becomes
 :math:`1+\operatorname{Poisson}(m-1)`, capped by the available variables.
@@ -69,6 +69,12 @@ If the initial randomized search finds no admissible split, the algorithm retrie
 all available variables and supported thresholds. Minimum-cell and balance
 restrictions still apply.
 
+
+``cf_vi_oob_yes=True`` enables an optional diagnostic on the fitted causal forest. For each variable or group it permutes the data and ranks the increase in the out-of-bag forest objective. When the unpermuted loss is appreciably different from zero, divide the loss increase by its absolute value to report a percentage. A move from −10 to −5 is a 50% deterioration. When the reference is zero or negligible relative to the table’s losses, the report uses loss units. Linked original variables and their fitted discretisations move together, including in grouped permutations. Continuous-dose importance uses the fitted dose grid and its matching objective. See :doc:`../user_guide/feature_selection` for auxiliary models.
+
+Constant-node screening uses equality of the stored minimum and maximum for both the outcome and candidate covariates. A small but representable range at a large numerical level can now admit a split. The outcome stopping rule still depends on whether a treatment penalty applies. Large-sample matching preserves fractional means at ties with integer outcomes, and parallel workers return aligned one-dimensional vectors. Matching can use a spatial index for well-separated low-dimensional neighbours and checks uncertain matches directly under the original metric.
+
+Integer-valued input doses retain fractional grid values. For matching cells the program shifts doses relative to the training minimum, keeps the zero cell separate, and assigns positive doses to their nearest positive fitted grid point, resolving an exact midpoint toward the lower grid point. Continuous GATE grouping uses occupied training-bin means and fitted cutoffs across prediction calls, including out-of-range and single-row predictions. Predicting a new batch therefore does not redefine a previously published group.
 
 Filling the leaves
 ------------------
@@ -83,7 +89,7 @@ many observations from this sample are used to fill each tree. Set
 observations. Larger filling samples can reduce the number of empty
 leaves but require more computation.
 
-See the :py:class:`API <mcf_main.ModifiedCausalForest>` for details.
+See the :py:class:`API <mcf.mcf_main.ModifiedCausalForest>` for details.
 
 
 Example
@@ -95,7 +101,7 @@ The following block illustrates a configuration; call ``train()`` and
 .. code-block:: python
 
     from mcf.example_data import example_data
-    from mcf.mcf_main import ModifiedCausalForest
+    from mcf import ModifiedCausalForest
 
     # Generate example data using the built-in function `example_data()`
     training_df, prediction_df, name_dict = example_data()

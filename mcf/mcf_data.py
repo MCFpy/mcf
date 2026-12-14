@@ -19,6 +19,7 @@ from mcf import mcf_print_stats as mcf_ps
 if TYPE_CHECKING:
     from mcf.mcf_main import ModifiedCausalForest
     from mcf.mcf_init import GenCfg, VarCfg, CtGrid
+    from mcf.optpolicy_main import OptimalPolicy
 
 
 def create_xz_variables(mcf_: 'ModifiedCausalForest',
@@ -131,68 +132,46 @@ def create_xz_variables(mcf_: 'ModifiedCausalForest',
             #                                   mcf_.int_cfg.zero_tol)
     # Part 1: Recoding and adding Z variables
     if gen_cfg.agg_yes:
-        if not var_cfg.z_name_cont == []:
+        if var_cfg.z_name_cont:
             z_name_ord_new = []
-            z_name_cont_remove = []  # changed 25.8.23
-            if train:
-                no_val_dict, q_inv_dict, z_new_name_dict = {}, {}, {}
-                z_new_dic_dict = {}
+            z_name_cont_remove = []
             for z_name in var_cfg.z_name_cont:
+                values = data_df[z_name]
                 if train:
-                    no_val = data_df[z_name].unique()
-                    no_val_dict.update({z_name: no_val})
-                else:
-                    no_val = no_val_dict[z_name]
-                if len(no_val) > p_cfg.max_cats_z_vars:
+                    no_val_dict[z_name] = values.unique()
                     groups = p_cfg.max_cats_z_vars
-                else:
-                    groups = len(no_val)
-                # Variables are discretized because too many groups
-                if len(no_val) > groups:  # Else, existing categ.s are used
-                    if train:
-                        quant = np.linspace(1/groups, 1-1/groups, groups-1)
-                        q_t = data_df[z_name].quantile(quant)  # Returns DF
-                        std = data_df[z_name].std()
-                        q_inv = [data_df[z_name].min() - 0.001 * std]
-                        q_inv.extend(q_t)   # This is a list
-                        q_inv.extend([data_df[z_name].max() + 0.001 * std])
-                        q_inv = np.unique(q_inv)
-                    else:
-                        q_inv = q_inv_dict[z_name]
-                        std = data_df[z_name].std()
-                        q_inv[0] = min(q_inv[0], data_df[z_name].min() - 0.001 * std)
-                        q_inv[-1] = max(q_inv[-1], data_df[z_name].max() + 0.001 * std)
-                    data_s = pd.cut(data_df[z_name], q_inv, right=True, labels=False)
-                    if train:
-                        cont_name = data_s.name
-                        new_name = cont_name + 'catv'
-                        # z_name_ord_new.extend([new_name])
-                    else:
-                        new_name = z_new_name_dict[z_name]
-                        new_dic = z_new_dic_dict[z_name]
-                        cont_name = new_name[:-4]
-                    z_name_ord_new.append(new_name)
-                    z_name_cont_remove.append(cont_name)
-                    data_df[new_name] = data_s.copy()
-                    if train:
-                        means = data_df.groupby(new_name).mean(numeric_only=True)
-                        new_dic = means[data_s.name].to_dict()
-                        z_new_name_dict.update({z_name: new_name})
-                        q_inv_dict.update({z_name: q_inv})
-                        z_new_dic_dict.update({z_name: new_dic})
-                    data_df = data_df.replace({new_name: new_dic})
-                    if gen_cfg.with_output and gen_cfg.verbose:
-                        txt = f'Training: Variable recoded: {data_s.name} -> {new_name}'
-                        mcf_ps.print_mcf(gen_cfg, txt, summary=False)
-                else:
-                    z_name_ord_new.extend([z_name])
+                    if len(no_val_dict[z_name]) > groups:
+                        new_name = z_name + 'catv'
+                        if new_name in data_df.columns:
+                            raise ValueError(f'Creating GATE bins for {z_name!r} would overwrite '
+                                             f'the input column {new_name!r}. Rename that input '
+                                             'column and update its variable settings.')
+                        quantiles = np.linspace(1/groups, 1-1/groups, groups-1)
+                        interior = np.unique(values.quantile(quantiles).dropna())
+                        edges = np.r_[-np.inf, interior[np.isfinite(interior)], np.inf]
+                        codes = pd.cut(values, edges, labels=False, include_lowest=True)
+                        means = values.groupby(codes).mean()
+                        q_inv_dict[z_name] = edges
+                        z_new_dic_dict[z_name] = means[np.isfinite(means)].to_dict()
+                        z_new_name_dict[z_name] = new_name
+
+                if z_name not in z_new_name_dict:
+                    z_name_ord_new.append(z_name)
+                    continue
+
+                new_name = z_new_name_dict[z_name]
+                data_df[new_name] = gate_bin_values(values, q_inv_dict[z_name],
+                                                    z_new_dic_dict[z_name])
+                z_name_ord_new.append(new_name)
+                z_name_cont_remove.append(z_name)
+                if gen_cfg.with_output and gen_cfg.verbose:
+                    mcf_ps.print_mcf(gen_cfg, f'Variable recoded: {z_name} -> {new_name}',
+                                     summary=False)
             var_cfg.z_name_ord.extend(z_name_ord_new)
             var_cfg.z_name.extend(z_name_ord_new)
-            if z_name_cont_remove:  # changed 25.8.23
-                z_name_ord = [name for name in var_cfg.z_name_ord if name not in z_name_cont_remove]
-                z_name = [name for name in var_cfg.z_name if name not in z_name_cont_remove]
-                var_cfg.z_name_ord = z_name_ord
-                var_cfg.z_name = z_name
+            if z_name_cont_remove:
+                var_cfg.z_name_ord = [z for z in var_cfg.z_name_ord if z not in z_name_cont_remove]
+                var_cfg.z_name = [z for z in var_cfg.z_name if z not in z_name_cont_remove]
         var_cfg.z_name_ord = mcf_gp.cleaned_var_names(var_cfg.z_name_ord)
         var_cfg.z_name = mcf_gp.cleaned_var_names(var_cfg.z_name)
         var_cfg.x_name.extend(var_cfg.z_name)
@@ -287,7 +266,8 @@ def create_xz_variables(mcf_: 'ModifiedCausalForest',
                 unique_val_pred = data_df[variable].unique()
                 bad_vals = list(np.setdiff1d(unique_val_pred, unique_val))
                 if bad_vals:    # List is not empty
-                    data_df.drop(data_df[data_df[variable].isin(bad_vals)].index, inplace=True)
+                    keep_rows = ~data_df[variable].isin(bad_vals)
+                    data_df = data_df.take(np.flatnonzero(keep_rows))
                     if gen_cfg.with_output and gen_cfg.verbose:
                         txt = ('Too many values in unordered variable.'
                                ' Prediction file contains values that were not'
@@ -370,6 +350,19 @@ def create_xz_variables(mcf_: 'ModifiedCausalForest',
     return data_df
 
 
+def gate_bin_values(values: pd.Series, edges: NDArray[np.floating],
+                    means: dict[int, float]) -> pd.Series:
+    """Assign occupied training means, keeping missing values and right-closed interior bins."""
+    occupied = [code for code, mean in sorted(means.items())
+                if pd.notna(mean) and np.isfinite(mean)]
+    if not occupied:
+        raise ValueError(f'No finite training-bin means for GATE variable {values.name}.')
+    # Ignore finite exterior cutoffs in older fits and skip unpopulated training intervals.
+    cutoffs = np.asarray(edges)[np.asarray(occupied[:-1], dtype=np.intp) + 1]
+    bins = pd.cut(values, np.r_[-np.inf, cutoffs, np.inf], labels=False, include_lowest=True)
+    return bins.map({index: means[code] for index, code in enumerate(occupied)})
+
+
 def split_sample_for_mcf(self,
                          data_df: pd.DataFrame
                          ) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -385,7 +378,6 @@ def screen_adjust_variables(mcf_: 'ModifiedCausalForest',
                             data_df: pd.DataFrame
                             ) -> tuple[dict, dict, dict, dict, list[str]]:
     """Screen and adjust variables."""
-    # Used by mcf and optpolicy. Therefore, instance is not modified directly
     _, variables_deleted = screen_variables(mcf_, data_df)
 
     if variables_deleted:
@@ -397,9 +389,9 @@ def screen_adjust_variables(mcf_: 'ModifiedCausalForest',
     return gen_cfg, var_cfg, var_x_type, var_x_values, variables_deleted
 
 
-def screen_variables(mcf_: 'ModifiedCausalForest',
+def screen_variables(mcf_: 'ModifiedCausalForest | OptimalPolicy',
                      data_df: pd.DataFrame
-                     ) -> tuple[pd.Index, pd.Index]:
+                     ) -> tuple[pd.Index, list[str]]:
     """Screen variables to decide whether they could be deleted."""
     gen_cfg, dc_cfg = mcf_.gen_cfg, mcf_.dc_cfg
     var_names = mcf_.var_cfg.x_name
@@ -532,6 +524,9 @@ def clean_data(mcf_: 'ModifiedCausalForest',
             namen_to_inc = mcf_gp.add_var_names(namen_to_inc, names2=var_cfg.d_name)
             if gen_cfg.d_type == 'continuous':
                 namen_to_inc.append(*var_cfg.grid_nn_name)
+        if gen_cfg.iv:
+            observed_iv = [name for name in var_cfg.iv_name if name in data_df.columns]
+            namen_to_inc = mcf_gp.add_var_names(namen_to_inc, names2=observed_iv)
         if mcf_.p_cfg.cluster_std:
             namen_to_inc = mcf_gp.add_var_names(namen_to_inc, names2=var_cfg.cluster_name)
         if d_alloc_names is not None:
@@ -586,11 +581,22 @@ def clean_reduce_data(data_df: pd.DataFrame,
                         'but are not contained in the provided data: '
                         f'{" ".join(missing_vars)}'
                         )
-    data_new_df = data_df[names_to_inc].copy()
-    data_new_df.dropna(inplace=True, axis=0, how='any')
-    nan_mask = (data_new_df.astype(str) == 'nan').any(axis=1)
-    data_new_df = data_new_df.loc[~nan_mask]
-    stop_if_df_contains_nan(data_new_df, obs_bigdata)
+    selected = data_df[names_to_inc]
+    missing = np.zeros(len(selected), dtype=bool)
+    mixed_types = False
+    for _, column in selected.items():
+        # The underlying values also reveal unmasked IEEE NaNs in nullable floating columns.
+        missing |= pd.isna(column.to_numpy(copy=False))
+        if not pd.api.types.is_numeric_dtype(column.dtype):
+            mixed_types = True
+            missing |= column.eq('nan').to_numpy(dtype=bool, na_value=False)
+    data_new_df = selected.loc[~missing] if missing.any() else selected.copy()
+    if mixed_types:
+        # Preserve the numeric input check for mixed representations (e.g. numeric categoricals).
+        # The zero-row frame has the same common dtype without a copy of the selected data.
+        common_dtype = data_new_df.iloc[:0].to_numpy().dtype
+        if common_dtype.kind not in 'biufcmM':
+            raise TypeError('Selected data must have a numeric NumPy representation.')
     shapenew = data_new_df.shape
     if gen_cfg.with_output:
         kept_vars = mcf_gp.remove_dupl_keep_order(data_new_df.columns)
@@ -718,20 +724,34 @@ def check_recode_treat_variable(
     d_dat_pd = data_df[d_name]
     d_dat_org = d_dat_pd.copy()
 
-    if train or gen_cfg.d_type == 'continuous':
-        if d_dat_pd.dtype == 'object':
-            d_dat_cat = d_dat_pd.astype('category')
-            mcf_ps.print_mcf(gen_cfg, d_dat_cat.cat.categories, summary=False)
+    continuous = gen_cfg.d_type == 'continuous'
+    if train or continuous:
+        if (d_dat_pd.dtype == 'object' or
+                (not continuous and (isinstance(d_dat_pd.dtype, pd.CategoricalDtype)
+                                     or pd.api.types.is_string_dtype(d_dat_pd.dtype)))):
+            # Rebuild from observed labels so codes are independent of unused categories and
+            # of the category order in the input frame.
+            categories = pd.Categorical(d_dat_pd.to_numpy(copy=False))
+            mcf_ps.print_mcf(gen_cfg, categories.categories, summary=False)
             if gen_cfg.with_output:
                 mcf_ps.print_mcf(gen_cfg, 'Automatic recoding of treatment variable', summary=True)
-                numerical_codes = pd.unique(d_dat_cat.cat.codes)
+                numerical_codes = pd.unique(categories.codes)
                 mcf_ps.print_mcf(gen_cfg, numerical_codes, summary=True)
-            data_df[d_name] = d_dat_cat.cat.codes
+            data_df[d_name] = categories.codes
 
-        if data_df[d_name].min() != 0:
-            data_df[d_name] = data_df[d_name] - data_df[d_name].min()
+        values = data_df[d_name]
+        # Discrete integer labels already sort exactly. Subtracting their minimum in their
+        # original dtype can wrap around and change the reference arm. Float labels retain
+        # the previous offset and integer-tolerance check.
+        minimum = values.min() if continuous or pd.api.types.is_float_dtype(values.dtype) else 0
+        if minimum != 0:
+            if continuous and values.dtype.kind == 'i' and minimum < 0:
+                # Unsigned subtraction preserves the full nonnegative distance from the minimum.
+                values = values.astype(np.uint64)
+                minimum = np.asarray(minimum).astype(np.uint64)
+            data_df[d_name] = values - minimum
 
-    if gen_cfg.d_type != 'continuous':
+    if not continuous:
         if train:
             d_dat = data_df[d_name].to_numpy(copy=True)
             if not np.all(np.isfinite(d_dat)):
@@ -760,7 +780,8 @@ def check_recode_treat_variable(
                 raise ValueError(f'Treatment variable {d_name} contains values not observed in '
                                  f'training data: {unseen_values}.'
                                  )
-            data_df[d_name] = d_dat_pd.map(value_mapping)
+            # Mapping a pandas categorical can retain its categorical dtype with integer labels.
+            data_df[d_name] = d_dat_pd.map(value_mapping).astype(np.int32)
 
     return data_df
 
@@ -804,9 +825,8 @@ def recode_treat_cont(data_df: pd.DataFrame,
                       zero_tol: float = 1e-10,
                       ) -> pd.DataFrame:
     """Recode treatment variable for continuous treatments."""
-    d_dat_np = data_df[var_cfg.d_name].to_numpy(copy=True)
-    data_df[var_cfg.d_name] = data_df[var_cfg.d_name] - data_df[var_cfg.d_name].min()
-    d_dat_np = np.where(d_dat_np < zero_tol, 0, d_dat_np)
+    # check_recode_treat_variable has already shifted the training minimum to zero.
+    d_dat_np = data_df[var_cfg.d_name[0]].to_numpy(copy=False)
     grids = {
         var_cfg.grid_nn_name[0]: ct_cfg.grid_nn_val,
         var_cfg.grid_w_name[0]: ct_cfg.grid_w_val,
@@ -825,12 +845,16 @@ def get_d_discr(data: pd.DataFrame,
                 d_grid_name: list[str],
                 zero_tol: float = 1e-10,
                 ) -> pd.DataFrame:
-    """Recode continuous II."""
-    d_discr = np.zeros_like(d_dat_np)
-    for idx, val in enumerate(d_dat_np):
-        jdx = (np.abs(val - grid_val)).argmin()
-        d_discr[idx] = grid_val[jdx]
-    d_discr = np.where((d_dat_np > zero_tol) & (d_discr == 0), grid_val[1], d_discr)
+    """Assign the nearest fitted dose, choosing the lower grid point at a midpoint."""
+    doses = d_dat_np.ravel()
+    positive_grid = grid_val[1:]
+    lower, upper = positive_grid[:-1], positive_grid[1:]
+    midpoints = lower + (upper - lower) / 2
+    # If rounding moved a midpoint closer to the upper dose, that value belongs to the upper bin.
+    rounded_up = midpoints - lower > upper - midpoints
+    midpoints[rounded_up] = np.nextafter(midpoints[rounded_up], lower[rounded_up])
+    d_discr = positive_grid[np.searchsorted(midpoints, doses, side='left')]
+    d_discr[doses <= zero_tol] = 0
 
     return pd.DataFrame(data=d_discr, columns=d_grid_name, index=data.index)
 
@@ -846,7 +870,7 @@ def dummies_for_unord(x_df: pd.DataFrame,
     for idx, name in enumerate(names_unordered):
         x_dummies = pd.get_dummies(x_df[name], columns=[name],  dtype=int)
         x_dummies_names = [name + str(ddd) for ddd in x_dummies.columns]
-        unordered_dummy_names[name] = x_dummies.columns = x_dummies_names
+        x_dummies.columns = x_dummies_names
         if data_train_dict is not None:  # Check prediction data if complete
             vals_in_x = x_df[name].unique()
             if primes:
@@ -868,6 +892,7 @@ def dummies_for_unord(x_df: pd.DataFrame,
                 x_not_in_df.index = x_dummies.index
                 x_dummies = pd.concat((x_dummies, x_not_in_df), axis=1)
         x_dummies_s = x_dummies.reindex(sorted(x_dummies.columns), axis=1)
+        unordered_dummy_names[name] = x_dummies_s.columns.tolist()
         if idx == 0:
             x_all_dummies = x_dummies_s
         else:

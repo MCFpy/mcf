@@ -68,6 +68,7 @@ class IntCfg:
 
     # implementation / backend
     cuda: bool = False
+    cuda_devices: int | None = None
     cython: bool = False
     del_forest: bool = False
     mp_ray_del: Any = None
@@ -77,7 +78,7 @@ class IntCfg:
     mp_backend: Literal['ray', 'joblib', 'sequential'] | None = None
     mp_batches: IntLike | str = 'automatic'
     mp_memmap_min_bytes: int = 4 * 1024 * 1024
-    mp_memmap_dir: Path | None = Path.cwd() / 'joblibtemp'
+    mp_memmap_dir: Path = field(default_factory=lambda: Path.cwd() / 'joblibtemp')
     mp_use_old_ray: bool = False
 
     low_memory_predict: BoolLike = True
@@ -114,9 +115,16 @@ class IntCfg:
     zero_tol: float = 1e-10
     sum_tol: float = 1e-8
 
+    def __setstate__(self, state: tuple[None, dict[str, Any]]) -> None:
+        """Restore checkpoints saved before the CUDA device limit was introduced."""
+        self.cuda_devices = None
+        for name, value in state[1].items():
+            setattr(self, name, value)
+
     @classmethod
     def from_args(cls, *,
                   cuda: BoolLike = None,
+                  cuda_devices: int | np.integer[Any] | None = None,
                   cython: BoolLike = None,
                   del_forest: BoolLike = None,
                   descriptive_stats: BoolLike = None,
@@ -137,7 +145,7 @@ class IntCfg:
                   mp_backend: str | None = None,
                   mp_batches: IntLike | str = 'automatic',
                   mp_memmap_min_bytes: NumberLike = None,
-                  mp_memmap_dir: Path | None = None,
+                  mp_memmap_dir: str | Path | None = None,
                   mp_ray_del: IntLike | tuple[str, ...] = None,
                   mp_ray_objstore_multiplier: NumberLike = None,
                   mp_ray_shutdown: BoolLike = None,
@@ -154,7 +162,13 @@ class IntCfg:
                   verbose: BoolLike = None,
                   ) -> 'IntCfg':
         """Read, check, and normalize inputs."""
-        # cuda
+        # CUDA device limits apply to the hardware visible when the operation runs.
+        if cuda_devices is not None:
+            if isinstance(cuda_devices, np.integer) and cuda_devices.dtype.kind in 'iu':
+                cuda_devices = int(cuda_devices)
+            if (not isinstance(cuda_devices, int) or isinstance(cuda_devices, bool)
+                    or cuda_devices < 1):
+                raise ValueError('_int_cuda_devices must be None or a positive integer.')
         cuda_b = False
 
         if cuda is True:
@@ -326,7 +340,7 @@ class IntCfg:
         else:
             mp_memmap_dir_b = Path.cwd() / 'joblibtemp'
 
-        return cls(cuda=cuda_b,
+        return cls(cuda=cuda_b, cuda_devices=cuda_devices,
                    cython=cython_b,
                    descriptive_stats=descriptive_stats_b,
                    del_forest=del_forest_b,
@@ -567,6 +581,7 @@ class VarCfg:
     x_name_always_in_unord: list[str] = field(default_factory=list)
     x_name_balance_bgate: list[str] = field(default_factory=list)
     x_name_ba: list[str] = field(default_factory=list)
+    x_name_ba_all: bool = False
     x_name_tv: list[str] = field(default_factory=list)
     x_name_remain_ord: list[str] = field(default_factory=list)
     x_name_remain_unord: list[str] = field(default_factory=list)
@@ -642,8 +657,9 @@ class VarCfg:
             self.p.bt_yes = False
 
         self.x_name_remain = mcf_gp.cleaned_var_names(
-            deepcopy(self.x_name_remain_ord + self.x_name_remain_unord +
-                     self.x_name_in_tree + self.x_name_balance_test)
+            deepcopy(self.x_name_remain_ord + self.x_name_remain_unord
+                     + self.x_name_in_tree + self.x_name_balance_test
+                     + (self.x_name_tv if len(self.d_name) == 2 else []))
             )
         self.x_name_always_in = mcf_gp.cleaned_var_names(
             deepcopy(self.x_name_always_in_ord + self.x_name_always_in_unord)
@@ -734,10 +750,9 @@ class VarCfg:
                                      f'variable(s): {" ".join(missing_vars)}'
                                      )
             else:
-                raise ValueError('No individual feature (X) specificed for '
-                                 'bias correction although keyword p_ba_x '
-                                 'indicates that such variables should be '
-                                 'included.'
+                raise ValueError('An explicit var_x_name_ba selection must not be empty when '
+                                 'p_ba and p_ba_use_x are True. Use all or None to select all '
+                                 'forest covariates surviving screening and feature selection.'
                                  )
         if len(self.d_name) == 2 and self.x_name_tv:  # Treatment versions & X
             self.x_name_tv = mcf_gp.cleaned_var_names(deepcopy(self.x_name_tv))
@@ -773,7 +788,7 @@ class VarCfg:
                   x_name_always_in_ord: NameLike = None,
                   x_name_always_in_unord: NameLike = None,
                   x_name_balance_bgate: NameLike = None,
-                  x_name_ba: NameLike = None,
+                  x_name_ba: NameLike = 'all',
                   x_name_remain_ord: NameLike = None,
                   x_name_remain_unord: NameLike = None,
                   x_name_ord: NameLike = None,
@@ -849,7 +864,15 @@ class VarCfg:
                                                 or z_name_unord_n)
         x_bgate_n = norm(x_name_balance_bgate) if bgate_needed else []
 
-        x_name_ba_n = norm(to_list(x_name_ba)) if p_ba_yes and p_ba_use_x else []
+        x_name_ba_n = []
+        x_name_ba_all = False
+        if p_ba_yes and p_ba_use_x:
+            x_name_ba_all = (x_name_ba is None
+                            or isinstance(x_name_ba, str) and x_name_ba.strip().casefold() == 'all')
+            if x_name_ba_all:
+                x_name_ba_n = norm(x_name_ord_n + x_name_unord_n + x_ai_ord_n + x_ai_unord_n)
+            else:
+                x_name_ba_n = norm(to_list(x_name_ba))
 
         x_name_tv_n = norm(to_list(x_name_tv)) if len(d_name_n) == 2 else []
 
@@ -872,6 +895,7 @@ class VarCfg:
                    x_name_always_in_unord=x_ai_unord_n,
                    x_name_balance_bgate=x_bgate_n,
                    x_name_ba=x_name_ba_n,
+                   x_name_ba_all=x_name_ba_all,
                    x_name_remain_ord=x_rem_ord_n,
                    x_name_remain_unord=x_rem_unord_n,
                    x_name_ord=x_name_ord_n,
@@ -940,8 +964,11 @@ class CtGrid:
                   grid_nn: GridLike = None,
                   grid_w:  GridLike = None,
                   ) -> 'CtGrid':
-        """Just save values."""
-        return cls(grid_dr=grid_dr, grid_nn=grid_nn, grid_w=grid_w,)
+        """Resolve the requested grid counts before fitting dose values to the training data."""
+        return cls(grid_dr=100 if grid_dr is None else grid_dr,
+                   grid_nn=10 if grid_nn is None else grid_nn,
+                   grid_w=10 if grid_w is None else grid_w,
+                   )
 
 
 @dataclass(slots=True, kw_only=True)
@@ -1000,7 +1027,6 @@ class GenTvCfg:
                   weighted: bool = False,
                   continuous: bool = False,
                   qiate: bool = False,
-                  p_ba: bool = False,
                   boot: int = 1000,
                   score_type: str | list[str] | tuple[str, ...] | None = ('prop_version',
                                                                           'prop_main'),
@@ -1010,10 +1036,9 @@ class GenTvCfg:
         yes_n = len(d_name) > 1     # Second treatment variable required
 
         if yes_n:
-            if clustering or weighted or continuous or qiate or p_ba:
-                raise ValueError('Clustering, weighting, QIATE estimation, bias adjustment and '
-                                 'continuous treatments are not allowed together with treatment '
-                                 'versions.'
+            if clustering or weighted or continuous or qiate:
+                raise ValueError('Clustering, weighting, QIATE estimation and continuous '
+                                 'treatments are not allowed together with treatment versions.'
                                  )
             estimator_n = mcf_initvals.gen_tv_valid_estimators(estimator)
             specification_n = mcf_initvals.gen_tv_valid_specification(specification)

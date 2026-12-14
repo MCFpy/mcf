@@ -82,15 +82,20 @@ def variable_importance(mcf_: 'ModifiedCausalForest',
     if gen_cfg.with_output and gen_cfg.verbose:
         txt = '\nVariable importance measures (OOB data)\nSingle variables'
         mcf_ps.print_mcf(gen_cfg, txt, summary=True)
-    (x_name, _, _, cf_cfg, _, data_np, y_i, y_nn_i, x_i, _, _, d_i, w_i, _, _
+    (x_name, _, _, cf_cfg, _, data_np, y_i, y_nn_i, x_i, _, _, d_i, w_i, _, d_grid_i
      ) = mcf_data.prepare_data_for_forest(mcf_, data_df)
+    dose_grid = None if d_grid_i is None else (d_grid_i, np.asarray(mcf_.ct_cfg.grid_nn_val))
     no_of_vars = len(x_name)
-    partner_k = determine_partner_k(x_name)
+    partner_k = determine_partner_k(x_name, mcf_.data_train_dict)
     # Loop over all variables to get respective OOB values of MSE
     if x_name != x_name_mcf:
         raise ValueError('Wrong order of variable names', x_name, x_name_mcf)
-    number_of_oobs = 1 + no_of_vars
-    oob_values = [None for _ in range(number_of_oobs)]
+    # Both directions of a fitted pair produce exactly the same permutation and loss.
+    representatives = [k if partner is None else min(k, partner)
+                       for k, partner in enumerate(partner_k)]
+    run_indices = [k for k, representative in enumerate(representatives) if k == representative]
+    number_of_oobs = len(run_indices)
+    oob_values = [None] * (1 + no_of_vars)
     if gen_cfg.mp_parallel < 1.5:
         maxworkers = 1
     else:
@@ -127,21 +132,22 @@ def variable_importance(mcf_: 'ModifiedCausalForest',
         else:
             maxworkers = 1
 
-    kw_args = {'y_i': y_i, 'y_nn_i': y_nn_i, 'x_i': x_i, 'd_i': d_i, 'w_i': w_i, 'gen_cfg': gen_cfg,
+    kw_args = {'dose_grid': dose_grid, 'gen_cfg': gen_cfg, 'y_i': y_i, 'y_nn_i': y_nn_i,
+               'x_i': x_i, 'd_i': d_i, 'w_i': w_i,
                'int_cfg': int_cfg, 'cf_cfg': cf_cfg, 'single': True, 'group_ind_list': [],
                'cuda': cuda, 'cython': cython, 'zero_tol': int_cfg.zero_tol,
                }
     if maxworkers == 1:
-        oob_iter = range(number_of_oobs)
+        oob_iter = run_indices
         if use_tqdm:
             oob_iter = tqdm(oob_iter, total=number_of_oobs, desc='VIM single')
-        for jdx in oob_iter:
+        for position, jdx in enumerate(oob_iter, start=1):
             oob_values[jdx], _ = get_oob_mcf(data_np,
                                              k=jdx, forest=forest, no_mp=False,
                                              partner_k=partner_k[jdx],
                                              **kw_args,
                                              )
-            mcf_gp.progress_clean_memory(output=output_clean, current_idx=jdx+1,
+            mcf_gp.progress_clean_memory(output=output_clean, current_idx=position,
                                          total=number_of_oobs,
                                          )
     else:  # Fast but needs a lot of memory because it copies a lot
@@ -153,7 +159,7 @@ def variable_importance(mcf_: 'ModifiedCausalForest',
                                                     partner_k=partner_k[idx],
                                                     **kw_args,
                                                     )
-                             for idx in range(number_of_oobs)
+                             for idx in run_indices
                              ]
             jdx = 0
             try:
@@ -192,7 +198,7 @@ def variable_importance(mcf_: 'ModifiedCausalForest',
                                           },
                                   name=f'oob_{idx}',
                                   )
-                         for idx in range(number_of_oobs)
+                         for idx in run_indices
                          ]
                 jdx = 0
                 result_iter = map_task_batches(executor=executor,
@@ -215,26 +221,25 @@ def variable_importance(mcf_: 'ModifiedCausalForest',
                     mcf_gp.progress_clean_memory(output=output_clean, current_idx=jdx,
                                                  total=number_of_oobs,
                                                  )
-    oob_values = np.array(oob_values)
-    oob_values = oob_values.reshape(-1)
+    oob_values = np.array([oob_values[k] for k in representatives])
     mse_ref = oob_values[0]   # reference value
-    vim, txt = vim_print(mse_ref, oob_values[1:], x_name=x_name, ind_list=0,
+    vim, txt = vim_print(mse_ref, oob_values[1:], x_name=x_name,
                          with_output=gen_cfg.with_output, single=True, partner_k=partner_k
                          )
     if gen_cfg.with_output:
         mcf_ps.print_mcf(gen_cfg, txt, summary=True)
     # Variables are grouped
     no_g, no_m_g = number_of_groups_vi(no_of_vars)
-    partner_k = None
     if no_g > 0:
         if gen_cfg.with_output:
             print('\nGroups of variables')
-        ind_groups = vim_grouping(vim, no_g)
+        ind_groups = vim_grouping(vim, no_g, partner_k=partner_k)
         n_g = len(ind_groups)
         oob_values = [None for _ in range(n_g)]
-        kw_args = {'y_i': y_i, 'y_nn_i': y_nn_i, 'x_i': x_i, 'd_i': d_i, 'w_i': w_i,
+        kw_args = {'dose_grid': dose_grid, 'y_i': y_i, 'y_nn_i': y_nn_i, 'x_i': x_i,
+                   'd_i': d_i, 'w_i': w_i,
                    'gen_cfg': gen_cfg, 'int_cfg': int_cfg, 'cf_cfg': cf_cfg, 'single': False,
-                   'group_ind_list': ind_groups, 'partner_k': partner_k, 'cuda': cuda,
+                   'group_ind_list': ind_groups, 'partner_k': None, 'cuda': cuda,
                    'cython': cython, 'zero_tol': int_cfg.zero_tol,
                    }
         if maxworkers > 1:
@@ -326,9 +331,10 @@ def variable_importance(mcf_: 'ModifiedCausalForest',
         ind_groups = vim_grouping(vim_g, no_m_g, True)
         n_g = len(ind_groups)
         oob_values = [None for _ in range(n_g)]
-        kw_args = {'y_i': y_i, 'y_nn_i': y_nn_i, 'x_i': x_i, 'd_i': d_i, 'w_i': w_i,
+        kw_args = {'dose_grid': dose_grid, 'y_i': y_i, 'y_nn_i': y_nn_i, 'x_i': x_i,
+                   'd_i': d_i, 'w_i': w_i,
                    'gen_cfg': gen_cfg, 'int_cfg': int_cfg, 'cf_cfg': cf_cfg, 'single': False,
-                   'group_ind_list': ind_groups, 'partner_k': partner_k, 'cuda': cuda,
+                   'group_ind_list': ind_groups, 'partner_k': None, 'cuda': cuda,
                    'cython': cython, 'zero_tol': int_cfg.zero_tol,
                    }
         if maxworkers > 1:
@@ -452,14 +458,17 @@ def get_oob_mcf_backend_ng(*, data_np: Any, forest: Any, k: int, kw_args: dict[s
 
 
 
-def vim_grouping(vim: tuple[NDArray], no_groups: int, accu: bool = False,) -> list[list[int]]:
+def vim_grouping(vim: tuple[NDArray, list[int] | list[list[int]]], no_groups: int,
+                 accu: bool = False, *, partner_k: list[int | None] | None = None,
+                 ) -> list[list[int]]:
     """Group variables according to their variable importance measure.
 
     Parameters
     ----------
-    vim : Tuple (Numpy array list of INT). Relative vim and index.
-    no_groups : INT. No of groups.
-    accu : Bool. Build groups by accumulation. Default = False.
+    vim : Ranked OOB loss increases and their variable indices or groups.
+    no_groups : Number of groups.
+    accu : Build cumulative groups from the previously ranked groups.
+    partner_k : One-based partner indices for discretised covariates in the individual ranking.
 
     Returns
     -------
@@ -467,6 +476,10 @@ def vim_grouping(vim: tuple[NDArray], no_groups: int, accu: bool = False,) -> li
 
     """
     indices = vim[1]
+    if partner_k is not None:
+        # Count each raw covariate and its fitted bins as one unit at the group boundaries.
+        indices = [idx for idx in indices
+                   if partner_k[idx + 1] is None or idx + 1 < partner_k[idx + 1]]
     no_ind = len(indices)
     if not accu:
         group_size = no_ind / no_groups
@@ -493,6 +506,10 @@ def vim_grouping(vim: tuple[NDArray], no_groups: int, accu: bool = False,) -> li
             ind_groups.append(indices[start_i:end_i+1])
             start_i = end_i + 1
 
+    if partner_k is not None:
+        for group in ind_groups:
+            partners = [partner_k[idx + 1] for idx in group]
+            group.extend(partner - 1 for partner in partners if partner is not None)
     return ind_groups
 
 
@@ -519,84 +536,53 @@ def number_of_groups_vi(no_x_names: int) -> tuple[int, int]:
     return groups, merged_groups
 
 
-def vim_print(mse_ref: np.floating,
-              mse_values: NDArray[Any],
-              x_name: list[str], *,
-              ind_list: list[int] | int = 0,
-              with_output: bool = True,
-              single: bool = True,
-              partner_k: list[int | None] | None = None
-              ) -> tuple[NDArray[Any]]:
-    """Print Variable importance measure and create sorted output.
+def vim_print(mse_ref: float | np.floating, mse_values: NDArray[Any], x_name: list[str], *,
+              ind_list: list[list[int]] | None = None, with_output: bool = True,
+              single: bool = True, partner_k: list[int | None] | None = None,
+              ) -> tuple[tuple[NDArray[np.float64], list[int] | list[list[int]]], str]:
+    """Return OOB loss increases and their indices in ascending order for grouping.
 
-    Parameters
-    ----------
-    mse_ref : Numpy Float. Reference value of non-randomized x.
-    mse_values : Numpy array. MSE's for randomly permuted x.
-    x_name : List of strings. Variable names.
-    ind_list : List of INT, optional. Variable positions. Default is 0.
-    with_output : Boolean, optional. Default is True.
-    single : Boolean, optional. The default is True.
-    partner_k : List of None and Int or None. Index of variables that were
-                jointly randomized. Default is None.
-
-    Returns
-    -------
-    vim: Tuple of Numpy array and list of lists. MSE sorted and sort index.
-
+    The report lists the most important variable or group first. A positive change means that
+    permuting its covariates worsened the forest objective. Report percentages of the absolute
+    reference loss unless that reference is negligible on the scale of the losses in the table.
     """
-    if partner_k is not None:
-        for idx, val in enumerate(partner_k):
-            if val is not None:
-                if (idx > (val-1)) and (idx > 0):
-                    mse_values[idx-1] = mse_values[val-1]
-    mse = mse_values / np.array(mse_ref) * 100
-    var_indices = np.argsort(mse)
-    var_indices = np.flip(var_indices)
-    vim_sorted = mse[var_indices]
+    losses = np.asarray(mse_values, dtype=np.float64)
+    loss_change = losses - mse_ref
+    # Ordering by permuted loss gives the order of the increases, even if subtraction rounds
+    # two distinct losses to the same change at the precision of a large reference.
+    order = np.argsort(losses, kind='stable')
     if single:
-        x_names_sorted = np.array(x_name, copy=True)
-        x_names_sorted = x_names_sorted[var_indices]
-        ind_sorted = list(var_indices)
+        indices = order.tolist()
     else:
-        var_indices = list(var_indices)
-        ind_sorted = []
-        x_names_sorted = []
-        for i in var_indices:
-            ind_i = ind_list[i]
-            ind_sorted.append(ind_i)
-            x_name_i = [x_name[j] for j in ind_i]
-            x_names_sorted.append(x_name_i)
-    txt = ''
-    if with_output:
-        txt += '\n' * 2 + '-' * 100 + f'\nOut of bag MSE: {mse_ref:8.3f}'
-        txt += '\n' + '- ' * 50
-        txt += '\nVariable importance statistics in %-lost of base value'
-        for idx, vim in enumerate(vim_sorted):
-            if single:
-                txt += f'\n{x_names_sorted[idx]:<50}: {vim-100:>7.4f}%'
-            else:
-                var_str = ' '.join(x_names_sorted[idx])
-                txt += f'\n{var_str:<80s}: {vim-100:>7.4f}%'
-        txt += '\n' + '- ' * 50
-        txt += ('\nComputed as share of OOB MSE of estimated forest relative to OOB MSE of'
-                '\nvariable (or group of variables) with randomized covariate values in %.'
-                )
-    ind_sorted.reverse()
-    vim_sorted = np.flip(vim_sorted)
-    vim = (vim_sorted, ind_sorted)
-    if with_output:
-        first_time = True
-        if partner_k is not None:
-            for idx, val in enumerate(partner_k):
-                if val is not None:
-                    if first_time:
-                        txt += ('\nThe following variables are jointly'
-                                ' analysed: ')
-                        first_time = False
-                    if idx < val:
-                        txt += x_name[idx-1] + ' ' + x_name[val-1] + ' / '
-        txt += '\n' + '-' * 100
+        if ind_list is None:
+            raise ValueError('Group indices are required for grouped variable importance.')
+        indices = [ind_list[idx] for idx in order]
+    vim = (loss_change[order], indices)
+    if not with_output:
+        return vim, ''
+
+    scale = np.max(np.abs(losses), initial=abs(mse_ref))
+    relative = abs(mse_ref) > np.sqrt(np.finfo(np.float64).eps) * scale
+    txt = '\n' * 2 + '-' * 100 + f'\nUnpermuted OOB objective: {mse_ref:.6g}\n' + '- ' * 50
+    if relative:
+        txt += '\nIncrease in OOB objective (% of absolute unpermuted objective)'
+        displayed = 100 * (loss_change / abs(mse_ref))
+    else:
+        txt += ('\nIncrease in OOB objective (loss units). The unpermuted objective is zero'
+                ' or negligible relative to the losses in this table.')
+        displayed = loss_change
+    width = 50 if single else 80
+    for idx in order[::-1]:
+        label = x_name[idx] if single else ' '.join(x_name[j] for j in ind_list[idx])
+        value = f'{displayed[idx]:.4f}%' if relative else f'{displayed[idx]:.6g}'
+        txt += f'\n{label:<{width}}: {value:>8}'
+    txt += '\n' + '- ' * 50 + '\nPositive values indicate a higher loss after permutation.'
+    if partner_k is not None:
+        pairs = [f'{x_name[idx - 1]} {x_name[val - 1]}'
+                 for idx, val in enumerate(partner_k) if val is not None and idx < val]
+        if pairs:
+            txt += '\nThe following variables are jointly analysed: ' + ' / '.join(pairs)
+    txt += '\n' + '-' * 100
     return vim, txt
 
 
@@ -617,12 +603,14 @@ def _ray_get_oob_mcf_impl(data_np: NDArray[Any], *,
                           cuda=False,
                           cython=True,
                           zero_tol: float = 1e-10,
+                          dose_grid: tuple[int, NDArray[Any]] | None = None,
                           ) -> Any:
     """Make function usable for Ray."""
     return get_oob_mcf(data_np,
                        y_i=y_i, y_nn_i=y_nn_i, x_i=x_i, d_i=d_i, w_i=w_i, gen_cfg=gen_cfg,
                        int_cfg=int_cfg, cf_cfg=cf_cfg, k=k, single=single,
                        group_ind_list=group_ind_list, forest=forest, no_mp=no_mp,
+                       dose_grid=dose_grid,
                        partner_k=partner_k, cuda=cuda, cython=cython, zero_tol=zero_tol,
                        )
 
@@ -646,6 +634,7 @@ def get_oob_mcf(data_np: NDArray[Any], *,
                 cuda: bool = False,
                 cython: bool = True,
                 zero_tol: float = 1e-10,
+                dose_grid: tuple[int, NDArray[Any]] | None = None,
                 ) -> tuple[float | np.floating, int]:
     """Get the OOB value of a forest.
 
@@ -693,6 +682,7 @@ def get_oob_mcf(data_np: NDArray[Any], *,
                                      y_i=y_i, y_nn_i=y_nn_i, x_i=x_i, d_i=d_i, w_i=w_i,
                                      gen_cfg=gen_cfg, cf_cfg=cf_cfg, k=k, single=single,
                                      group_ind_list=group_ind_list, tree_dict=forest[idx],
+                                     dose_grid=dose_grid,
                                      partner_k=partner_k, cuda=cuda, cython=cython,
                                      zero_tol=int_cfg.zero_tol
                                      )
@@ -722,6 +712,7 @@ def get_oob_mcf(data_np: NDArray[Any], *,
                                                  gen_cfg=gen_cfg, cf_cfg=cf_cfg, k=k, single=single,
                                                  group_ind_list=group_ind_list,
                                                  tree_dics=forest_temp, index_list=b_ind,
+                                                 dose_grid=dose_grid,
                                                  partner_k=partner_k, cuda=cuda, cython=cython,
                                                  zero_tol=zero_tol
                                                  )
@@ -734,7 +725,7 @@ def get_oob_mcf(data_np: NDArray[Any], *,
                                          gen_cfg=gen_cfg, cf_cfg=cf_cfg,
                                          k=k, single=single,
                                          group_ind_list=group_ind_list,
-                                         tree_dict=forest[idx],
+                                         tree_dict=forest[idx], dose_grid=dose_grid,
                                          partner_k=partner_k,
                                          cuda=cuda, cython=cython,
                                          zero_tol=zero_tol,
@@ -761,6 +752,7 @@ def get_oob_mcf_chuncks(data: NDArray[Any], *,
                         cuda: bool = False,
                         cython: bool = True,
                         zero_tol: float = 1e-10,
+                        dose_grid: tuple[int, NDArray[Any]] | None = None,
                         ) -> float | np.floating:
     """Compute OOB value in chuncks."""
     oob_value = 0
@@ -770,6 +762,7 @@ def get_oob_mcf_chuncks(data: NDArray[Any], *,
                                    y_i=y_i, y_nn_i=y_nn_i, x_i=x_i, d_i=d_i, w_i=w_i,
                                    gen_cfg=gen_cfg, cf_cfg=cf_cfg, k=k, single=single,
                                    group_ind_list=group_ind_list, tree_dict=tree_dics[idx],
+                                   dose_grid=dose_grid,
                                    partner_k=partner_k, cuda=cuda, cython=cython, zero_tol=zero_tol,
                                    )
     return oob_value
@@ -790,64 +783,121 @@ def get_oob_mcf_b(data: NDArray[Any], *,
                   cuda: bool = False,
                   cython: bool = True,
                   zero_tol: float = 1e-10,
+                  dose_grid: tuple[int, NDArray[Any]] | None = None,
                   ) -> float | np.floating:
     """Generate OOB contribution for single bootstrap."""
     x_dat, y_dat = data[:, x_i].copy(), data[:, y_i]
     y_nn = data[:, y_nn_i]
-    d_dat = np.int32(np.round(data[:, d_i]))
+    d_dat = data[:, d_i]
     w_dat = data[:, [w_i]] if gen_cfg.weighted else None
     obs = len(y_dat)
     rng = np.random.default_rng(seed=55436356)
     if not (single and (k == 0)):
-        if single:
-            rng.shuffle(x_dat[:, k-1])
-            if partner_k is not None:   # Randomises variable related to k-1
-                rng.shuffle(x_dat[:, partner_k-1])
+        if single and partner_k is None:
+            rng.shuffle(x_dat[:, k - 1])
         else:
-            rand_ind = np.arange(obs)
-            rng.shuffle(rand_ind)
-            for i in group_ind_list[k]:
-                x_dat[:, i] = x_dat[rand_ind, i]
+            columns = (k - 1, partner_k - 1) if single else group_ind_list[k]
+            order = rng.permutation(obs)
+            for col in columns:
+                x_dat[:, col] = x_dat[order, col]
     obs_in_leaf = np.empty((obs, 2), dtype=np.uint32)
-    for idx in range(obs):
-        leaf_no = mcf_fo_add.get_terminal_leaf_no(tree_dict, x_dat[idx, :])
-        obs_in_leaf[idx, 0], obs_in_leaf[idx, 1] = idx, leaf_no
+    obs_in_leaf[:, 0] = np.arange(obs)
+    continuous = gen_cfg.d_type == 'continuous'
+    if continuous:
+        obs_in_leaf[:, 1] = continuous_oob_leaves(tree_dict, x_dat, d_dat, zero_tol)
+        no_of_treat, treat_values = 2, [0, 1]
+    else:
+        d_dat = np.int32(np.round(d_dat))
+        no_of_treat, treat_values = gen_cfg.no_of_treat, gen_cfg.d_values
+        for idx in range(obs):
+            obs_in_leaf[idx, 1] = mcf_fo_add.get_terminal_leaf_no(tree_dict, x_dat[idx])
+    matched_doses = None if dose_grid is None else (data[:, dose_grid[0]], dose_grid[1])
     oob_tree = oob_in_tree(obs_in_leaf, y_dat, y_nn, d_dat, w_dat,
-                           mtot=cf_cfg.mtot, no_of_treat=gen_cfg.no_of_treat,
-                           treat_values=gen_cfg.d_values, w_yes=gen_cfg.weighted,
-                           cont=gen_cfg.d_type == 'continuous', cuda=cuda, cython=cython,
+                           mtot=cf_cfg.mtot, no_of_treat=no_of_treat, treat_values=treat_values,
+                           w_yes=gen_cfg.weighted, cont=continuous, matched_doses=matched_doses,
+                           cuda=cuda, cython=cython,
                            compare_only_to_zero=cf_cfg.compare_only_to_zero,
                            mce_type=cf_cfg.mce_type, zero_tol=zero_tol,
                            )
     return oob_tree
 
 
-def determine_partner_k(x_name: list[str]):
-    """Find variable that is descretized equivalent to other variable.
+def continuous_oob_leaves(tree: dict, x_dat: NDArray[Any], dose: NDArray[Any],
+                          zero_tol: float,
+                          ) -> NDArray[np.intp]:
+    """Route positive doses by value and preserve each control's observed dose-split decisions."""
+    nodes = tree['leaf_info_int']
+    # The selected training split expands its cutoff by one float64 step, also in big-data mode.
+    cutoffs = np.nextafter(tree['leaf_info_float'][:, 1].astype(np.float64), np.inf)
+    oob = tree['oob_indices']
+    # Number the original OOB rows from left to right in the tree. Each subtree then covers
+    # one interval. The stored terminal memberships use the original construction-sample IDs.
+    starts = np.zeros(len(nodes), dtype=np.intp)
+    original = np.empty(len(oob), dtype=np.intp)
+    for node, info in enumerate(nodes):
+        if info[7] == 1:
+            rows = np.searchsorted(oob, tree['oob_data_list'][node])
+            original[rows] = starts[node]
+        else:
+            left, right = info[2:4]
+            starts[left] = starts[node]
+            starts[right] = starts[node] + nodes[left, 9]
 
-    Parameters
-    ----------
-    x_name : List of str. Variable names to check.
+    assigned = np.empty(len(oob), dtype=np.intp)
+    level = [(0, np.arange(len(oob)))]
+    depth = 0
+    while level:
+        following = []
+        coins = None
+        for node, rows in level:
+            info = nodes[node]
+            if info[7] == 1:
+                assigned[rows] = node
+                continue
+            left, right, feature = info[2:5]
+            if feature == x_dat.shape[1]:
+                control = dose[rows] <= zero_tol
+                goes_left = dose[rows] <= cutoffs[node]
+                position = original[rows]
+                seen = (starts[node] <= position) & (position < starts[node] + info[9])
+                goes_left[control & seen] = position[control & seen] < starts[right]
+                new = control & ~seen
+                if np.any(new):
+                    # A permutation can send a control to a new dose node. Use a fair draw
+                    # per OOB row and depth, identical across all variable permutations.
+                    if coins is None:
+                        rng = np.random.default_rng((58329, depth))
+                        coins = rng.random(len(oob)) < 0.5
+                    goes_left[new] = coins[rows[new]]
+            elif info[5] == 0:
+                goes_left = x_dat[rows, feature] <= cutoffs[node]
+            else:
+                product = tree['cats_prime'][node]
+                membership = (mcf_fo_add.prime_in_leaf(product, int(v))
+                              for v in x_dat[rows, feature])
+                goes_left = np.fromiter(membership, dtype=bool, count=len(rows))
+            if np.any(goes_left):
+                following.append((left, rows[goes_left]))
+            if not np.all(goes_left):
+                following.append((right, rows[~goes_left]))
+        depth += 1
+        level = following
+    return assigned
 
-    Returns
-    -------
-    partner_k : List of int. Contains either index (+1) of partner or None.
 
-    """
-    no_of_vars = len(x_name)
-    partner_k = [None for _ in range((no_of_vars + 1))]
-    x_partner_name = [None for _ in range(no_of_vars + 1)]
-    for idx, val in enumerate(x_name):  # check if it ends with catv & remove
-        if len(val) > 4:
-            if val.endswith('catv'):
-                x_partner_name[idx+1] = val[:-4]
-    for idx, val in enumerate(x_name):
-        for jdx, jval in enumerate(x_partner_name):
-            if (val == jval) and (partner_k[idx+1] is None):
-                partner_k[idx+1] = jdx
-                partner_k[jdx] = idx + 1
-                break
-    return partner_k
+def determine_partner_k(x_name: list[str], data_train_dict: dict[str, Any]) -> list[int | None]:
+    """Locate both trained representations; index zero is reserved for unpermuted OOB loss."""
+    positions = {name: idx for idx, name in enumerate(x_name, start=1)}
+    partners = [None] * (len(x_name) + 1)
+    recoded = data_train_dict['q_inv_cr_dict']
+    for source, binned in data_train_dict['z_new_name_dict'].items():
+        # Forest preprocessing can discretise either column again under a new name.
+        raw_index = positions.get(source + 'cr' if source in recoded else source)
+        bin_index = positions.get(binned + 'cr' if binned in recoded else binned)
+        if raw_index is not None and bin_index is not None:
+            partners[raw_index] = bin_index
+            partners[bin_index] = raw_index
+    return partners
 
 
 def print_variable_importance(clas_obj: BaseEstimator,

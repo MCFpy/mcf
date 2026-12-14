@@ -13,7 +13,7 @@ Michael Lechner & SEW Causal Machine Learning Team
 Swiss Institute for Empirical Economics Research
 University of St. Gallen, Switzerland
 
-Version: 0.11.0
+Version: 0.12.0
 
 This is an example showing how to use the adjustments for policy score
 uncertainty in the mcf optimal policy module.
@@ -84,7 +84,7 @@ GEN_OUTPATH = Path.cwd() / 'example/outputOPT'  # Directory for output.
 WEIGHTPLOT_PATH = Path.cwd() / 'out'
 #   Directory for plots comparing different estimation-risk adjustment values.
 
-GEN_OUTFILETEXT = 'OptPolicy_0_11_0_EstimationRisk'  # File for text output
+GEN_OUTFILETEXT = 'OptPolicy_0_12_0_EstimationRisk'  # File for text output
 #   Default is 'txtFileWithOutput'.
 #   The programme adds the .txt extension.
 

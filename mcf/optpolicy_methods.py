@@ -8,10 +8,12 @@ Created on Thu Aug  3 15:23:17 2023
 from __future__ import annotations
 from copy import copy, deepcopy
 from pathlib import Path
+from textwrap import fill
 from time import time
 from typing import TYPE_CHECKING
 
 import numpy as np
+from numpy.typing import NDArray
 import pandas as pd
 
 from mcf import mcf_general as mcf_gp
@@ -117,6 +119,22 @@ def solvefair_method(optp_: 'OptimalPolicy',
                                   )
 
     fair_cfg = optp_.fair_cfg
+    # Establish the common estimation sample before replacing a previously fitted policy.
+    var_cfg = fair_cfg.var_cfg_original or optp_.var_cfg
+    data_new_df = data_df.copy(deep=False)
+    data_new_df.columns = data_new_df.columns.str.casefold()
+    data_new_df.index = pd.RangeIndex(len(data_new_df))
+    required = [*var_cfg.polscore_name, *var_cfg.protected_ord_name, *var_cfg.protected_unord_name,
+                *var_cfg.material_ord_name, *var_cfg.material_unord_name]
+    method = optp_.gen_cfg.method
+    if method != 'best_policy_score' or fair_cfg.adjust_target != 'scores':
+        required.extend([*var_cfg.x_ord_name, *var_cfg.x_unord_name])
+    if method in ('best_policy_score', 'bps_classifier') and var_cfg.bb_restrict_name:
+        required.extend(name for name in var_cfg.bb_restrict_name if name in data_new_df.columns)
+    data_new_df = op_data.fair_complete_cases(data_new_df, required, optp_.gen_cfg)
+    source_positions = data_new_df.index
+    data_new_df.index = pd.RangeIndex(len(data_new_df))
+
     if fair_cfg.var_cfg_original is None:
         fair_cfg.var_cfg_original = deepcopy(optp_.var_cfg)
     else:
@@ -141,7 +159,7 @@ def solvefair_method(optp_: 'OptimalPolicy',
                                   title='Training Fairness', stage='Fairness'
                                   )
     # Check if data are available, recode features
-    data_new_df = op_data.prepare_data_fair(optp_, data_df)
+    data_new_df = op_data.prepare_data_fair(optp_, data_new_df)
     if fair_cfg.adjust_target == 'scores_xvariables':
         shared_names = set(optp_.var_cfg.polscore_name).intersection(
             [*optp_.var_cfg.x_ord_name, *optp_.var_cfg.x_unord_name])
@@ -208,6 +226,11 @@ def solvefair_method(optp_: 'OptimalPolicy',
 
     allocation_df = solve_dict['allocation_df']
     result_dic = solve_dict['result_dic']
+    if 'retained_positions' in result_dic and len(source_positions) < len(data_df):
+        retained = result_dic['retained_positions']
+        result_dic['retained_positions'] = source_positions.take(retained).to_numpy(dtype=np.int64)
+    # The inner solve saw transformed scores. Retain the public solvefair input as well.
+    optp_.report['training_fair_input_chcksm'] = op_data.dataframe_checksum(data_df)
     time3 = time()
 
     # Timing
@@ -271,9 +294,8 @@ def solve_method(optp_: 'OptimalPolicy',
     """
     time_start = time()
 
-    optp_.report['training'] = True
-    optp_.report['training_tree_figure'] = None
-    optp_.report['training_data_chcksm'] = op_data.dataframe_checksum(data_df)
+    training_checksum = op_data.dataframe_checksum(data_df)
+    tree_figure = None
     data_df = data_df.reset_index(drop=True).rename(columns=str.casefold)
 
     op_init.init_gen_solve(optp_, data_df)
@@ -286,6 +308,10 @@ def solve_method(optp_: 'OptimalPolicy',
 
     # Data preparation
     data_new_df, bb_rest_variable = op_data.prepare_data_bb_pt(optp_, data_df)
+
+    if method == 'best_policy_score':
+        # Cleaning preserves the input positions from the RangeIndex set above.
+        result_dic['retained_positions'] = data_new_df.index.to_numpy(dtype=np.int64)
 
     # Feature selection
     if optp_.fs_cfg.yes and method in ('policy_tree', 'policy tree old', 'bps_classifier',):
@@ -322,7 +348,6 @@ def solve_method(optp_: 'OptimalPolicy',
         (allocation_df, allocation_txt, result_dic['tree_info_dic']
          ) = policy_tree_allocation(optp_, data_new_df)
         tree_figure = save_policy_tree_figure(optp_, data_new_df, data_title=data_title)
-        optp_.report['training_tree_figure'] = tree_figure
 
     # Timing
     time_name = [f'Time for {method:20} training:    ',]
@@ -335,9 +360,11 @@ def solve_method(optp_: 'OptimalPolicy',
     key = f'{method} training ' + data_title
     optp_.time_strings[key] = time_str
 
-    if not ((method == 'best_policy_score')
-            and (data_title == 'Prediction data')):
-        optp_.report['training_alloc_chcksm'] = op_data.dataframe_checksum(allocation_df)
+    optp_.report['training'] = True
+    optp_.report['training_tree_figure'] = tree_figure
+    optp_.report['training_data_chcksm'] = training_checksum
+    optp_.report['training_alloc_chcksm'] = op_data.dataframe_checksum(allocation_df)
+    optp_.report.pop('training_fair_input_chcksm', None)
     if allocation_txt is None:
         optp_.report['training_leaf_information'] = None
     else:
@@ -352,7 +379,7 @@ def allocate_method(optp_: 'OptimalPolicy',
                     data_df: pd.DataFrame,
                     data_title: str = '',
                     fair_adjust_decision_vars: bool = False,
-                    ) -> tuple[pd.DataFrame, Path | None]:
+                    ) -> tuple[pd.DataFrame, Path | None, NDArray[np.int64] | None]:
     """
     Allocate observations to treatment state.
 
@@ -378,6 +405,8 @@ def allocate_method(optp_: 'OptimalPolicy',
 
     outpath : Path or None
         Location of directory in which output is saved.
+    retained_positions : Numpy array or None
+        Zero-based input positions of the best-policy-score allocations, in output order.
 
     """
     if not isinstance(fair_adjust_decision_vars, bool):
@@ -385,8 +414,23 @@ def allocate_method(optp_: 'OptimalPolicy',
 
     time_start = time()
     method = optp_.gen_cfg.method
-    optp_.report['allocation'] = True
-    data_train = op_data.dataframe_checksum(data_df) == optp_.report['training_data_chcksm']
+    fitted = optp_.report['training']
+    if fitted:
+        checksum = op_data.dataframe_checksum(data_df)
+        data_train = checksum in (optp_.report['training_data_chcksm'],
+                                  optp_.report.get('training_fair_input_chcksm'))
+        source = f'Training data {"is" if data_train else "is NOT"} used.'
+    else:
+        source = 'No training data have been recorded.'
+
+    original = optp_
+    if method == 'best_policy_score':
+        # Cleaning updates variable names and restrictions depend on the prediction batch size.
+        optp_ = copy(original)
+        optp_.gen_cfg = copy(original.gen_cfg)
+        optp_.var_cfg = copy(original.var_cfg)
+        optp_.other_cfg = copy(original.other_cfg)
+        optp_.fair_cfg = copy(original.fair_cfg)
     data_df = data_df.reset_index(drop=True).rename(columns=str.casefold)
 
     match method:
@@ -395,9 +439,30 @@ def allocate_method(optp_: 'OptimalPolicy',
         case 'bps_classifier':    method_str = 'Classifier for Best Policy Score Allocation'
         case _:                   method_str = ''
 
-    optp_.report['txt'] = (f'\nAllocation of unit to treatments using {method_str}.'
-                           f'\nTraining data {"is" if data_train else "is NOT"} used.'
-                           )
+    report_txt = f'\nAllocation of units to treatments using {method_str}.\n{source}'
+    if (optp_.estriskcfg.estrisk_used and method == 'best_policy_score'
+            and not all(name in data_df.columns
+                        for name in optp_.var_cfg.polscore_name)):
+        data_df, txt = adjust_scores_for_estimation_risk_prediction(optp_, data_df)
+        report_txt += txt
+
+    if optp_.fair_cfg.solvefair_used:
+        data_df, optp_.fair_cfg, txt = op_fair.fair_adjust_data_for_pred(
+            optp_.fair_cfg,
+            optp_.gen_cfg,
+            optp_.var_cfg,
+            data_df,
+            fair_adjust_decision_vars,
+            )
+        report_txt += txt
+
+    retained_positions = None
+    if method == 'best_policy_score':
+        op_init.init_gen_solve(optp_, data_df)
+        data_df, bb_rest_variable = op_data.prepare_data_bb_pt(optp_, data_df)
+        retained_positions = data_df.index.to_numpy(dtype=np.int64)
+        op_init.init_other_solve(optp_, len(data_df))
+
     if optp_.gen_cfg.with_output:
         if optp_.fair_cfg.solvefair_used:
             stage, title = 'Fairness', 'Allocation - Fairness'
@@ -408,27 +473,16 @@ def allocate_method(optp_: 'OptimalPolicy',
         print_dic_values_all_optp(optp_,
                                   summary_top=True, summary_dic=False, title=title, stage=stage
                                   )
-    if (optp_.estriskcfg.estrisk_used and method == 'best_policy_score'
-            and not all(name in data_df.columns
-                        for name in optp_.var_cfg.polscore_name)):
-        data_df, txt = adjust_scores_for_estimation_risk_prediction(optp_, data_df)
-        optp_.report['txt'] += txt
-
-    if optp_.fair_cfg.solvefair_used:
-        data_df, optp_.fair_cfg, txt = op_fair.fair_adjust_data_for_pred(
-            optp_.fair_cfg,
-            optp_.gen_cfg,
-            optp_.var_cfg,
-            data_df,
-            fair_adjust_decision_vars,
-            )
-        optp_.report['txt'] += txt
 
     allocation_df = allocation_txt = None
     match method:
         case 'best_policy_score':
-            solve_dict, _ = optp_.solve(data_df, data_title='Prediction data')
-            allocation_df = solve_dict['allocation_df']
+            allocation_df = black_box_allocation(optp_, data_df, bb_rest_variable, seed=234356)
+            if not fitted:
+                # Standalone allocate() also prepares the treatment configuration for evaluate().
+                original.gen_cfg = optp_.gen_cfg
+                original.var_cfg = optp_.var_cfg
+                original.other_cfg = optp_.other_cfg
         case 'policy_tree' | 'policy tree old':
             allocation_df, allocation_txt = policy_tree_prediction_only(optp_, data_df)
         case 'bps_classifier':
@@ -444,13 +498,15 @@ def allocate_method(optp_: 'OptimalPolicy',
         time_str = ''
     key = f'{method} allocation ' + data_title
     optp_.time_strings[key] = time_str
-    optp_.report['alloc_list'].append(optp_.report['txt'])
+    optp_.report['allocation'] = True
+    optp_.report['txt'] = report_txt
+    optp_.report['alloc_list'].append(report_txt)
     if allocation_txt is None:
         optp_.report['leaf_information_allocate'] = None
     else:
         optp_.report['leaf_information_allocate'] = data_title + '\n' + allocation_txt
 
-    return allocation_df, optp_.gen_cfg.outpath
+    return allocation_df, optp_.gen_cfg.outpath, retained_positions
 
 
 def evaluate_method(optp_: 'OptimalPolicy',
@@ -459,7 +515,9 @@ def evaluate_method(optp_: 'OptimalPolicy',
                     data_title: str = '',
                     seed: int = 12434,
                     optp_version: 'OptimalPolicyVersions' | None = None,
-                    ) -> tuple[dict, Path]:
+                    welfare_vi_groups: op_eval.WelfareImportanceGroups | None = None,
+                    welfare_vi_repetitions: int = 0,
+                    ) -> tuple[dict, Path | None, op_eval.PolicyTreeWelfareImportance | None]:
     """
     Evaluate allocation with potential outcome data.
 
@@ -474,6 +532,10 @@ def evaluate_method(optp_: 'OptimalPolicy',
         This string is used as title in outputs. The default is ''.
     seed : Integer, optional
         Seed for random number generators. The default is 12434.
+    welfare_vi_groups : Mapping or None
+        Named sets of decision variables to permute jointly.
+    welfare_vi_repetitions : Integer, optional
+        Number of shuffles per group for a fitted policy tree. Zero disables the diagnostic.
 
     Returns
     -------
@@ -482,12 +544,19 @@ def evaluate_method(optp_: 'OptimalPolicy',
 
     outpath : Path
         Location of directory in which output is saved.
+    welfare_importance : PolicyTreeWelfareImportance or None
+        Welfare-based permutation results, when requested for a fitted policy tree.
 
     """
     time_start = time()
 
-    optp_.report['evaluation'] = True
-    alloc_train = op_data.dataframe_checksum(allocation_df) == optp_.report['training_alloc_chcksm']
+    if optp_.report['training']:
+        checksum = op_data.dataframe_checksum(allocation_df)
+        matches = checksum == optp_.report['training_alloc_chcksm']
+        match_str = 'matches' if matches else 'differs from'
+        comparison = f'The allocation table {match_str} the stored training allocation table'
+    else:
+        comparison = 'No training allocation table has been recorded'
     allocation_df = allocation_df.copy(deep=False)
 
     if optp_.gen_cfg.with_output:
@@ -497,8 +566,7 @@ def evaluate_method(optp_: 'OptimalPolicy',
             stage, title = 'Evaluation', 'Evaluation'
         if optp_.estriskcfg.estrisk_used:
             title += ' Estimation risk adjustment'
-        match_str = 'matches' if alloc_train else 'differs from'
-        title += f' (allocation table {match_str} stored training allocation table)'
+        title += f' ({comparison})'
         print_dic_values_all_optp(optp_,
                                   summary_top=True, summary_dic=False, title=title, stage=stage,
                                   )
@@ -523,6 +591,7 @@ def evaluate_method(optp_: 'OptimalPolicy',
     else:
         polscore_name_eval = None
 
+    welfare_importance = None
     if len(allocation_df) != len(data_df):
         raise ValueError('allocation_df and data_df must contain the same number of observations.')
     reference_names = {'random'}
@@ -535,6 +604,11 @@ def evaluate_method(optp_: 'OptimalPolicy',
         raise ValueError('Allocation column names conflict with automatic reference allocations: '
                          f'{", ".join(sorted(conflicting_names))}'
                          )
+    if (gen_cfg.with_output and gen_cfg.variable_importance and welfare_vi_repetitions > 0
+            and gen_cfg.method in ('policy_tree', 'policy tree old')):
+        welfare_importance = op_eval.policy_tree_welfare_importance(
+            optp_, data_df, score_names=polscore_name_eval, groups=welfare_vi_groups,
+            repetitions=welfare_vi_repetitions, seed=seed, data_title=data_title)
     op_init.init_rnd_shares(optp_, data_df, d_ok)
 
     if d_ok:
@@ -556,11 +630,17 @@ def evaluate_method(optp_: 'OptimalPolicy',
                                        desc_var=desc_var,
                                        data_title=data_title,
                                        )
-    if optp_.gen_cfg.with_output and optp_.gen_cfg.variable_importance:
-        op_eval.variable_importance(optp_,
-                                    data_df, allocation_df,
-                                    seed=seed, data_title=data_title
-                                    )
+    if gen_cfg.with_output and gen_cfg.variable_importance:
+        op_eval.variable_importance(optp_, data_df, allocation_df,
+                                    seed=seed, data_title=data_title)
+    if welfare_importance is not None:
+        description = '\n'.join(fill(line, width=98)
+                                for line in welfare_importance.description.splitlines())
+        txt = f'\n{welfare_importance.title}\n' + '-' * 72 + f'\n{description}'
+        table = welfare_importance.display_table()
+        if table is not None:
+            txt += '\n\n' + table.reset_index().to_string(index=False)
+        mcf_ps.print_mcf(gen_cfg, txt + '\n', summary=True)
     time_name = [f'Time for Evaluation with {data_title} data:     ',]
     time_difference = [time() - time_start]
     if optp_.gen_cfg.with_output:
@@ -573,11 +653,11 @@ def evaluate_method(optp_: 'OptimalPolicy',
     key = 'evaluate_' + data_title
     optp_.time_strings[key] = time_str
 
-    train_str = 'matches' if alloc_train else 'differs from'
-    rep_txt = (f'The allocation table {train_str} the stored training allocation table '
-               f'({data_title}). This comparison does not establish whether the evaluation '
-               'observations were used for training. bb stands for black box. '
-               )
+    rep_txt = f'{comparison} ({data_title}). '
+    if optp_.report['training']:
+        rep_txt += ('This comparison does not establish whether the evaluation observations '
+                    'were used for training. ')
+    rep_txt += 'bb stands for black box. '
     if polscore_name_eval is not None:
         rep_txt += ('Welfare values are calculated from these evaluation score columns: '
                     f'{", ".join(polscore_name_eval)}. '
@@ -590,9 +670,10 @@ def evaluate_method(optp_: 'OptimalPolicy',
     else:
         rep_txt += 'No policy scores are available, so welfare values are not reported. '
 
-    optp_.report['evalu_list'].append((rep_txt, results_dic))
+    optp_.report['evalu_list'].append((rep_txt, results_dic, welfare_importance))
+    optp_.report['evaluation'] = True
 
-    return results_dic, optp_.gen_cfg.outpath
+    return results_dic, optp_.gen_cfg.outpath, welfare_importance
 
 
 def evaluate_multiple_self(optp_: 'OptimalPolicy', allocations_dic: dict, data_df: pd.DataFrame

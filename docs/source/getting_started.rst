@@ -6,10 +6,67 @@ Getting started
 This guide shows how to estimate heterogeneous treatment effects, learn a policy
 tree from those estimates, and inspect the results.
 
+.. _platforms:
+
+Installation and platform compatibility
+---------------------------------------
+
+Python and parallel processing
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+MCF 0.12.0 supports CPython 3.12 through 3.15. We recommend Python 3.14. On a supported
+platform, install the release with ``python -m pip install "mcf==0.12.0"``. For Intel Macs, use
+the conda-forge instructions below.
+
+On Python 3.14, a standard installation uses Joblib. On a compatible platform, ``python -m pip
+install "mcf[ray]==0.12.0"`` adds Ray 2.61.0. Set ``_int_mp_backend='ray'`` to select it
+explicitly. Use Joblib on 3.15 because Ray 2.61.0 has no CPython 3.15 wheel.
+
+On Python 3.12 and on non-Windows systems running Python 3.13, the standard installation includes Ray 2.59.0. On Windows with Python 3.13, use Joblib.
+
+Operating systems and release checks
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Linux x86-64. The CPU suite passed from source on CPython 3.12.16, 3.13.5, 3.14.10 and 3.15.2.
+Clean installations of the release wheel on 3.14.10 and 3.15.2 each passed 103 tests and 108
+subtests. Two tests requiring real CUDA hardware were skipped in each run. Two-worker Joblib
+training and prediction ran on both wheel-tested versions. Ray 2.61.0 imported on 3.14.10 and
+MCF selected its backend. Multi-worker Ray execution remains unverified.
+
+Windows x64. The binary dependencies resolved for Python 3.14 and 3.15, including the optional
+3.14 Ray installation. Native Windows execution remains unverified.
+
+Apple Silicon. The binary dependencies resolved for an arm64 macOS 14 target on Python 3.14 and
+3.15, including optional Ray on 3.14. On a macOS 13 target, neither Python version could
+install the pinned PyTorch wheel, which requires macOS 14. Native Apple Silicon execution
+remains unverified.
+
+Intel Macs. The standard PyPI installation lacks Intel macOS wheels for the pinned Numba and
+PyTorch versions. With conda-forge, the complete CPU dependency set resolved for native x86-64
+macOS 14 and 15 on Python 3.14 and 3.15. These environments use Joblib. A native Intel Mac run
+is still pending.
+
+Intel Macs on macOS 14 or 15
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use a native Intel installation of conda and a new environment. The following commands install
+the release on Python 3.14. Conda supplies all pinned dependencies, including CPU PyTorch and
+Numba. Then pip installs the MCF wheel.
+
+.. code-block:: bash
+
+   conda create -n mcf-intel --override-channels -c conda-forge \
+     python=3.14 pip pytorch=2.14.1 numba=0.68.0 numpy=2.5.3 pandas=3.0.6 \
+     matplotlib=3.11.2 sympy=1.14.0 scikit-learn=1.9.1 scipy=1.18.1 \
+     fpdf2=2.8.9 seaborn=0.13.2 statsmodels=0.15.0 joblib=1.6.0 psutil=7.2.2
+   conda activate mcf-intel
+   python -m pip install "mcf==0.12.0"
+   python -m pip check
+
 Example data
 ------------
 
-The :py:func:`~example_data.example_data` function generates synthetic data and
+The :py:func:`~mcf.example_data.example_data` function generates synthetic data and
 returns variable names in ``name_dict``. The sample sizes, number of features,
 number of treatments and type of heterogeneity can be chosen through its arguments.
 
@@ -18,8 +75,7 @@ number of treatments and type of heterogeneity can be chosen through its argumen
     from pathlib import Path
 
     from mcf.example_data import example_data
-    from mcf.mcf_main import ModifiedCausalForest
-    from mcf.optpolicy_main import OptimalPolicy
+    from mcf import ModifiedCausalForest, OptimalPolicy
     from mcf.reporting import McfOptPolReport
 
     train_mcf_df, prediction_df, name_dict = example_data(
@@ -33,11 +89,22 @@ number of treatments and type of heterogeneity can be chosen through its argumen
 
 The forest, policy learning and final evaluation use separate samples.
 
+To let treatment rankings vary with the covariates, opt into crossing response curves. The default is ``False``.
+
+.. code-block:: python
+
+    from mcf.example_data import example_data
+
+    training_df, prediction_df, names = example_data(
+        no_treatments=3, treatment_specific_heterogeneity=True,
+        descr_stats=False, no_printing=True,
+    )
+
 Estimating heterogeneous treatment effects
 ------------------------------------------
 
 Specify the outcome, treatment and ordered or unordered features when creating a
-:py:class:`~mcf_main.ModifiedCausalForest`. Binary features belong in the ordered
+:py:class:`~mcf.mcf_main.ModifiedCausalForest`. Binary features belong in the ordered
 list. Use numeric, nonmissing input data; see :doc:`user_guide/data_cleaning`.
 
 .. code-block:: python
@@ -65,7 +132,7 @@ Frequently used parameters
 - ``var_y_tree_name`` selects the outcome used for constructing the forest.
 - ``var_id_name`` identifies individual observations.
 
-See :doc:`user_guide/estimation` and the :py:class:`API <mcf_main.ModifiedCausalForest>`
+See :doc:`user_guide/estimation` and the :py:class:`API <mcf.mcf_main.ModifiedCausalForest>`
 for the available settings.
 
 Accessing results
@@ -109,7 +176,7 @@ is disabled through the output settings. See ``_int_with_output`` and
 Post-estimation
 ---------------
 
-Use :py:meth:`~mcf_main.ModifiedCausalForest.analyse` for descriptive analysis
+Use :py:meth:`~mcf.mcf_main.ModifiedCausalForest.analyse` for descriptive analysis
 of estimated IATEs:
 
 .. code-block:: python
@@ -120,6 +187,8 @@ This requires the keyword argument ``post_est_stats``, enabled output, and an IA
 k-means clustering enabled it returns augmented results; otherwise it returns
 ``None`` while other enabled analyses still run. These diagnostics describe
 estimated heterogeneity; see :doc:`user_guide/post_estimation_diagnostics`.
+
+After filtering, preserve the prediction rows' unique identifiers in ``iate_data_df`` when attaching estimates to external data. Match IDs whenever two forests may retain different observations. The sequence of remaining pandas index labels does not identify the original positions. For best-score policy allocation and ``predict_different_allocations``, ``retained_positions`` selects rows of the respective input with ``iloc``.
 
 Learning an optimal policy rule
 -------------------------------
@@ -154,7 +223,8 @@ Apply the rule to the separate evaluation sample:
     test_results = mcf.predict(evaluate_pt_df)
     oos_df = test_results['iate_data_df'].copy()
     allocation = policy.allocate(oos_df)
-    evaluation = policy.evaluate(allocation['allocation_df'], oos_df)
+    rows = oos_df.iloc[allocation['retained_positions']] if 'retained_positions' in allocation else oos_df
+    evaluation = policy.evaluate(allocation['allocation_df'], rows)
 
 
 Accessing and customizing output location
@@ -172,6 +242,8 @@ figures. A PDF requires an explicit report call and has its own output directory
     )
     pdf_path = report.report()
     print(pdf_path)
+
+The evaluation compares estimated outcomes under alternative allocations. For standard errors of the differences between policies, see :doc:`user_guide/optimal-policy_example`.
 
 Without an explicit ``outputpath``, the PDF is saved in the ``output``
 subdirectory of the current working directory. The report summarizes

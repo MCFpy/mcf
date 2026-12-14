@@ -16,6 +16,7 @@ from pandas import DataFrame
 from psutil import virtual_memory
 
 from mcf.mcf_estimation import joint_d_values
+from mcf.mcf_versions import d_dictionary
 from mcf import mcf_general as mcf_gp
 from mcf import mcf_print_stats as mcf_ps
 from mcf import mcf_init_values_cfg as mcf_initvals
@@ -128,6 +129,41 @@ def gen_tv_update_train(mcf_: 'ModifiedCausalForest',
                          )
 
 
+def _recover_version_labels(mcf_: 'ModifiedCausalForest') -> None:
+    """Recover singleton labels discarded by older fitted forests, once per model."""
+    metadata = mcf_.gen_tv_cfg.d_dict
+    main_values = metadata['main_treat']
+    versions = dict(zip(main_values, metadata['sub_treat'], strict=True))
+    missing = {main for main, labels in versions.items() if not labels or labels == [0]}
+    for fold in getattr(mcf_, 'forest', None) or ():
+        if not missing:
+            break
+        for forest in fold or ():
+            if forest is None or forest.get('d_train_df') is None:
+                continue
+            frame = forest['d_train_df']
+            if not set(mcf_.var_cfg.d_name).issubset(frame.columns):
+                continue
+            observed = d_dictionary(frame, mcf_.var_cfg.d_name)
+            for main, labels in zip(observed['main_treat'], observed['sub_treat'], strict=True):
+                if main in missing:
+                    if len(labels) != 1:
+                        raise ValueError(f'Legacy version metadata for main treatment {main} '
+                                         'conflicts with the retained training observations. '
+                                         'Please retrain the forest.')
+                    versions[main] = labels
+                    missing.remove(main)
+            if not missing:
+                break
+    if missing:
+        raise ValueError('Cannot recover the original singleton version labels for main '
+                         f'treatments {sorted(missing)} from this fitted forest. Restore the '
+                         'forest with its training treatment columns or retrain it.')
+
+    metadata['sub_treat'] = [versions[main] for main in main_values]
+    metadata['observed_versions'] = True
+
+
 def gen_tv_update_pred(mcf_: 'ModifiedCausalForest') -> None:
     """Update treatment-version metadata and the tuning-outcome index."""
     gen_tv_cfg, var_cfg = mcf_.gen_tv_cfg, mcf_.var_cfg
@@ -140,6 +176,9 @@ def gen_tv_update_pred(mcf_: 'ModifiedCausalForest') -> None:
         gen_tv_cfg.y_tree_index = var_cfg.y_name.index(var_cfg.y_tree_name[0])
     except ValueError as exc:
         raise ValueError('The tree-building outcome must be contained in var_cfg.y_name.') from exc
+
+    if not gen_tv_cfg.d_dict.get('observed_versions', False):
+        _recover_version_labels(mcf_)
 
     d_all_values, no_of_treat_per_main = [], []
     main_vals = gen_tv_cfg.d_dict['main_treat']
@@ -433,15 +472,6 @@ def p_update_pred(mcf_: 'ModifiedCausalForest',
                              'prediction data, WHICH IS MISSING!'
                              )
     if p_cfg.choice_based_sampling is True:
-        if len(p_cfg.choice_based_probs) != gen_cfg.no_of_treat:
-            raise ValueError('Choice based sampling. Rows in choice '
-                             'probabilities do not correspond to number of treatments.'
-                             )
-        if any(v <= 0 for v in p_cfg.choice_based_probs):
-            raise ValueError('Choice based sampling active. Not possible to '
-                             'have zero or negative choice probability. '
-                             )
-        # Normalize
         p_cfg.choice_based_probs = mcf_initvals.p_cb_normalize(p_cfg.choice_based_probs,
                                                                gen_cfg.no_of_treat
                                                                )
@@ -456,17 +486,7 @@ def post_update_pred(mcf_: 'ModifiedCausalForest', data_df: DataFrame) -> None:
     """Resolve the automatic cluster grid while preserving explicit candidate counts."""
     groups = mcf_initvals.kmeans_groups_fct(mcf_.post_cfg.kmeans_no_of_groups)
     if groups is None:
-        n_pred = len(data_df)
-        if n_pred < 10_000:
-            middle = 5
-        elif n_pred > 100_000:
-            middle = 10
-        else:
-            middle = 5 + round(n_pred / 20_000)
-        if middle < 7:
-            groups = [middle - 2, middle - 1, middle, middle + 1, middle + 2]
-        else:
-            groups = [middle - 4, middle - 2, middle, middle + 2, middle + 4]
+        groups = mcf_initvals.automatic_kmeans_groups(len(data_df))
     mcf_.post_cfg.kmeans_no_of_groups = groups
 
 
@@ -542,12 +562,15 @@ def grid_val_fct(grid: float | int,
                  d_dat: NDArray[Any],
                  zero_tol: float = 1e-10,
                  ) -> NDArray[Any]:
-    """Help for initialisation."""
+    """Build the dose grid, keeping positive quantiles separate from the zero cell."""
     quantile = np.linspace(1/(grid)/2, 1-1/grid/2, num=grid)
     d_dat_min = d_dat.min()
     d_dat_r = d_dat - d_dat_min if d_dat_min != 0 else d_dat
-    gridvalues = np.around(
-        np.quantile(d_dat_r[d_dat_r > zero_tol], quantile), decimals=6)
+    positive_quantiles = np.quantile(d_dat_r[d_dat_r > zero_tol], quantile)
+    gridvalues = np.around(positive_quantiles, decimals=6)
+    # Keep the original precision when rounding would put a positive quantile in the zero cell.
+    near_zero = gridvalues <= zero_tol
+    gridvalues[near_zero] = positive_quantiles[near_zero]
     gridvalues = np.insert(gridvalues, 0, 0)
 
     return gridvalues

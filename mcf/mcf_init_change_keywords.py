@@ -5,13 +5,21 @@ Created on Mon Nov 24 13:53:14 2025.
 
  -*- coding: utf-8 -*-
 """
+from collections.abc import Iterator
+from contextlib import contextmanager
+from copy import copy
+from dataclasses import fields
 from numbers import Real
 from pathlib import Path
+from threading import Lock, RLock
 from typing import Any, TYPE_CHECKING
+from weakref import WeakKeyDictionary
 
 import numpy as np
 
 from mcf import mcf_init_values_cfg as mcf_initvals
+from mcf.mcf_init_predict import PBiasAdjustmentCfg, PCfg, PostCfg, resolve_shap_aliases
+from mcf.mcf_iv_donors import DonorLayout, iv_donor_layout
 from mcf.mcf_print_stats import print_dic
 from mcf.mcf_general_sys import define_outpath
 
@@ -19,11 +27,63 @@ if TYPE_CHECKING:
     from mcf.mcf_main import ModifiedCausalForest
 
 
+# Locks belong to live estimators in this process, outside their pickle/deepcopy state.
+_prediction_locks = WeakKeyDictionary()
+_prediction_locks_guard = Lock()
+
+
+def prediction_copy(fitted: 'ModifiedCausalForest', *, delete_forest: bool,
+                    ) -> 'ModifiedCausalForest':
+    """Give a prediction private settings and writable bookkeeping, sharing fitted payloads."""
+    working = copy(fitted)
+    for name, cfg in vars(fitted).items():
+        if name.endswith('_cfg'):
+            setattr(working, name, copy(cfg))
+
+    # Data preparation can extend or rename the variable lists. Treatment recodings are read-only.
+    for field in fields(working.var_cfg):
+        names = getattr(working.var_cfg, field.name)
+        if isinstance(names, list):
+            setattr(working.var_cfg, field.name, names.copy())
+    # Older version fits may recover missing labels on their first prediction.
+    working.gen_tv_cfg.d_dict = copy(fitted.gen_tv_cfg.d_dict)
+    working.report = fitted.report.copy()
+    working.report['predict_list'] = fitted.report['predict_list'].copy()
+    working.time_strings = fitted.time_strings.copy()
+    if delete_forest and fitted.forest is not None:
+        # Defer deletion until success. Copy the fold lists and dictionaries, never the tree data.
+        working.forest = [None if fold is None else [copy(forest) for forest in fold]
+                          for fold in fitted.forest]
+    return working
+
+
+@contextmanager
+def prediction_state(fitted: 'ModifiedCausalForest', *, iv: bool = False,
+                     ) -> Iterator['ModifiedCausalForest']:
+    """Commit changes to the caller and its fitted IV stages only on successful return."""
+    with _prediction_locks_guard:
+        lock = _prediction_locks.setdefault(fitted, RLock())
+    with lock:
+        delete_forest = fitted.int_cfg.del_forest
+        working = prediction_copy(fitted, delete_forest=delete_forest)
+        if iv:
+            working.iv_mcf = {name: (None if stage is None else
+                                     prediction_copy(stage, delete_forest=delete_forest))
+                              for name, stage in fitted.iv_mcf.items()}
+        yield working
+        if iv:
+            for name, stage in working.iv_mcf.items():
+                if stage is not None:
+                    vars(fitted.iv_mcf[name]).update(vars(stage))
+            working.iv_mcf = fitted.iv_mcf
+        vars(fitted).update(vars(working))
+
+
 def change_keywords(mcf_: 'ModifiedCausalForest',
                     estimator: str,
                     predict_analyse: str,
                     new_keywords: dict[str, Any],
-                    ) -> None:
+                    ) -> DonorLayout | None:
     """Apply controlling settings before validating the variable lists they enable."""
     iv = estimator == 'iv'
     analysis = predict_analyse == 'analyse'
@@ -33,8 +93,18 @@ def change_keywords(mcf_: 'ModifiedCausalForest',
                            prediction, analysis,
                            )
     check_if_dictionary(new_keywords)
+    new_keywords = resolve_shap_aliases(new_keywords)
+    if 'shap_training' in new_keywords:
+        raise ValueError('Set shap_training in the constructor before train() or train_iv().')
 
-    control_keys = ('p_ba', 'p_ba_use_x', 'p_bt_yes', 'p_bgate', 'p_cbgate', 'p_ate_no_se_only')
+    # Validate the entire option set before committing it, including for direct analysis calls.
+    fitted = mcf_
+    mcf_ = copy(fitted)
+    configs = ('gen_cfg', 'gen_tv_cfg', 'p_cfg', 'p_ba_cfg', 'post_cfg', 'var_cfg', 'cs_cfg')
+    for name in configs:
+        setattr(mcf_, name, copy(getattr(fitted, name)))
+
+    control_keys = ('p_ate_no_se_only', 'p_ba', 'p_ba_use_x', 'p_bt_yes', 'p_bgate', 'p_cbgate')
     variable_keys = ('var_z_name_ord', 'var_z_name_unord',
                      'var_x_name_balance_test_ord', 'var_x_name_balance_test_unord',
                      'var_x_name_balance_bgate', 'var_x_name_ba',
@@ -42,14 +112,32 @@ def change_keywords(mcf_: 'ModifiedCausalForest',
     ordered_keys = [key for key in control_keys if key in new_keywords]
     ordered_keys.extend(key for key in new_keywords
                         if key not in control_keys and key not in variable_keys)
+    # Resolve dependent defaults only after the options governing them have been applied.
+    dependent = [key for key in ('p_atet', 'p_iate_se')
+                 if key in new_keywords and new_keywords[key] is None]
+    reset_stats = 'post_est_stats' in new_keywords and new_keywords['post_est_stats'] is None
+    if reset_stats:
+        ordered_keys.remove('post_est_stats')
+    ordered_keys = [key for key in ordered_keys if key not in dependent] + dependent
     for key in ordered_keys:
-        mcf_ = change_method_for_prediction_and_analysis(mcf_, key, new_keywords[key], iv=iv)
+        value = new_keywords[key]
+        if key == 'p_bt_yes' and value is None:
+            has_balance_names = any(new_keywords.get(name, getattr(mcf_.var_cfg, name[4:]))
+                                    for name in variable_keys[2:4])
+            if not has_balance_names:
+                value = False
+        mcf_ = change_method_for_prediction_and_analysis(mcf_, key, value, iv=iv)
 
     if mcf_.p_cfg.ate_no_se_only:
         for name in ('atet', 'gatet', 'bgate', 'cbgate', 'bt_yes', 'iate', 'iate_se',
                      'iate_m_ate', 'qiate', 'qiate_se', 'qiate_m_mqiate', 'qiate_m_opp',
                      'se_boot_ate', 'se_boot_gate', 'se_boot_iate', 'se_boot_qiate'):
             setattr(mcf_.p_cfg, name, False)
+
+    if reset_stats:
+        default_post = PostCfg.from_args(mcf_.p_cfg)
+        mcf_.post_cfg.est_stats = default_post.est_stats
+        mcf_.post_cfg.add_pred_to_data_file = default_post.add_pred_to_data_file
 
     # New grouping variables can enable GATEs, so resolve them before BGATE balancing names.
     for key in variable_keys[:2]:
@@ -72,8 +160,13 @@ def change_keywords(mcf_: 'ModifiedCausalForest',
         if not mcf_.var_cfg.x_name_balance_test and not mcf_.var_cfg.z_name:
             mcf_.p_cfg.bt_yes = False
 
+    if (analysis and mcf_.p_cfg.choice_based_sampling
+            and ('p_choice_based_sampling' in new_keywords or
+                 'p_choice_based_probs' in new_keywords)):
+        mcf_initvals.p_cb_normalize(mcf_.p_cfg.choice_based_probs, mcf_.gen_cfg.no_of_treat)
     mcf_.gen_cfg.agg_yes = mcf_.p_cfg.gate
     mcf_initvals.inconsistencies(mcf_)
+    donor_layout = prepare_iv_inference(mcf_) if iv and prediction else None
 
     if mcf_.gen_cfg.with_output:
         (mcf_.gen_cfg.outfiletext, mcf_.gen_cfg.outfilesummary, mcf_.gen_cfg.outpath,
@@ -86,6 +179,54 @@ def change_keywords(mcf_: 'ModifiedCausalForest',
                                                      bgate=mcf_.p_cfg.bgate,
                                                      )
         print_dic(new_keywords, 'new_keywords', mcf_.gen_cfg, summary=True)
+
+    for name in configs:
+        setattr(fitted, name, getattr(mcf_, name))
+
+    # A later sensitivity fit must apply explicit role changes to its raw training specification.
+    changed = {key[4:] for key in variable_keys if key in new_keywords
+               and variable_names_needed(mcf_, key) and key != 'var_x_name_ba'}
+    if changed:
+        fitted._changed_variable_roles = getattr(fitted, '_changed_variable_roles', set()) | changed
+    return donor_layout
+
+
+def prepare_iv_inference(mcf_: 'ModifiedCausalForest') -> DonorLayout | None:
+    """Check fitted inference inputs and align donors before committing prediction settings."""
+    check_iv_ba_residuals(mcf_)
+    p_cfg = mcf_.p_cfg
+    if p_cfg.ate_no_se_only or p_cfg.cluster_std or 'global' not in p_cfg.iv_aggregation_method:
+        return None
+
+    return iv_donor_layout(mcf_.iv_mcf['firststage'], mcf_.iv_mcf['reducedform'],
+                           additional=mcf_.gen_cfg.ate_eff)
+
+
+def check_iv_ba_residuals(mcf_: 'ModifiedCausalForest') -> None:
+    """Check each stage and estimation round that will actually use residual standard errors."""
+    if not mcf_initvals.analytic_residual_requested(mcf_):
+        return
+    p_cfg = mcf_.p_cfg
+    ate = (p_cfg.se_boot_ate or 0) < 2
+    iate = p_cfg.iate and p_cfg.iate_se and (p_cfg.se_boot_iate or 0) < 2
+    gate = ('local' in p_cfg.iv_aggregation_method and (p_cfg.gate or p_cfg.bgate or p_cfg.cbgate)
+            and (p_cfg.se_boot_gate or 0) < 2)
+    for stage_name in ('firststage', 'reducedform'):
+        # Local group effects use the reduced-form outcomes. Individual SEs use the regular round.
+        stage_gate = gate and stage_name == 'reducedform'
+        required = (ate or iate or stage_gate,
+                    (ate and mcf_.gen_cfg.ate_eff) or (stage_gate and mcf_.gen_cfg.gate_eff))
+        stage = mcf_.iv_mcf[stage_name]
+        for fold, forests in enumerate(stage.forest, start=1):
+            for idx, round_name in enumerate(stage.cf_cfg.est_rounds):
+                if not required[idx]:
+                    continue
+                forest = forests[idx]
+                residuals = forest.get('ba_residuals')
+                if getattr(residuals, 'shape', None) != forest['y_train_df'].shape:
+                    raise ValueError(f'IV {stage_name}, fold {fold}, {round_name} round lacks '
+                                     'residuals matching its estimation outcomes. Retrain with '
+                                     "p_ba_se_method='residual' and analytic standard errors.")
 
 
 def variable_names_needed(mcf_: 'ModifiedCausalForest', key: str) -> bool:
@@ -124,6 +265,39 @@ def change_output_locations(outfile: Path,
     return outfile_n, outfilesummary_n, outpath_n, paths_n
 
 
+def prediction_keyword_default(mcf_: 'ModifiedCausalForest', key: str) -> Any:
+    """Resolve the requested constructor default against the active prediction settings."""
+    if key == 'gen_output_type':
+        return 2
+    if key == 'cs_type':
+        return 0 if mcf_.gen_cfg.d_type == 'continuous' else 1
+    if key.startswith('p_ba_') or key == 'p_ba':
+        name = 'yes' if key == 'p_ba' else key[5:]
+        return getattr(PBiasAdjustmentCfg.from_args(), name, None)
+    if key.startswith('post_'):
+        return getattr(PostCfg.from_args(mcf_.p_cfg), key[5:], None)
+    if key == 'p_choice_based_probs':
+        return None
+    if key.startswith('p_'):
+        # A default lookup must not create output directories or refit any models.
+        gen = copy(mcf_.gen_cfg)
+        gen.with_output = False
+        p = mcf_.p_cfg
+        defaults = PCfg.from_args(gen, cluster_std=p.cluster_std,
+                                  ate_no_se_only=p.ate_no_se_only if key != 'p_ate_no_se_only'
+                                  else None,
+                                  gatet=p.gatet if key == 'p_atet' else None,
+                                  qiate_se=p.qiate_se if key == 'p_iate_se' else None,
+                                  qiate_bias_adjust=p.qiate_bias_adjust if key == 'p_iate_se'
+                                  else None)
+        name = 'gate_no_evalu_points' if key == 'p_gates_no_evalu_points' else key[2:]
+        return getattr(defaults, name, None)
+    if key in ('var_z_name_ord', 'var_z_name_unord',
+               'var_x_name_balance_test_ord', 'var_x_name_balance_test_unord'):
+        return []
+    return None
+
+
 def change_method_for_prediction_and_analysis(mcf_: 'ModifiedCausalForest',
                                               key: Any,
                                               value: Any,
@@ -133,7 +307,23 @@ def change_method_for_prediction_and_analysis(mcf_: 'ModifiedCausalForest',
     check_if_string(key)
     if not variable_names_needed(mcf_, key):
         return mcf_
-    check_if_value_is_none(key, value)
+    if value is None:
+        if key == 'no_treatment_versions':
+            return mcf_
+        value = prediction_keyword_default(mcf_, key)
+        # These settings can be disabled after training. A reset may also keep the fitted value.
+        if key == 'cs_type' and value:
+            if mcf_.cs_cfg.type_ == value:
+                return mcf_
+            raise ValueError(f'{key}=None selects {value}, which is unavailable for this fit. '
+                             'Retrain with the default common-support method.')
+        if key in ('p_ba_use_prop_score', 'p_ba_use_prog_score', 'p_bt_yes') and value:
+            cfg = mcf_.p_cfg if key == 'p_bt_yes' else mcf_.p_ba_cfg
+            name = 'bt_yes' if key == 'p_bt_yes' else key[5:]
+            if getattr(cfg, name):
+                return mcf_
+            raise ValueError(f'{key}=None selects True, but this setting is disabled. '
+                             'Use a model trained with the setting enabled.')
     x_ord_names = mcf_.var_cfg.x_name_ord
     x_unord_names = mcf_.var_cfg.x_name_unord
 
@@ -151,17 +341,32 @@ def change_method_for_prediction_and_analysis(mcf_: 'ModifiedCausalForest',
                 valid_names_unord=x_unord_names,
                 )
         case 'var_x_name_balance_bgate':
+            if value is None:
+                # The stored grouping names already use their trained, internal encodings.
+                names = mcf_.var_cfg.z_name
+                mcf_.p_cfg.bgate = len(names) > 1
+                mcf_.var_cfg.x_name_balance_bgate = names.copy() if mcf_.p_cfg.bgate else []
+                return mcf_
             mcf_.var_cfg.x_name_balance_bgate = check_valid_names(
                 key, value,
                 valid_names_ord=x_ord_names,
                 valid_names_unord=x_unord_names,
                 )
         case 'var_x_name_ba':
-            names = check_valid_names(key, value,
-                                       valid_names_ord=x_ord_names,
-                                       valid_names_unord=x_unord_names,
-                                       )
-            if set(names) != set(mcf_.var_cfg.x_name_ba or []):
+            ba_ord = x_ord_names + mcf_.var_cfg.x_name_always_in_ord
+            ba_unord = x_unord_names + mcf_.var_cfg.x_name_always_in_unord
+            if value is None or isinstance(value, str) and value.strip().casefold() == 'all':
+                names = list(mcf_.var_x_type)
+            else:
+                names = check_valid_names(key, value,
+                                           valid_names_ord=ba_ord,
+                                           valid_names_unord=ba_unord,
+                                           )
+                names = [name for name in names if name in mcf_.var_x_type]
+            trained_names = (set(mcf_.var_x_type)
+                             if getattr(mcf_.var_cfg, 'x_name_ba_all', False)
+                             else set(mcf_.var_cfg.x_name_ba or []) & set(mcf_.var_x_type))
+            if set(names) != trained_names:
                 raise ValueError('var_x_name_ba is fixed during training. '
                                  'Retrain to use a different set of bias-adjustment covariates.'
                                  )
@@ -183,8 +388,6 @@ def change_method_for_prediction_and_analysis(mcf_: 'ModifiedCausalForest',
             mcf_.cs_cfg.type_ = int_allow_only_specific_values(key, value, (0,))
         case 'p_ba':
             mcf_.p_ba_cfg.yes = change_bool_one_way(key, value, False)
-        case 'p_ba_adj_method':
-            mcf_.p_ba_cfg.adj_method = mcf_initvals.p_ba_adjust_method(value, mcf_.p_ba_cfg.yes)
         case 'p_ba_pos_weights_only':
             mcf_.p_ba_cfg.pos_weights_only = change_bool_both_ways(key, value)
         case 'p_ba_use_x':
@@ -195,6 +398,8 @@ def change_method_for_prediction_and_analysis(mcf_: 'ModifiedCausalForest',
             mcf_.p_ba_cfg.use_prog_score = change_bool_one_way(key, value, False)
         case 'p_ba_ridge':
             mcf_.p_ba_cfg.ridge = change_bool_both_ways(key, value)
+        case 'p_ba_se_method':
+            mcf_.p_ba_cfg.se_method = mcf_.p_ba_cfg.normalise_se_method(value)
 
         # Parameters to predict (and their standard errors)
         case 'p_ate_no_se_only':
@@ -215,7 +420,7 @@ def change_method_for_prediction_and_analysis(mcf_: 'ModifiedCausalForest',
             mcf_.p_cfg.iate_m_ate = change_bool_both_ways(key, value)
 
         case 'p_bgate_sample_share':
-            mcf_.p_cfg.bgate_sample_share = value_pos_max(key, value, maxv=1)
+            mcf_.p_cfg.bgate_sample_share = None if value is None else value_pos_max(key, value, 1)
         case 'p_gates_minus_previous':
             mcf_.p_cfg.gates_minus_previous = change_bool_both_ways(key, value)
         case 'p_gates_smooth_bandwidth':
@@ -253,7 +458,8 @@ def change_method_for_prediction_and_analysis(mcf_: 'ModifiedCausalForest',
         case 'p_choice_based_sampling':
             mcf_.p_cfg.choice_based_sampling = change_bool_both_ways(key, value)
         case 'p_choice_based_probs':
-            mcf_.p_cfg.choice_based_probs = check_cb_probs(key, value, mcf_.gen_cfg.no_of_treat)
+            mcf_.p_cfg.choice_based_probs = (None if value is None else
+                                             check_cb_probs(key, value, mcf_.gen_cfg.no_of_treat))
         case 'p_cond_var':
             mcf_.p_cfg.cond_var = change_bool_both_ways(key, value)
         case 'p_knn':
@@ -323,6 +529,18 @@ def change_method_for_prediction_and_analysis(mcf_: 'ModifiedCausalForest',
 
         case 'post_random_forest_vi':
             mcf_.post_cfg.random_forest_vi = change_bool_both_ways(key, value)
+        case 'post_shap':
+            mcf_.post_cfg.shap = False if value is None else change_bool_both_ways(key, value)
+        case 'post_shap_effect':
+            mcf_.post_cfg.shap_effect = mcf_.post_cfg.normalise_shap_effect(value)
+        case 'shap_groups':
+            mcf_.post_cfg.shap_groups = mcf_.post_cfg.normalise_shap_groups(value)
+        case 'shap_max_obs':
+            mcf_.post_cfg.shap_max_obs = mcf_.post_cfg.normalise_shap_count(key, value, 200)
+        case 'shap_background_size':
+            mcf_.post_cfg.shap_background_size = mcf_.post_cfg.normalise_shap_count(key, value, 16)
+        case 'shap_permutations':
+            mcf_.post_cfg.shap_permutations = mcf_.post_cfg.normalise_shap_count(key, value, 16)
         case 'post_relative_to_first_group_only':
             mcf_.post_cfg.relative_to_first_group_only = change_bool_both_ways(key, value)
         case 'post_plots':
@@ -332,7 +550,7 @@ def change_method_for_prediction_and_analysis(mcf_: 'ModifiedCausalForest',
 
         case 'no_treatment_versions':
             if len(mcf_.var_cfg.d_name) == 2:
-                del mcf_.var_cfg.d_name[-1]   # Remove versions from treatments
+                mcf_.var_cfg.d_name = mcf_.var_cfg.d_name[:-1]
                 mcf_.gen_tv_cfg.d_dict = {}
             mcf_.gen_tv_cfg.yes = False
             mcf_.var_cfg.x_name_tv = []
@@ -402,14 +620,6 @@ def check_if_good_instance(used_for_training: bool,
 def not_a_valid_key(key: Any) -> None:
     """Raise exception when key is not among valid keys."""
     raise ValueError(f'{key} cannot be changed in the predict method (or is not a valid keyword). ')
-
-
-def check_if_value_is_none(key: str, value: None) -> None:
-    """Check if value is a None, which is not allowed."""
-    if value is None:
-        raise ValueError(f'"None" is specified for {key}. Use a valid value '
-                         'instead (other than None). '
-                         )
 
 
 def check_valid_names(

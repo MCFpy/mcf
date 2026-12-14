@@ -5,7 +5,7 @@ from math import sqrt
 from pathlib import Path
 import re
 from textwrap import fill
-from typing import Any, TYPE_CHECKING, TypedDict
+from typing import Any, NotRequired, TYPE_CHECKING, TypedDict
 
 import numpy as np
 from matplotlib import rc_context
@@ -15,6 +15,8 @@ from matplotlib.font_manager import FontProperties
 from matplotlib.patches import FancyBboxPatch
 import matplotlib.pyplot as plt
 from pandas import DataFrame
+
+from mcf.optpolicy_pt_add import format_policy_tree_cutoff
 
 if TYPE_CHECKING:
     from mcf.optpolicy_main import OptimalPolicy
@@ -28,6 +30,7 @@ class TreeFigure(TypedDict):
     svg: bytes
     width: float
     height: float
+    page_format: NotRequired[str]
 
 
 @dataclass
@@ -43,6 +46,8 @@ class _PlotNode:
     y: float = 0.0
     height: float = 0.0
     span: float = 0.0
+    region_id: int | None = None
+    color: str | None = None
 
 
 def save_policy_tree_figure(optp_: 'OptimalPolicy',
@@ -59,6 +64,43 @@ def save_policy_tree_figure(optp_: 'OptimalPolicy',
         return None
 
     nodes = _build_plot_tree(optp_.pt_cfg.policy_tree, data_df)
+    return _save_tree_figure(optp_, nodes=nodes, data_title=data_title)
+
+
+def save_annotated_policy_tree_figure(optp_: 'OptimalPolicy', *,
+                                      leaf_annotations: dict[int, str],
+                                      leaf_colors: dict[int, str],
+                                      leaf_counts: dict[int, int],
+                                      data_title: str = '',
+                                      note: str = '',
+                                      ) -> TreeFigure | None:
+    """Export the same fitted partition with caller-supplied terminal labels and colours.
+
+    The three dictionaries must cover every terminal region exactly. Region IDs
+    equal twice the stored node ID plus zero for its left side or one for its right
+    side. An annotation replaces the complete terminal label; counts must be
+    nonnegative integers. Internal counts are sums of descendant terminal counts,
+    so no observation-level data or changes to the fitted tree are needed.
+    """
+    if not optp_.gen_cfg.with_output:
+        return None
+    nodes = _build_annotated_plot_tree(optp_.pt_cfg.policy_tree,
+                                      leaf_annotations=leaf_annotations,
+                                      leaf_colors=leaf_colors, leaf_counts=leaf_counts)
+    figure = _save_tree_figure(optp_, nodes=nodes, data_title=data_title, note=note)
+    width_mm, height_mm = figure['width'] * 25.4, figure['height'] * 25.4
+    a4_scale = max(min(190 / width_mm, 252 / height_mm),
+                   min(277 / width_mm, 165 / height_mm))
+    # Annotated leaves contain more information; avoid reducing their 10-point text
+    # below 7.5 points on a standard report page. Ordinary plots keep their format.
+    if a4_scale < 0.75:
+        figure['page_format'] = 'A3'
+    return figure
+
+
+def _save_tree_figure(optp_: 'OptimalPolicy', *, nodes: list[_PlotNode],
+                      data_title: str = '', note: str = '') -> TreeFigure:
+    """Save ordinary and annotated trees through the same vector/raster export path."""
     outpath = Path(optp_.gen_cfg.outpath)
     outpath.mkdir(parents=True, exist_ok=True)
     title = str(data_title or '')
@@ -76,7 +118,7 @@ def save_policy_tree_figure(optp_: 'OptimalPolicy',
              'svg.fonttype': 'path', 'pdf.fonttype': 42, 'savefig.bbox': None,
              }
     with rc_context(style):
-        figure = _draw_tree(nodes, title)
+        figure = _draw_tree(nodes, title, note=note)
         width, height = map(float, figure.get_size_inches())
         try:
             figure.savefig(path.with_suffix('.pdf'), format='pdf', facecolor='white')
@@ -124,6 +166,12 @@ def _build_plot_tree(policy_tree: list[list[Any]], data_df: DataFrame) -> list[_
     if len(by_id) != len(policy_tree) or len(roots) != 1:
         raise ValueError('Plotting requires unique node IDs and one root.')
 
+    root = by_id[roots[0]]
+    if root[5] is None:
+        treatment = int(root[8][0])
+        label = f'Leaf00\nTreatment {treatment} | n = {len(data_df):,}'
+        return [_PlotNode(label, 0, len(data_df), treatment, region_id=2 * int(root[0]))]
+
     terminal = [node for node in policy_tree if node[2] is None or node[3] is None]
     leaf_names = {}
     for position, node in enumerate(terminal):
@@ -148,7 +196,7 @@ def _build_plot_tree(policy_tree: list[list[Any]], data_df: DataFrame) -> list[_
             condition = 'in {' + categories + '}'
         else:
             goes_left = values <= source[7]
-            condition = '<= ' + str(source[7])
+            condition = '<= ' + format_policy_tree_cutoff(source[7])
         label = (fill(str(source[5]), width=26) + '\n' + fill(condition, width=26)
                  + f'\nn = {len(indices):,}')
         node_index = len(nodes)
@@ -161,7 +209,8 @@ def _build_plot_tree(policy_tree: list[list[Any]], data_df: DataFrame) -> list[_
                          + f'\nTreatment {treatment} | n = {len(selected):,}'
                          )
                 child_index = len(nodes)
-                nodes.append(_PlotNode(label, depth + 1, len(selected), treatment))
+                nodes.append(_PlotNode(label, depth + 1, len(selected), treatment,
+                                        region_id=2 * int(node_id) + side))
             else:
                 child_index = visit(child_id, selected, depth + 1)
             nodes[node_index].children.append(child_index)
@@ -174,7 +223,36 @@ def _build_plot_tree(policy_tree: list[list[Any]], data_df: DataFrame) -> list[_
     return nodes
 
 
-def _draw_tree(nodes: list[_PlotNode], data_title: str) -> Figure:
+def _build_annotated_plot_tree(policy_tree: list[list[Any]], *,
+                               leaf_annotations: dict[int, str],
+                               leaf_colors: dict[int, str],
+                               leaf_counts: dict[int, int]) -> list[_PlotNode]:
+    """Reuse the ordinary tree topology, then attach terminal metadata and counts."""
+    empty_data = DataFrame({node[5]: np.empty(0) for node in policy_tree})
+    nodes = _build_plot_tree(policy_tree, empty_data)
+    regions = {node.region_id for node in nodes if node.region_id is not None}
+    for name, mapping in (('leaf_annotations', leaf_annotations), ('leaf_colors', leaf_colors),
+                           ('leaf_counts', leaf_counts)):
+        if set(mapping) != regions:
+            raise ValueError(f'{name} must cover every terminal region exactly.')
+    for node in reversed(nodes):
+        if node.region_id is None:
+            node.observations = sum(nodes[child].observations for child in node.children)
+            node.label = node.label.rsplit('\n', 1)[0] + f'\nn = {node.observations:,}'
+            continue
+        region = node.region_id
+        count = leaf_counts[region]
+        if (isinstance(count, (bool, np.bool_))
+                or not isinstance(count, (int, np.integer)) or count < 0):
+            raise ValueError('Every terminal count must be a nonnegative integer.')
+        label = leaf_annotations[region]
+        if not isinstance(label, str) or not label.strip():
+            raise ValueError('Every terminal annotation must be a nonempty string.')
+        node.label, node.color, node.observations = label, leaf_colors[region], int(count)
+    return nodes
+
+
+def _draw_tree(nodes: list[_PlotNode], data_title: str, *, note: str = '') -> Figure:
     """Lay out a complete tree from left to right, without overlapping boxes."""
     font_size = 10.0
     figure = Figure(figsize=(1, 1), dpi=72)
@@ -208,9 +286,14 @@ def _draw_tree(nodes: list[_PlotNode], data_title: str) -> Figure:
     title = 'Fitted policy tree' + (f' - {data_title}' if data_title else '')
     title = fill(title, width=max(30, int(figure_width * 8)))
     header_height = 0.35 + 0.23 * len(title.splitlines())
-    note = ('Yes: the condition holds; No: it does not. '
-            'n counts training observations. Leaf labels match the table.'
-            )
+    if not note and len(nodes) == 1:
+        note = 'All observations receive the same treatment.'
+    if not note:
+        note = ('Yes: the condition holds; No: it does not. '
+                'n counts training observations. Leaf labels match the table. '
+                'Ordered cutoffs are displayed with four significant digits; '
+                'allocation uses the full-precision fitted thresholds.'
+                )
     note = fill(note, width=max(30, int(figure_width * 12)))
     footer_height = 0.3 + 0.16 * len(note.splitlines())
     figure_height = header_height + nodes[0].span + footer_height
@@ -236,6 +319,8 @@ def _draw_tree(nodes: list[_PlotNode], data_title: str) -> Figure:
                       zorder=2, parse_math=False,
                       )
         color = '#f2f5f9' if node.treatment is None else palette[node.treatment % len(palette)]
+        if node.color is not None:
+            color = node.color
         box = FancyBboxPatch((node.x, node.y - node.height / 2), width, node.height,
                              boxstyle='round,pad=0.015,rounding_size=0.06',
                              linewidth=0.9, edgecolor='#68788c', facecolor=color, zorder=3,

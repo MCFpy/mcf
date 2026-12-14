@@ -8,6 +8,7 @@ Created on Tue Mar 31 14:05:57 2026.
 Contains main level files for the two different ways of computing effects (with full and sequential
 weight matrix).
 """
+from contextlib import ExitStack
 from copy import copy, deepcopy
 from time import time
 from typing import Any, TYPE_CHECKING
@@ -26,8 +27,11 @@ except ImportError:
     tqdm = None
 
 import mcf.mcf_effect_helpers as he
+from mcf import mcf_cuda
+from mcf import mcf_version_inference as mcf_vi
 from mcf.mcf_ate import ate_est
 from mcf.mcf_ate_low_memory import ate_weights, ate_estimate_pot
+from mcf.mcf_bias_adjustment import predict_ba_arrays
 from mcf.mcf_estimation import aggregate_pots
 from mcf.mcf_gate import bgate_est, gate_est
 from mcf.mcf_gate_low_memory import (bgate_est_low_memory, gate_weights, gate_estimate_pot,
@@ -35,13 +39,13 @@ from mcf.mcf_gate_low_memory import (bgate_est_low_memory, gate_weights, gate_es
                                      )
 from mcf.mcf_general import progress_clean_memory, split_dataframe, tqdm_setup
 from mcf.mcf_general_sys import find_no_of_workers, print_mememory_statistics
-from mcf.mcf_iate import iate_est_mp
+from mcf.mcf_iate import IateCudaSession, iate_est_mp
 from mcf.mcf_qiate import qiate_est
 from mcf.mcf_versions import (fit_tv_feature_spec, transform_x_tv,
                                predict_version_scores,
                                )
 from mcf.mcf_print_stats import print_mcf
-from mcf.mcf_weight import get_weights_mp
+from mcf.mcf_weight import get_weights_mp, StreamedWeightExecutor
 from mcf.mcfoptp_parallel_backend_ray_classical import (init_ray_with_fallback, print_object_store,
                                                         ray_del_refs,
                                                         )
@@ -53,7 +57,7 @@ if TYPE_CHECKING:
     from mcf.mcf_main import ModifiedCausalForest
     from mcf.mcf_init import GenCfg
     from mcf.mcf_effect_helpers import EffParaFlags, EffectDicts
-    from mcf.mcf_versions import TvScores
+    from mcf.mcf_versions import TvFeatureSpec, TvScores
 
 
 def effect_with_sequential_weights(mcf_: 'ModifiedCausalForest',
@@ -68,7 +72,7 @@ def effect_with_sequential_weights(mcf_: 'ModifiedCausalForest',
                                    fold: int,
                                    tv_scores_dc: 'TvScores | None',
                                    ) -> None:   # Dataclasses (effect, time) will be updated
-    """Compute the effects by first computing weights and then effects with full weight matrix."""
+    """Compute IATEs and aggregate forest weights one prediction chunk at a time."""
     gen_cfg, int_cfg, p_cfg = mcf_.gen_cfg, mcf_.int_cfg, mcf_.p_cfg
     use_tqdm, output_clean = tqdm_setup(tqdm, gen_cfg.with_output and gen_cfg.verbose)
 
@@ -87,6 +91,25 @@ def effect_with_sequential_weights(mcf_: 'ModifiedCausalForest',
                                                    )
     no_of_chunks = len(data_df_split)
     n_rows = len(data_df)
+
+    # Evaluate each prediction row once and keep fitted score models out of workers.
+    ba_predict_full = None
+    forest_dic_workers = forest_dic.copy()
+    forest_dic_workers.pop('ba_feature_map', None)
+    if mcf_.p_ba_cfg.yes:
+        feature_map = forest_dic.get('ba_feature_map')
+        if feature_map is None:
+            raise ValueError('Retrain the forest to prepare effect-specific adjustment targets.')
+        ba_blocks: list[ArrayLike] = [None, None, None]
+        for rows, data_df_chunk in zip(indices_split, data_df_split):
+            blocks = predict_ba_arrays(data_df_chunk, feature_map, p_ba_cfg=mcf_.p_ba_cfg)
+            for block_idx, block in enumerate(blocks):
+                if block is not None:
+                    if ba_blocks[block_idx] is None:
+                        ba_blocks[block_idx] = np.empty((n_rows, block.shape[1]), dtype=np.float32)
+                    ba_blocks[block_idx][rows, :] = block
+        ba_predict_full = (ba_blocks[0], ba_blocks[1], ba_blocks[2])
+        del ba_blocks, blocks, block
 
     # Keep the cache local to this sample, estimation round, and forest fold.
     gen_tv_cfg = mcf_.gen_tv_cfg
@@ -122,13 +145,39 @@ def effect_with_sequential_weights(mcf_: 'ModifiedCausalForest',
         # Precompute bandwidth for continuous Z with the full sample
         gate_context = prepare_gate_context(mcf_seq, data_df=data_df)
 
-    if mcf_.gen_tv_cfg.yes and p_cfg.iate and (round_ == 'regular' or eff_flags.iate_eff):
-        # Precompute normalisation and dummy creation on full sample
-        x_tv_pred_full_df = data_df[mcf_.var_cfg.x_name_tv].copy()
-    else:
-        x_tv_pred_full_df = None
+    need_iate = p_cfg.iate and (round_ == 'regular' or eff_flags.iate_eff)
+    devices = ()
+    combined_adjustment = gen_tv_cfg.yes and mcf_.p_ba_cfg.yes
+    if int_cfg.cuda and need_iate and n_rows and not combined_adjustment:
+        # Joint discrete-treatment cluster SEs use donor-level scores on the CPU.
+        clustered = (round_ == 'regular' and p_cfg.iate_se and p_cfg.cluster_std
+                     and gen_cfg.d_type == 'discrete'
+                     and forest_dic['cl_train_df'].duplicated().any())
+        if not clustered:
+            devices = mcf_cuda.selected_cuda_devices(getattr(int_cfg, 'cuda_devices', None))
+            devices = devices[:len(data_df_split[0])]
+
+    tv_feature_spec = None
+    x_tv_pred_full_df = None
+    if gen_tv_cfg.yes and need_iate:
+        if devices:
+            # Every chunk in this fold uses the same dummy columns and score names.
+            tv_feature_spec = fit_tv_feature_spec(
+                forest_dic['x_tv_train_df'], mcf_.var_cfg, zero_tol=int_cfg.zero_tol,
+                score_names=[] if tv_scores_dc is None else tv_scores_dc.names)
+        else:
+            x_tv_pred_full_df = data_df[mcf_.var_cfg.x_name_tv].copy()
 
     maxworkers = get_maxworkers(gen_cfg=gen_cfg, zero_tol=int_cfg.zero_tol)
+    weight_gen_cfg = None
+    if devices:
+        # Only the coordinator owns GPU tensors. CPU workers can build the current weight block.
+        weight_gen_cfg = copy(mcf_seq.gen_cfg)
+        if int_cfg.mp_weights_type != 2:
+            maxworkers = min(maxworkers, len(data_df_split[0]))
+        weight_gen_cfg.mp_parallel = maxworkers
+        weight_gen_cfg.mp_automatic = False
+        maxworkers = 1
     if maxworkers > 1 and int_cfg.mp_use_old_ray:
         if ray is None or ray_get_weights_aggregateweights_iate_chunk is None:
             raise ImportError('int_cfg.mp_use_old_ray=True, but ray is not installed. '
@@ -148,16 +197,26 @@ def effect_with_sequential_weights(mcf_: 'ModifiedCausalForest',
         print_mememory_statistics(gen_cfg, 'Sequential weighting and IATE estimation: Start')
 
     if gen_cfg.with_output and gen_cfg.verbose:
-        print_runtime_info(gen_cfg, int_cfg, maxworkers, txt_method='sequential weights and IATEs')
+        if devices:
+            device_names = ', '.join(map(str, devices))
+            print_mcf(gen_cfg, f'Low-memory IATEs on {device_names}. '
+                      f'CPU workers available for forest weights: {weight_gen_cfg.mp_parallel}.',
+                      summary=True)
+        else:
+            print_runtime_info(gen_cfg, int_cfg, maxworkers,
+                               txt_method='sequential weights and IATEs')
 
     w_ate = w_bala = w_gate = None
     pot_iate = pot_iate_var = weights_dic_data = txt_iate = None
     tv_scores_dc_names = None if tv_scores_dc is None else tv_scores_dc.names
-    kw_get_weights = {'forest_dic': forest_dic, 'round_': round_, 'mcf_seq': mcf_seq,
+    kw_get_weights = {'forest_dic': forest_dic_workers, 'round_': round_, 'mcf_seq': mcf_seq,
                       'eff_flags':eff_flags, 'gate_context': gate_context,
                       'indices_split': indices_split, 'x_tv_pred_full_df': x_tv_pred_full_df,
                       'tv_score_names': tv_scores_dc_names,
                       'tv_scores_pred_full': tv_scores_pred_full,
+                      # Named blocks let Joblib memory-map large arrays separately.
+                      'ba_predict_full': (None if ba_predict_full is None else
+                                          dict(zip(('prog', 'prop', 'x'), ba_predict_full))),
                       }
     time_.weight += time() - start_time_w
     if maxworkers == 1:
@@ -168,30 +227,38 @@ def effect_with_sequential_weights(mcf_: 'ModifiedCausalForest',
                                  )
         else:
             iterator = enumerate(data_df_split)
-        for chunk_idx, data_df_chunk in iterator:
-            (_, time_chunk, weights_dic_data_chunk, pot_iate_chunk, pot_iate_var_chunk,
-             txt_iate_chunk, w_ate_chunk, w_bala_chunk, w_gate_chunk,
-             ) = get_weights_aggregateweights_iate_chunk(data_df_chunk,
-                                                         chunk_idx=chunk_idx,
-                                                         **kw_get_weights,
-                                                         )
-            (time_, w_ate, w_bala, w_gate, pot_iate, pot_iate_var
-             ) = update_weights_iates(time_=time_,
-                                      w_ate=w_ate, w_bala=w_bala, w_gate=w_gate,
-                                      pot_iate=pot_iate, pot_iate_var=pot_iate_var,
-                                      time_chunk=time_chunk,
-                                      w_ate_chunk=w_ate_chunk, w_bala_chunk=w_bala_chunk,
-                                      w_gate_chunk=w_gate_chunk,
-                                      pot_iate_chunk=pot_iate_chunk,
-                                      pot_iate_var_chunk=pot_iate_var_chunk,
-                                      indices=indices_split[chunk_idx], n_rows=n_rows
+        with ExitStack() as stack:
+            session = stack.enter_context(IateCudaSession(devices)) if devices else None
+            weight_executor = None
+            if (devices and no_of_chunks > 1 and weight_gen_cfg.mp_parallel > 1
+                    and int_cfg.mp_backend == 'joblib' and not int_cfg.mp_use_old_ray
+                    and int_cfg.mp_weights_type != 2):
+                weight_executor = stack.enter_context(
+                    StreamedWeightExecutor(int_cfg, weight_gen_cfg.mp_parallel))
+            for chunk_idx, data_df_chunk in iterator:
+                (_, time_chunk, weights_dic_data_chunk, pot_iate_chunk, pot_iate_var_chunk,
+                 txt_iate_chunk, w_ate_chunk, w_bala_chunk, w_gate_chunk,
+                 ) = get_weights_aggregateweights_iate_chunk(
+                    data_df_chunk, chunk_idx=chunk_idx, cuda_session=session,
+                    weight_gen_cfg=weight_gen_cfg, weight_executor=weight_executor,
+                    tv_feature_spec=tv_feature_spec, **kw_get_weights)
+                (time_, w_ate, w_bala, w_gate, pot_iate, pot_iate_var
+                 ) = update_weights_iates(time_=time_,
+                                          w_ate=w_ate, w_bala=w_bala, w_gate=w_gate,
+                                          pot_iate=pot_iate, pot_iate_var=pot_iate_var,
+                                          time_chunk=time_chunk,
+                                          w_ate_chunk=w_ate_chunk, w_bala_chunk=w_bala_chunk,
+                                          w_gate_chunk=w_gate_chunk,
+                                          pot_iate_chunk=pot_iate_chunk,
+                                          pot_iate_var_chunk=pot_iate_var_chunk,
+                                          indices=indices_split[chunk_idx], n_rows=n_rows
+                                          )
+                progress_clean_memory(output=output_clean, current_idx=chunk_idx + 1,
+                                      total=no_of_chunks, clean_mem=False
                                       )
-            progress_clean_memory(output=output_clean, current_idx=chunk_idx + 1,
-                                  total=no_of_chunks, clean_mem=False
-                                  )
-            if chunk_idx == 0:
-                weights_dic_data = weights_dic_data_chunk
-                txt_iate = txt_iate_chunk
+                if chunk_idx == 0:
+                    weights_dic_data = weights_dic_data_chunk
+                    txt_iate = txt_iate_chunk
 
     elif int_cfg.mp_use_old_ray:
         print_object_store(gen_cfg, int_cfg.mem_object_store_3)
@@ -293,6 +360,15 @@ def effect_with_sequential_weights(mcf_: 'ModifiedCausalForest',
                 time_.weight += time() - start_time_w   # time_ not updated inside function
         finally:
             executor.shutdown()
+
+    if ba_predict_full is not None:
+        # Chunk workers return only training data; aggregate targets use the full sample.
+        weights_dic_data['ba_feature_map'] = forest_dic.get('ba_feature_map')
+        weights_dic_data['ba_prediction_data'] = data_df
+        weights_dic_data['ba_predict'] = ba_predict_full
+        weights_dic_data['ba_predict_sources'] = (mcf_.p_ba_cfg.use_x,
+                                                  mcf_.p_ba_cfg.use_prog_score,
+                                                  mcf_.p_ba_cfg.use_prop_score)
     if gen_cfg.with_output and gen_cfg.verbose and int_cfg.memory_print:
         print_mememory_statistics(gen_cfg, 'Sequential weighting and IATE estimation: End')
 
@@ -542,7 +618,7 @@ def effect_with_full_weights(mcf_: 'ModifiedCausalForest', *,
          ) = iate_est_mp(mcf_,
                          weights_dic,
                          w_ate=w_ate, reg_round=round_ == 'regular',
-                         x_tv_df=x_tv_df,
+                         x_tv_df=x_tv_df, weight_diagnostics=mcf_.p_cfg.iate_m_ate,
                          )
         effect.iate_dic[idx_round], _ = aggregate_pots(mcf_,
                                                        y_pot_f, y_pot_var_f,
@@ -572,7 +648,8 @@ def effect_with_full_weights(mcf_: 'ModifiedCausalForest', *,
             mcf_order.p_cfg.iate_se = mcf_.p_cfg.qiate_bias_adjust
             mcf_order.p_cfg.iate_m_ate = False
             (pot_y_order, pot_y_var_order, _, _, _
-             ) = iate_est_mp(mcf_order, weights_dic, w_ate=None, reg_round=True)
+             ) = iate_est_mp(mcf_order, weights_dic, w_ate=None, reg_round=True,
+                             weight_diagnostics=False)
 
         (y_pot_qiate_f, y_pot_var_qiate_f,
          y_pot_mmed_qiate_f, y_pot_mmed_var_qiate_f, y_pot_mopp_qiate_f,
@@ -643,6 +720,11 @@ def get_weights_aggregateweights_iate_chunk(data_df_chunk: DataFrame, *,
                                             tv_score_names: list[str] | None = None,
                                             tv_scores_pred_full:
                                                 list[NDArray[Any] | None] | None = None,
+                                            ba_predict_full: dict[str, ArrayLike] | None = None,
+                                            cuda_session: IateCudaSession | None = None,
+                                            weight_gen_cfg: 'GenCfg | None' = None,
+                                            weight_executor: StreamedWeightExecutor | None = None,
+                                            tv_feature_spec: 'TvFeatureSpec | None' = None,
                                             ) -> tuple[int,
                                                        he.TimeState,
                                                        dict,
@@ -656,15 +738,35 @@ def get_weights_aggregateweights_iate_chunk(data_df_chunk: DataFrame, *,
     """Compute IATEs for this chunk of data and accumulate weights for aggregate effects."""
     time_chunk = he.TimeState()     # Initialise timing
     # Get IATE weights for the chunk of the prediction data
+    if weight_gen_cfg is None:
+        weight_gen_cfg = mcf_seq.gen_cfg
+    elif mcf_seq.int_cfg.mp_weights_type != 2 and weight_gen_cfg.mp_parallel > len(data_df_chunk):
+        # Row-parallel weight builders need at most one CPU worker per target.
+        weight_gen_cfg = copy(weight_gen_cfg)
+        weight_gen_cfg.mp_parallel = len(data_df_chunk)
     weights_dic, dtime = get_weights_mp(data_df_chunk, forest_dic,
                                         reg_round=round_ == 'regular',
                                         cf_cfg=mcf_seq.cf_cfg, ct_cfg=mcf_seq.ct_cfg,
-                                        gen_cfg=mcf_seq.gen_cfg, int_cfg=mcf_seq.int_cfg,
+                                        gen_cfg=weight_gen_cfg, int_cfg=mcf_seq.int_cfg,
                                         p_cfg=mcf_seq.p_cfg, var_cfg=mcf_seq.var_cfg,
                                         gen_tv_cfg_yes=mcf_seq.gen_tv_cfg.yes,
-                                        print_progress=False,
+                                        print_progress=False, weight_executor=weight_executor,
                                         )
     time_chunk.weight += dtime
+
+    if ba_predict_full is not None:
+        if indices_split is None:
+            raise ValueError('Bias-adjustment feature reuse requires chunk row positions.')
+        score_rows = indices_split[chunk_idx]
+        if len(score_rows) != len(data_df_chunk):
+            raise ValueError('Bias-adjustment feature positions do not match chunk rows.')
+        weights_dic['ba_predict'] = tuple(None if block is None else block[score_rows, :]
+                                          for block in (ba_predict_full['prog'],
+                                                        ba_predict_full['prop'],
+                                                        ba_predict_full['x']))
+        weights_dic['ba_predict_sources'] = (mcf_seq.p_ba_cfg.use_x,
+                                             mcf_seq.p_ba_cfg.use_prog_score,
+                                             mcf_seq.p_ba_cfg.use_prop_score)
 
     # The following parameters will not be computed because they need access to the full
     # weight matrix:
@@ -674,7 +776,9 @@ def get_weights_aggregateweights_iate_chunk(data_df_chunk: DataFrame, *,
     # 1) Compute IATE (potential outcomes)
     # IATE
     if mcf_seq.p_cfg.iate and (round_ == 'regular' or eff_flags.iate_eff):
-        if x_tv_pred_full_df is not None and indices_split is not None:
+        if tv_feature_spec is not None:
+            x_tv_pred_chunk = transform_x_tv(data_df_chunk, tv_feature_spec)
+        elif x_tv_pred_full_df is not None and indices_split is not None:
             if tv_score_names is None:
                 tv_score_names = []
             tv_spec = fit_tv_feature_spec(weights_dic['x_tv_df'],
@@ -704,6 +808,7 @@ def get_weights_aggregateweights_iate_chunk(data_df_chunk: DataFrame, *,
                                                                round_=round_,
                                                                x_tv_pred_np=x_tv_pred_chunk,
                                                                print_progress=False,
+                                                               cuda_session=cuda_session,
                                                                tv_scores_pred_precomp
                                                                    =tv_scores_pred_chunk,
                                                                )
@@ -748,6 +853,8 @@ def get_weights_aggregateweights_iate_chunk(data_df_chunk: DataFrame, *,
 
     if chunk_idx == 0:
         del weights_dic['weights']   # Other information in weights_dic is independent of chuncks
+        for key in ('ba_feature_map', 'ba_prediction_data', 'ba_predict', 'ba_predict_sources'):
+            weights_dic.pop(key, None)
         weights_dic_data = weights_dic
     else:
         weights_dic_data = weights_dic = None
@@ -803,15 +910,13 @@ def sequential_weights_parallel(*, executor: Any,
                                 w_bala: ArrayLike,
                                 w_gate: ArrayLike,
                                 pot_iate: ArrayLike,
-                                pot_iate_var: ArrayLike,
+                                pot_iate_var: mcf_vi.Variance,
                                 indices_split: list[NDArray[Any]],
                                 n_rows: int,
                                 weights_dic_data: dict | None,
                                 txt_iate: str | None,
-                                ) -> tuple[he.TimeState,
-                                           ArrayLike, ArrayLike, ArrayLike, ArrayLike, ArrayLike,
-                                           dict | None, str | None
-                                           ]:
+                                ) -> tuple[he.TimeState, ArrayLike, ArrayLike, ArrayLike, 
+                          ArrayLike, mcf_vi.Variance, dict | None, str | None]:
     """Run chunk tasks with backend-agnostic progress-bar support."""
     use_tqdm, output_clean = tqdm_setup(tqdm, gen_cfg.with_output and gen_cfg.verbose)
 
@@ -865,6 +970,7 @@ def iate_pot_est(mcf_: 'ModifiedCausalForest', *,
                  round_: str,
                  x_tv_pred_np: NDArray[Any] | None = None,
                  print_progress: bool = True,
+                 cuda_session: IateCudaSession | None = None,
                  tv_scores_pred_precomp: list[NDArray[Any] | None] | None = None,
                  ) -> tuple[NDArray, ArrayLike, str, float]:
     """Compute potential outcomes for IATE."""
@@ -879,6 +985,7 @@ def iate_pot_est(mcf_: 'ModifiedCausalForest', *,
                                                         w_ate=None, reg_round=round_ == 'regular',
                                                         x_tv_df=x_tv_df, x_tv_pred_np=x_tv_pred_np,
                                                         print_progress=print_progress,
+                                                        cuda_session=cuda_session,
                                                         tv_scores_pred_precomp
                                                             =tv_scores_pred_precomp,
                                                         )
@@ -886,12 +993,12 @@ def iate_pot_est(mcf_: 'ModifiedCausalForest', *,
 
 
 def combine_iate(pot_iate: ArrayLike,
-                 pot_iate_var: ArrayLike, *,
+                 pot_iate_var: mcf_vi.Variance, *,
                  pot_chunk: ArrayLike,
-                 pot_var_chunk: ArrayLike,
+                 pot_var_chunk: mcf_vi.Variance,
                  indices: NDArray,
                  rows_total: int,
-                 ) -> tuple[ArrayLike, ArrayLike, float]:
+                 ) -> tuple[ArrayLike, mcf_vi.Variance, float]:
     """Stack IATEs."""
     if pot_chunk is None:
         return None, None, 0
@@ -902,11 +1009,11 @@ def combine_iate(pot_iate: ArrayLike,
                             dtype=pot_chunk.dtype,
                             )
         if pot_var_chunk is not None:
-            pot_iate_var = np.empty_like(pot_iate)
+            pot_iate_var = mcf_vi.empty_like(pot_var_chunk, pot_iate.shape)
 
     pot_iate[indices, :] = pot_chunk
     if pot_var_chunk is not None:
-        pot_iate_var[indices, :] = pot_var_chunk
+        mcf_vi.assign(pot_iate_var, indices, pot_var_chunk)
 
     return pot_iate, pot_iate_var, time() - time_start
 
@@ -927,7 +1034,7 @@ def update_weights_iates(*,
                          w_bala: ArrayLike,
                          w_gate: ArrayLike,
                          pot_iate: ArrayLike,
-                         pot_iate_var: ArrayLike,
+                         pot_iate_var: mcf_vi.Variance,
                          time_chunk: he.TimeState,
                          w_ate_chunk: ArrayLike,
                          w_bala_chunk: ArrayLike,
@@ -937,9 +1044,8 @@ def update_weights_iates(*,
                          indices: NDArray,
                          n_rows: int,
                          add_chunk_time: bool = True,
-                         ) -> tuple[he.TimeState,
-                                    ArrayLike, ArrayLike, ArrayLike, ArrayLike, ArrayLike,
-                                    ]:
+                         ) -> tuple[he.TimeState, ArrayLike, ArrayLike, ArrayLike, ArrayLike, 
+                          mcf_vi.Variance]:
     """Update weights and IATEs with results from next chunk."""
     if add_chunk_time:
         he.add_dataclass_attributes_inplace(time_, time_chunk)  # Update time

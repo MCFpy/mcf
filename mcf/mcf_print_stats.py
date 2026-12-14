@@ -459,7 +459,7 @@ def effect_to_csv(est: NDArray[Any],
                   stderr: NDArray[Any],
                   t_val: NDArray[Any],
                   p_val: NDArray[Any],
-                  effect_list: list[int], *,
+                  effect_list: list[list[str]] | NDArray[Any], *,
                   path: Path | None = None,
                   label: str | None = None
                   ) -> None:
@@ -471,7 +471,7 @@ def effect_to_csv(est: NDArray[Any],
     stderr : Numpy array. Standard error.
     t_val : Numpy array. t/z-value.
     p_val : Numpy array. p-value.
-    effect_list : List of Int. Treatment values involved in comparison.
+    effect_list : Treatment codes or pairs of formatted version labels.
     pfad: Pathlib object. Path to which the save csv-File is saved to.
           Default is None.
     label: String. Label for filename. Default is None.
@@ -486,7 +486,7 @@ def effect_to_csv(est: NDArray[Any],
     names_est, names_se, names_tval, names_pval = [], [], [], []
     for j in range(np.size(est)):
         if isinstance(effect_list[j][0], str):
-            effect_name = effect_list[j][0].join(effect_list[j][1])
+            effect_name = f'{effect_list[j][0]}vs{effect_list[j][1]}'
         else:
             effect_name = str(effect_list[j][0]) + str(effect_list[j][1])
         names_est.append('ATE_' + effect_name)
@@ -620,7 +620,7 @@ def txt_weight_stat(*, nonzero: NDArray[Any],
 def print_iate(iate: NDArray[Any],
                iate_se: NDArray[Any] | None, *,
                iate_p: NDArray[Any] | None,
-               effect_list: list[list[int | float]],
+               effect_list: list[list[str]] | NDArray[Any],
                gen_cfg: 'GenCfg',
                p_cfg: 'PCfg',
                var_cfg: 'VarCfg',
@@ -743,14 +743,16 @@ def print_minus_ate_info(weighted: bool,
 
 def print_effect_z(g_r: list[Any] | tuple[Any],
                    gm_r: list[Any] | tuple[Any],
-                   z_values: list[int],
+                   z_values: list[int | float],
                    gate_str: str,
                    ate_str: str, *,
                    gates_minus_previous: bool = False,
                    iv: bool = False,
                    qiate: bool = False,
+                   comparison_labels: list[str] | None = None,
                    gmopp_r: list[Any] | None = None,
-                   z_values_org: float | int | None = None,
+                   z_values_org: list | None = None,
+                   z_smooth: bool = False,
                    gen_tv_cfg_yes: bool = False,
                    ) -> str:
     """Print treatment effects."""
@@ -785,15 +787,19 @@ def print_effect_z(g_r: list[Any] | tuple[Any],
         print_str += ('\nComparison      Z      Est         SE  t-val   p-val'
                       + '         Est        SE  t-val   p-val\n' + '- ' * 50
                       + '\n')
-    prec = find_precision(z_values)
-    if prec == 0:
-        z_values, _ = mcf_gp.recode_if_all_prime(z_values.copy(), None,
-                                                 z_values_org
-                                                 )
+    if z_values_org is not None:
+        z_values, _ = mcf_gp.recode_if_all_prime(z_values, None, z_values_org)
+    if qiate or z_smooth:
+        prec = find_precision(z_values)
+        labels = [f'{value:.{prec}f}' for value in z_values]
+    else:
+        # Keep the actual category labels, including integers outside float64 precision.
+        labels = [str(value) for value in z_values]
     for j in range(no_of_effect_per_z):
         for zind, z_val in enumerate(z_values):
-            treat_s = f'{g_r[zind][4][j][0]:<3} vs {g_r[zind][4][j][1]:>3}'
-            val_s = f'{z_val:>7.{prec}f} '
+            treat_s = (f'{g_r[zind][4][j][0]:<3} vs {g_r[zind][4][j][1]:>3}'
+                       if comparison_labels is None else comparison_labels[j])
+            val_s = f' {labels[zind]:>6} '
 
             if qiate_no_se:
                 est_s = f'{g_r[zind][0][j]:>14.5f}'
@@ -904,23 +910,46 @@ def change_name_value_df(indata_df: pd.DataFrame,
     return outdata_df
 
 
+def version_treatment_map(mcf_: 'ModifiedCausalForest') -> dict[int, tuple[Any, int]]:
+    """Map each effect code to its original main treatment and version, in fitted order."""
+    pairs = mcf_.gen_tv_cfg.d_all_values
+    codes = mcf_.gen_tv_cfg.d_all_values_one_label
+    if pairs is None or codes is None:
+        raise ValueError('Treatment/version metadata are required for effect labels.')
+    main_name = mcf_.var_cfg.d_name[0]
+    main_labels = {code: value for value, code in mcf_.var_cfg.d_value_mapping[main_name].items()}
+    return {int(code): (main_labels[main], int(version))
+            for code, (main, version) in zip(codes, pairs, strict=True)}
+
+
+def version_display_labels(version_map: dict[int, tuple[Any, int]],
+                           ) -> tuple[list[str], dict[str, str]]:
+    """Format main-treatment and effect-code labels, distinguishing numeric and text levels."""
+    main_labels = {main: str(main) for main, _ in version_map.values()}
+    if len(set(main_labels.values())) < len(main_labels):
+        main_labels = {main: repr(main) if isinstance(main, str) else label
+                       for main, label in main_labels.items()}
+    effect_labels = {str(code): f'T{main_labels[main]}/V{version}'
+                     for code, (main, version) in version_map.items()}
+    return list(main_labels.values()), effect_labels
+
+
+def iv_treatment_labels(mcf_: 'ModifiedCausalForest') -> list[str]:
+    """Format original binary treatment labels in fitted order for IV reports."""
+    d_name = mcf_.var_cfg.d_name[0]
+    mapping = mcf_.var_cfg.d_value_mapping.get(d_name, {})
+    originals = {code: label for label, code in mapping.items()}
+    values = [originals.get(code, code) for code in mcf_.gen_cfg.d_values]
+    labels = [str(value) for value in values]
+    if len(set(labels)) != len(labels):
+        labels = [repr(value) if isinstance(value, str) else str(value) for value in values]
+    return labels
+
+
 def treatment_label_map(mcf_: 'ModifiedCausalForest') -> dict[str, str]:
     """Map discrete effect codes to treatment and, where present, version labels."""
     tv_cfg = mcf_.gen_tv_cfg
     if not tv_cfg.yes:
         return {str(value): f'T{value}' for value in mcf_.gen_cfg.d_values}
 
-    codes, pairs = tv_cfg.d_all_values_one_label, tv_cfg.d_all_values
-    if codes is None or pairs is None or tv_cfg.d_dict is None:
-        raise ValueError('Treatment/version metadata are required for effect labels.')
-
-    versioned_main = {
-        main for main, versions in zip(tv_cfg.d_dict['main_treat'],
-                                       tv_cfg.d_dict['sub_treat'], strict=True)
-        if versions
-        }
-    labels: dict[str, str] = {}
-    for code, (main, version) in zip(codes, pairs, strict=True):
-        labels[str(code)] = f'T{main}/V{version}' if main in versioned_main else f'T{main}'
-
-    return labels
+    return version_display_labels(version_treatment_map(mcf_))[1]

@@ -8,8 +8,10 @@ Contains the functions needed for computing the ATE.
 @author: MLechner
 -*- coding: utf-8 -*-
 """
+from collections.abc import Callable
 from copy import deepcopy
 from typing import Any, TYPE_CHECKING
+from urllib.parse import quote
 import warnings
 
 import numpy as np
@@ -18,7 +20,9 @@ import matplotlib.pyplot as plt
 import pandas as pd
 from scipy.stats import norm
 
+from mcf import mcf_version_inference as mcf_vi
 from mcf import mcf_bias_adjustment as mcf_ba
+from mcf.mcf_bias_adjustment_variance import get_ba_residuals
 from mcf import mcf_versions as mcf_tv
 from mcf import mcf_estimation as mcf_est
 from mcf import mcf_general as mcf_gp
@@ -39,7 +43,9 @@ def ate_est(mcf_: 'ModifiedCausalForest',
             with_output: bool = True,
             iv: bool = False,
             pred_alloc: bool = False,
-            ) -> NDArray[Any]:
+            reference_treatment: str | None = None,
+            joint_stage: Callable | None = None,
+            ) -> tuple[NDArray[Any] | None, NDArray[Any] | None, mcf_vi.Variance, str | None]:
     """Estimate ATEs and their standard errors.
 
     Parameters
@@ -58,6 +64,9 @@ def ate_est(mcf_: 'ModifiedCausalForest',
                weights from being forced to be positive and normalized. Default is False.
     pred_alloc : Boolean, optional.
                Evaluate all-in-1-treatment allocations if True.
+    joint_stage : Callable, optional.
+               Consume effective donor coefficients, stage outcomes and active residuals for
+               joint inference on the global IV ratio.
 
     Returns
     -------
@@ -141,15 +150,16 @@ def ate_est(mcf_: 'ModifiedCausalForest',
     if p_ba_cfg.yes:
         # Extract information for bias adjustment
         ba_data = mcf_ba.get_ba_data_prediction(weights_dic, p_ba_cfg)
-        # No need for weighting if even if method is 'weighted_observable'
-        # because all score should be included (for the ATE)
-        # However, weighting is needed for ATET
     else:
         ba_data = None
 
-    d_p, _, w_p, n_p = get_data_for_final_ate_estimation(data_df, gen_cfg, p_cfg, var_cfg, ate=True,
-                                                         need_count=int_cfg.weight_as_sparse or iv,
-                                                         )
+    d_p, _, w_p, n_p = get_data_for_final_ate_estimation(
+        data_df, gen_cfg, p_cfg, var_cfg, ate=True, need_count=int_cfg.weight_as_sparse or iv,
+        reference_treatment=reference_treatment,
+        )
+    ba_residuals = get_ba_residuals(
+        weights_dic, p_ba_cfg, bootstrap=p_cfg.se_boot_ate,
+        se_yes=not (p_cfg.ate_no_se_only or balancing_test or w_ate_only))
     n_y, no_of_out = len(y_dat), len(var_cfg.y_name)
 
     if (d_p is not None) and (p_cfg.atet or p_cfg.gatet):
@@ -186,6 +196,9 @@ def ate_est(mcf_: 'ModifiedCausalForest',
                 if p_cfg.choice_based_sampling:
                     d_value = d_p[i, 0] if gen_tv_cfg.yes else d_p[i]
                     i_pos = single_treatment_pos(d_value, d_values, ind_d_val, zero_tol=zero_tol)
+                    if reference_treatment is not None:
+                        # Preserve tied forest weights when applying an IV choice factor.
+                        w_i_csr = w_i_csr.astype(np.float64, copy=False)
                     w_i_csr = w_i_csr.multiply(t_probs[i_pos])
 
                 # Add only stored entries; never reconstruct a dense prediction row.
@@ -236,14 +249,18 @@ def ate_est(mcf_: 'ModifiedCausalForest',
                 t_pos = single_treatment_pos(d_value, d_values, ind_d_val, zero_tol=zero_tol)
                 w_ate[t_pos + 1, :, :] += w_add
 
-    sumw = np.sum(w_ate, axis=2)
     if iv:
-        sumw = np.ones_like(sumw) * n_p
-
-    if p_ba_cfg.yes and no_of_ates > 1 and p_ba_cfg.adj_method == 'w_obs':
-        weights_eval = mcf_ba.get_weights_eval_ba(w_ate, no_of_treat, zero_tol=int_cfg.zero_tol)
+        target_mass = iv_reference_masses(
+            n_p, d_p, d_values, no_of_ates, prediction_weights=w_p,
+            choice_based_probs=t_probs if p_cfg.choice_based_sampling else None)
+        sumw = np.broadcast_to(target_mass, w_ate.shape[:2])
     else:
-        weights_eval = None
+        sumw = np.sum(w_ate, axis=2)
+        if reference_treatment is not None and np.any(sumw <= 0):
+            raise ValueError('Each requested IV reference population must have positive target '
+                             'mass.')
+
+    weights_eval = None
 
     if gen_tv_cfg.yes:
         # Expand to new treatment dimension; redefine d_values, no_of_treat
@@ -251,7 +268,7 @@ def ate_est(mcf_: 'ModifiedCausalForest',
             weights_eval, sumw, w_ate, None, None,
             gen_tv_cfg=gen_tv_cfg,
             )
-        version_res_dat = np.zeros((*w_ate.shape, no_of_out), dtype=w_ate.dtype)
+        version_res_dat = np.full(w_ate.shape[:2], None, dtype=object)
         if balancing_test:
             # Keep the original outcome columns first so y_tree_index remains valid.
             y_tv = np.concatenate((weights_dic['y_dat_np'], y_dat), axis=1)
@@ -264,12 +281,32 @@ def ate_est(mcf_: 'ModifiedCausalForest',
     w_ate_export = None if p_cfg.ate_no_se_only else np.zeros_like(w_ate)
 
     for a_idx in range(no_of_ates):
-        if p_ba_cfg.yes and weights_eval is not None:
-            ba_data.weights_eval = weights_eval[a_idx, :].copy()
+        if p_ba_cfg.yes:
+            target_weights = mcf_tv.version_reference_weights(
+                len(data_df), d_pred=d_p, d_values=gen_cfg.d_values, reference_index=a_idx,
+                prediction_weights=w_p if gen_cfg.weighted else None,
+                choice_based_probs=(p_cfg.choice_based_probs
+                                    if p_cfg.choice_based_sampling else None),
+                zero_tol=zero_tol)
+            ba_target = mcf_ba.target_ba_data(ba_data, weights=target_weights)
 
-        # maintreat_idx, subtreat_idx = 0, 0 if gen_tv_cfg.yes else (None, None)
         if gen_tv_cfg.yes:
             maintreat_idx, subtreat_idx = 0, 0
+            tv_weights_eval = None
+            if x_tv_pred is not None and p_ba_cfg.yes:
+                tv_weights_eval = target_weights
+            elif x_tv_pred is not None:
+                pred_weights = w_p if gen_cfg.weighted else None
+                choice_probs = (p_cfg.choice_based_probs
+                                if p_cfg.choice_based_sampling else None)
+                tv_weights_eval = mcf_tv.version_reference_weights(len(x_tv_pred),
+                                                                   d_pred=d_p,
+                                                                   d_values=gen_cfg.d_values,
+                                                                   reference_index=a_idx,
+                                                                   prediction_weights=pred_weights,
+                                                                   choice_based_probs=choice_probs,
+                                                                   zero_tol=zero_tol,
+                                                                   )
         else:
             maintreat_idx, subtreat_idx = None, None
 
@@ -302,7 +339,9 @@ def ate_est(mcf_: 'ModifiedCausalForest',
                                           d_train=d_train,
                                           x_train=x_tv_train,
                                           x_pred=x_tv_pred,
-                                          cfg=gen_tv_cfg,
+                                          cfg=gen_tv_cfg, ba_cfg=p_ba_cfg,
+                                          ba_data=ba_target if p_ba_cfg.yes else None,
+                                          weights_eval=tv_weights_eval,
                                           container_w=results_container_w,
                                           container_r=results_container_r,
                                           treat_idx=ta_idx,
@@ -325,20 +364,20 @@ def ate_est(mcf_: 'ModifiedCausalForest',
                 txt += txt_tv
                 if res_tv is not None:
                     res_tv = res_tv.reshape(n_y, -1)
-                    version_res_dat[a_idx, ta_idx, :, :] = res_tv[:, res_start:]
+                    version_res_dat[a_idx, ta_idx] = res_tv[:, res_start:]
             if not continuous:
                 w_ate[a_idx, ta_idx, :] /= sumw[a_idx, ta_idx]
 
-            if p_ba_cfg.yes:
+            if p_ba_cfg.yes and not gen_tv_cfg.yes:
                 w_ate[a_idx, ta_idx, :] = mcf_ba.bias_correction_wregr(
                     w_ate[a_idx, ta_idx, :],
-                    y_dat[:, 0],
-                    ba_data,
+                    weights_dic['y_dat_np'][:, 0],
+                    ba_target,
                     int_dtype=np.float64, out_dtype=np.float32,
                     pos_weights_only=p_ba_cfg.pos_weights_only,
                     zero_tol=int_cfg.zero_tol,
                     ridge=p_ba_cfg.ridge,
-                    cv_k=p_ba_cfg.cv_k,
+                    cv_k=p_ba_cfg.cv_k, treatment_index=ta_idx,
                     )
 
             if not p_cfg.ate_no_se_only:
@@ -378,7 +417,7 @@ def ate_est(mcf_: 'ModifiedCausalForest',
     if p_cfg.ate_no_se_only:
         pot_y_var = None
     else:
-        pot_y_var = np.empty_like(pot_y)
+        pot_y_var = mcf_vi.wrap(np.empty_like(pot_y), False, adjacent=continuous)
     if p_cfg.cluster_std:
         cl_dat = weights_dic['cl_dat_np']
         if p_cfg.se_boot_ate < 1:
@@ -388,8 +427,11 @@ def ate_est(mcf_: 'ModifiedCausalForest',
     else:
         cl_dat = None
         w_ate_1dim = np.zeros((no_of_ates, no_of_treat_1dim, n_y))
+    dose_clusters = (mcf_vi.cluster_index(cl_dat) if continuous and pot_y_var is not None
+                     and cl_dat is not None else None)
     # Normalize weights
     for a_idx in range(no_of_ates):
+        previous_weights = None
         for t_idx in range(no_of_treat):
             for o_idx in range(no_of_out):
                 if continuous:
@@ -415,12 +457,14 @@ def ate_est(mcf_: 'ModifiedCausalForest',
                                      sum_tol=int_cfg.sum_tol,
                                      negative_weights_possible=p_ba_cfg.yes or gen_tv_cfg.yes,
                                      )
-                        vres = (None if version_res_dat is None
-                                else version_res_dat[a_idx, t_idx, :, o_idx]
-                                )
+                        vres = mcf_vi.outcome_residual(version_res_dat, a_idx, t_idx, o_idx)
+                        if ba_residuals is not None:
+                            vres = ba_residuals[:, o_idx]
                         ret = mcf_est.weight_var(
                             w_ate_cont, y_dat[:, o_idx], cl_dat,  p_cfg,
                             residual_dat=vres,
+                            auxiliary_residuals=ba_residuals is not None,
+                            keep_point_weights=p_ba_cfg.yes,
                             bootstrap=p_cfg.se_boot_ate,
                             keep_all=int_cfg.keep_w0,
                             se_yes=not p_cfg.ate_no_se_only,
@@ -430,19 +474,28 @@ def ate_est(mcf_: 'ModifiedCausalForest',
                         ti_idx = index_full[t_idx, i]  # pylint: disable=E1136
                         pot_y[a_idx, ti_idx, o_idx] = ret[0]
                         if not p_cfg.ate_no_se_only:
-                            pot_y_var[a_idx, ti_idx, o_idx] = ret[1]
+                            mcf_vi.assign(pot_y_var, (a_idx, ti_idx, o_idx), ret[1])
                         if o_idx == 0:
+                            if pot_y_var is not None:
+                                if previous_weights is not None:
+                                    pot_y_var.adjacent[a_idx, ti_idx - 1] = mcf_vi.dose_variance(
+                                        (w_ate_cont, previous_weights), y_dat, dose_clusters, p_cfg,
+                                        bootstrap=p_cfg.se_boot_ate, keep_all=int_cfg.keep_w0,
+                                        zero_tol=int_cfg.zero_tol, sum_tol=int_cfg.sum_tol)
+                                previous_weights = w_ate_cont
                             w_ate_1dim[a_idx, ti_idx, :] = (ret[2] if p_cfg.cluster_std
                                                             else w_ate_cont
                                                             )
                         if t_idx == (no_of_treat - 1):  # last element,no inter
                             break
                 else:
-                    vres = (None if version_res_dat is None
-                            else version_res_dat[a_idx, t_idx, :, o_idx]
-                            )
+                    vres = mcf_vi.outcome_residual(version_res_dat, a_idx, t_idx, o_idx)
+                    if ba_residuals is not None:
+                        vres = ba_residuals[:, o_idx]
                     ret = mcf_est.weight_var(w_ate[a_idx, t_idx, :], y_dat[:, o_idx], cl_dat, p_cfg,
                                              residual_dat=vres,
+                                             auxiliary_residuals=ba_residuals is not None,
+                                             keep_point_weights=p_ba_cfg.yes,
                                              bootstrap=p_cfg.se_boot_ate,
                                              keep_all=int_cfg.keep_w0,
                                              se_yes=not p_cfg.ate_no_se_only,
@@ -452,7 +505,7 @@ def ate_est(mcf_: 'ModifiedCausalForest',
                                              )
                     pot_y[a_idx, t_idx, o_idx] = ret[0]
                     if not p_cfg.ate_no_se_only:
-                        pot_y_var[a_idx, t_idx, o_idx] = ret[1]
+                        mcf_vi.assign(pot_y_var, (a_idx, t_idx, o_idx), ret[1])
                     if o_idx == 0:
                         w_ate_1dim[a_idx, t_idx, :] = (ret[2] if p_cfg.cluster_std
                                                        else w_ate[a_idx, t_idx, :]
@@ -469,26 +522,70 @@ def ate_est(mcf_: 'ModifiedCausalForest',
                 )
             txt += txt_weight
 
+    if cl_dat is not None and not continuous and pot_y_var is not None:
+        pot_y_var = mcf_vi.cluster_variance(pot_y_var, w_ate, y_dat, cl_dat, p_cfg,
+                                            bootstrap=p_cfg.se_boot_ate,
+                                            keep_all=int_cfg.keep_w0, normalize=not iv,
+                                            zero_tol=zero_tol, sum_tol=sum_tol)
+    elif gen_tv_cfg.yes and pot_y_var is not None:
+        pot_y_var = mcf_vi.wrap(pot_y_var, True)
+        mcf_vi.update_many(pot_y_var, w_ate, y_dat, gen_tv_cfg.no_of_treat_per_main, p_cfg,
+                           residuals=version_res_dat, auxiliary_residuals=ba_residuals,
+                           bootstrap=p_cfg.se_boot_ate,
+                           keep_all=int_cfg.keep_w0, zero_tol=int_cfg.zero_tol,
+                           sum_tol=int_cfg.sum_tol)
+
+    if joint_stage is not None:
+        # The joint IV calculation needs donor coefficients on the same scale as the point
+        # estimates. Reuse the post-cap array after computing the separate stage variances.
+        del w_ate_1dim
+        clustered = cl_dat is not None and p_cfg.se_boot_ate < 1
+        keep_all = (p_ba_cfg.yes or int_cfg.keep_w0
+                    or (p_cfg.ate_no_se_only and not p_cfg.cond_var and not p_cfg.cluster_std))
+        for reference in w_ate:
+            for arm in reference:
+                if clustered:
+                    # weight_var_clustered drops small coefficients before normalising.
+                    active = np.abs(arm) > zero_tol
+                    total = arm[active].sum()
+                    arm[~active] = 0
+                    if abs(total) > sum_tol:
+                        arm /= total
+                else:
+                    # weight_var normalises first and keeps every BA coefficient for its point.
+                    total = abs(arm.sum())
+                    if total >= sum_tol and not 1 - sum_tol < total < 1 + sum_tol:
+                        arm /= total
+                    if not keep_all:
+                        arm[np.abs(arm) <= zero_tol] = 0
+        joint_stage(w_ate, y_dat, residuals=ba_residuals)
+
     return w_ate_export, pot_y, pot_y_var, txt
 
 
 def ate_effects_print(mcf_: 'ModifiedCausalForest',
                       effect_dic: dict,
-                      y_pred_lc: NDArray[Any], *,
+                      y_pred_lc: pd.DataFrame | pd.Series | NDArray[Any] | int, *,
                       balancing_test: bool = False,
                       pred_alloc: bool = False,
-                      extra_title: str = ''
+                      extra_title: str = '',
+                      reference_labels: list[str] | None = None,
+                      reference_weights: NDArray[np.float64] | None = None,
+                      global_first_stage: NDArray[Any] | None = None,
+                      global_se: NDArray[np.float64] | None = None,
                       ) -> tuple[NDArray[Any], NDArray[Any], list]:
     """Compute ATE(T)'s from potential outcomes and print them."""
     gen_cfg, ct_cfg, p_cfg = mcf_.gen_cfg, mcf_.ct_cfg, mcf_.p_cfg
     var_cfg, int_cfg, gen_tv_cfg = mcf_.var_cfg, mcf_.int_cfg, mcf_.gen_tv_cfg
     y_pot, y_pot_var = effect_dic['y_pot'], effect_dic['y_pot_var']
     no_of_ates = y_pot.shape[0]
-    if isinstance(y_pred_lc, (pd.Series, pd.DataFrame)):
-        lc_yes = True
-        y_pred_lc_ate = np.mean(y_pred_lc, axis=0)
-    else:
-        lc_yes, y_pred_lc_ate = False, None
+    lc_yes = isinstance(y_pred_lc, (pd.Series, pd.DataFrame))
+    if gen_cfg.with_output and lc_yes:
+        if reference_weights is None:
+            center = np.atleast_1d(np.mean(y_pred_lc, axis=0))
+            centers = np.broadcast_to(center, (no_of_ates, center.size))
+        else:
+            centers = reference_weights @ y_pred_lc.to_numpy().reshape(len(y_pred_lc), -1)
     continuous = gen_cfg.d_type == 'continuous'
     if gen_tv_cfg.yes:
         d_values = gen_tv_cfg.d_dict['main_treat']
@@ -501,6 +598,12 @@ def ate_effects_print(mcf_: 'ModifiedCausalForest',
     y_name = var_cfg.x_name_balance_test if balancing_test else var_cfg.y_name
 
     if gen_cfg.with_output:
+        if gen_tv_cfg.yes:
+            group_labels, treatment_labels = mcf_ps.version_display_labels(
+                mcf_ps.version_treatment_map(mcf_))
+        else:
+            group_labels = d_values if reference_labels is None else reference_labels
+            treatment_labels = {}
         txt = '\n' * 2 + '=' * 100
         if balancing_test:
             txt += '\nBalancing Tests\n' + '-' * 100
@@ -511,10 +614,16 @@ def ate_effects_print(mcf_: 'ModifiedCausalForest',
         txt += '\n'
 
         if gen_cfg.ate_eff and not p_cfg.ate_no_se_only and not balancing_test:
-            txt += mcf_ps.print_efficiency_se_info()
+            if global_first_stage is None:
+                txt += mcf_ps.print_efficiency_se_info()
+            else:
+                txt += ('\nEach stage pools the two estimation rounds before computing the ratio.'
+                        '\nThe standard errors below refer to reduced-form potentials.\n')
 
         if pred_alloc:
             txt += 'Average Outcome'
+        elif global_first_stage is not None:
+            txt += 'Reduced-form potential outcomes'
         else:
             txt += 'Potential outcomes'
         txt += '\n' + '-' * 100
@@ -523,10 +632,11 @@ def ate_effects_print(mcf_: 'ModifiedCausalForest',
         for o_idx, out_name in enumerate(y_name):
             txt += '\nOutcome variable: ' + out_name
             for a_idx in range(no_of_ates):
+                y_pred_lc_ate = centers[a_idx] if lc_yes else None
                 if a_idx == 0:
                     txt += '    Reference population: All'
                 else:
-                    txt += f'\n   Reference population: Treatment group: {d_values[a_idx-1]}'
+                    txt += f'\n   Reference population: Treatment group: {group_labels[a_idx-1]}'
                 if pred_alloc:
                     txt += '\nTreatment    Average Outcome  SE of AO     '
                 else:
@@ -539,10 +649,9 @@ def ate_effects_print(mcf_: 'ModifiedCausalForest',
                 if gen_tv_cfg.yes:
                     t_idx = 0
                     for main_idx in range(no_of_treat):
-                        for sub_idx in range(no_of_sub_treat[main_idx]):
-                            txt += (f'\n{d_values[main_idx]:<4} '
-                                    f'{d_sub_values[main_idx][sub_idx]:<4} '
-                                    )
+                        for _ in range(no_of_sub_treat[main_idx]):
+                            code = gen_tv_cfg.d_all_values_one_label[t_idx]
+                            txt += f'\n{treatment_labels[str(code)]:<9} '
                             txt += ate_effects_print_helper(
                                 y_pot, y_pot_var, y_pred_lc_ate, a_idx=a_idx, t_idx=t_idx,
                                 o_idx=o_idx, ate_no_se_only=mcf_.p_cfg.ate_no_se_only,
@@ -562,12 +671,19 @@ def ate_effects_print(mcf_: 'ModifiedCausalForest',
                                                         )
         if pred_alloc:
             txt += '\n' + '-' * 100 + '\nComparison of all-in-1 allocations'
+        elif global_first_stage is not None:
+            txt += '\n' + '-' * 100 + '\nGlobal LATE (pooled reduced form / pooled first stage)'
+            if not p_cfg.ate_no_se_only:
+                txt += ('\nJoint inference includes the estimated first stage and its covariance '
+                        'with the reduced form, conditional on the fitted forest weights.')
+                if p_cfg.se_boot_ate > 1:
+                    txt += '\nThe multiplier bootstrap uses the same draw for each shared unit.'
         else:
             txt += '\n' + '-' * 100 + '\nTreatment effects (ATE, ATETs)'
         txt += '\n' + '-' * 100
 
     no_all_treat = sum(no_of_sub_treat) if gen_tv_cfg.yes else no_of_treat
-    if continuous:  # only comparison to zero
+    if continuous:  # Adjacent dose comparisons
         ate = np.empty((len(y_name), no_of_ates, no_all_treat - 1), dtype=np.float64)
     else:
         ate = np.empty((len(y_name), no_of_ates, round(no_all_treat * (no_all_treat - 1) / 2)),
@@ -589,30 +705,42 @@ def ate_effects_print(mcf_: 'ModifiedCausalForest',
                         txt += '   Reference population: All'
                         label_ate = 'ATE'
                     else:
-                        txt += f'   Reference population: Treatment group {d_values[a_idx-1]}'
-                        label_ate = 'ATET' + str(d_values[a_idx-1])
+                        txt += f'   Reference population: Treatment group {group_labels[a_idx-1]}'
+                        label_ate = 'ATET' + (str(d_values[a_idx-1]) if reference_labels is None
+                                              else quote(str(group_labels[a_idx-1]), safe=''))
                     txt += '\n' + '- ' * 50
                 pot_y_ao = y_pot[a_idx, :, o_idx]
                 if mcf_.p_cfg.ate_no_se_only:
                     pot_y_var_ao = None
                 else:
-                    pot_y_var_ao = y_pot_var[a_idx, :, o_idx]
+                    pot_y_var_ao = mcf_vi.take(y_pot_var, (a_idx, slice(None), o_idx))
                 est, stderr, t_val, p_val, effect_list = mcf_est.effect_from_potential(
                     pot_y_ao, pot_y_var_ao, d_values,
-                     continuous=continuous, se_yes=not mcf_.p_cfg.ate_no_se_only,
-                     d_sub_values=d_sub_values,
-                     )
+                    continuous=continuous, d_sub_values=d_sub_values,
+                    se_yes=not p_cfg.ate_no_se_only and global_first_stage is None,
+                    )
+                if global_first_stage is not None:
+                    est = est / global_first_stage[a_idx]
+                    if not p_cfg.ate_no_se_only:
+                        if global_se is None:
+                            raise ValueError('Global LATE requires joint standard errors.')
+                        stderr, t_val, p_val = mcf_est.compute_inference(
+                            est, np.square(global_se[a_idx, o_idx:o_idx + 1]))
                 ate[o_idx, a_idx], ate_se[o_idx, a_idx] = est, stderr
                 if balancing_test and gen_cfg.with_output:
                     ate_t[o_idx, a_idx] = t_val
                 if gen_cfg.with_output:
-                    txt += mcf_ps.print_effect(est, stderr, t_val, p_val, effect_list,
+                    display_pairs = ([[treatment_labels[str(left)], treatment_labels[str(right)]]
+                                      for left, right in effect_list]
+                                     if gen_tv_cfg.yes else effect_list)
+                    txt += mcf_ps.print_effect(est, stderr, t_val, p_val, display_pairs,
                                                continuous=continuous, gen_tv_cfg_yes=gen_tv_cfg.yes,
                                                )
-                    mcf_ps.effect_to_csv(
-                        est, stderr, t_val, p_val, effect_list,
-                        path=p_cfg.paths['ate_iate_fig_pfad_csv'], label=label_ate+out_name
-                        )
+                    csv_label = label_ate + out_name
+                    if global_first_stage is not None:
+                        csv_label += '_global_LATE_joint'
+                    mcf_ps.effect_to_csv(est, stderr, t_val, p_val, display_pairs,
+                                         path=p_cfg.paths['ate_iate_fig_pfad_csv'], label=csv_label)
                     txt += mcf_ps.print_se_info(p_cfg.cluster_std, p_cfg.se_boot_ate)
                     if continuous and not balancing_test and a_idx == 0:
                         dose_response_figure(out_name, var_cfg.d_name[0], est, stderr,
@@ -638,7 +766,7 @@ def ate_effects_print(mcf_: 'ModifiedCausalForest',
 
 
 def ate_effects_print_helper(y_pot: NDArray[Any],
-                             y_pot_var: NDArray[Any] | None,
+                             y_pot_var: mcf_vi.Variance,
                              y_pred_lc_ate: NDArray[Any] | None, *,
                              a_idx: int = None, t_idx: int = None,
                              o_idx: int = None,
@@ -647,13 +775,36 @@ def ate_effects_print_helper(y_pot: NDArray[Any],
     """Print output in this function to avoid code duplication."""
     txt = f' {y_pot[a_idx, t_idx, o_idx]:>12.6f}'
     if not ate_no_se_only:
-        sqrt_var = np.sqrt(y_pot_var[a_idx, t_idx, o_idx])
+        sqrt_var = np.sqrt(mcf_vi.take(y_pot_var, (a_idx, t_idx, o_idx)))
         txt += f'   {sqrt_var:>12.6f}'
     if lc_yes:
-        y_adjust = y_pot[a_idx, t_idx, o_idx] + y_pred_lc_ate.iloc[o_idx]
+        y_adjust = y_pot[a_idx, t_idx, o_idx] + y_pred_lc_ate[o_idx]
         txt += f'       {y_adjust:>12.6f}'
 
     return txt
+
+
+def iv_reference_masses(n_rows: int, d_pred: NDArray[Any] | None,
+                        d_values: list[int] | tuple[int, ...] | NDArray[Any], n_reference: int, *,
+                        prediction_weights: NDArray[np.floating] | None = None,
+                        choice_based_probs: list[float] | NDArray[np.floating] | None = None,
+                        ) -> NDArray[np.float64]:
+    """Return the total target weight for the population and each requested treatment subgroup."""
+    weights = mcf_tv.version_reference_weights(
+        n_rows, d_pred=d_pred, d_values=d_values, reference_index=0,
+        prediction_weights=prediction_weights, choice_based_probs=choice_based_probs)
+    masses = np.empty((n_reference, 1), dtype=np.float64)
+    masses[0, 0] = weights.sum()
+    if n_reference > 1:
+        if d_pred is None or n_reference != len(d_values) + 1:
+            raise ValueError('Treatment-specific IV effects require aligned prediction treatments.')
+        observed = np.asarray(d_pred).reshape(-1)
+        for index, treatment in enumerate(d_values, start=1):
+            masses[index, 0] = weights[observed == treatment].sum()
+    if not np.all(np.isfinite(masses)) or np.any(masses <= 0):
+        raise ValueError('Each requested IV reference population must have positive target mass.')
+    return masses
+
 
 def get_data_for_final_ate_estimation(data_df: pd.DataFrame,
                                       gen_cfg: 'GenCfg',
@@ -661,38 +812,50 @@ def get_data_for_final_ate_estimation(data_df: pd.DataFrame,
                                       var_cfg: 'VarCfg', *,
                                       ate: bool = True,
                                       need_count: bool = False,
-                                      ) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any], int]:
+                                      reference_treatment: str | None = None,
+                                      smooth_z: list[bool] | None = None,
+                                      ) -> tuple[NDArray[Any] | None, list[NDArray[Any]] | None,
+                                                 NDArray[Any] | None, int | None]:
     """Get data needed to compute final weight based estimates.
 
     Parameters
     ----------
     data_df : DataFrame. Contains prediction data.
+    gen_cfg : GenCfg dataclass. General parameters.
+    p_cfg : PCfg dataclass. Prediction parameters.
     var_cfg : VarCfg dataclass. Variables.
-    p_cfg : Dict. Parameters.
     ate : Boolean, optional. ATE or GATE estimation. Default is True (ATE).
-    need_count: Boolean. Need to count number of observations.
-    versions: Boolean. Treatment versions are also analysed.
+    need_count : Boolean. Need to count number of observations.
+    reference_treatment : Optional treatment variable defining the reference population.
+    smooth_z : Optional list of indicators for kernel-smoothed heterogeneity variables.
 
     Returns
     -------
-    d_at : Numpy array. Treatment.
-    z_dat : Numpy array. Heterogeneity variables.
-    x_tv_dat : Numpy array. Regressors for treatment versions.
+    d_dat : Numpy array. Treatment.
+    z_dat : List of Numpy arrays. Unsmoothed labels retain their original dtype.
     w_dat : Numpy array. External sampling weights.
-    obs: Int. Number of observations.
+    obs : Int. Number of observations.
 
     """
     obs = len(data_df.index) if need_count else None
     w_dat = data_df[var_cfg.w_name].to_numpy(copy=True) if gen_cfg.weighted else None
 
-    if ((var_cfg.d_name[0] in data_df.columns)
-            and (p_cfg.atet or p_cfg.gatet or p_cfg.choice_based_sampling)):
-        d_dat = np.int32(np.round(data_df[var_cfg.d_name].to_numpy(copy=True)))
+    # IV stage arms are instrument values; the target population is defined by observed treatment.
+    d_names = var_cfg.d_name if reference_treatment is None else [reference_treatment]
+    needs_treatment = p_cfg.atet or p_cfg.gatet or p_cfg.choice_based_sampling
+    if needs_treatment and d_names[0] in data_df.columns:
+        d_dat = np.int32(np.round(data_df[d_names].to_numpy(copy=True)))
     else:
         d_dat = None
 
-    if (ate is False) and (not var_cfg.z_name == []):
-        z_dat = data_df[var_cfg.z_name].to_numpy(copy=True)
+    if not ate and var_cfg.z_name:
+        z_dat = [data_df[name].to_numpy(copy=False) for name in var_cfg.z_name]
+        if smooth_z and any(smooth_z):
+            # Keep the common numeric precision previously used in kernel calculations.
+            kernel_dtype = np.result_type(*(column.dtype for column in z_dat))
+            for idx, smooth in enumerate(smooth_z):
+                if smooth:
+                    z_dat[idx] = z_dat[idx].astype(kernel_dtype, copy=False)
     else:
         z_dat = None
 
@@ -707,22 +870,22 @@ def dose_response_figure(y_name: str, d_name: str,
                          p_cfg: dict,
                          with_output: bool = True,
                          ) -> None:
-    """Plot the average dose response curve."""
-    titel = 'Dose response relative to non-treated: ' + y_name + ' ' + d_name
-    file_title = 'DR_rel_treat0' + y_name + d_name
+    """Plot average effects between adjacent doses at their upper endpoints."""
+    titel = 'Average effect between adjacent doses: ' + y_name + ' ' + d_name
+    file_title = 'DR_adjacent' + y_name + d_name
     cint = norm.ppf(p_cfg.ci_level + 0.5 * (1 - p_cfg.ci_level))
     upper = effects + stderr * cint
     lower = effects - stderr * cint
     label_ci = f'{p_cfg.ci_level:2.0%}-CI'
-    label_m, label_0, line_0 = 'ADR', '_nolegend_', '_-k'
+    label_m, label_0, line_0 = 'ATE', '_nolegend_', '_-k'
     zeros = np.zeros_like(effects)
     file_name_jpeg = p_cfg.paths['ate_iate_fig_pfad_jpeg'] / f'{file_title}.jpeg'
     file_name_pdf = p_cfg.paths['ate_iate_fig_pfad_pdf'] / f'{file_title}.pdf'
     file_name_csv = p_cfg.paths['ate_iate_fig_pfad_csv'] / f'{file_title}plotdat.csv'
     fig, axs = plt.subplots()
     axs.set_title(titel.replace('vs', ' vs '))
-    axs.set_ylabel("Average dose response (relative to 0)")
-    axs.set_xlabel('Treatment level')
+    axs.set_ylabel('Average effect between adjacent doses')
+    axs.set_xlabel('Dose (upper endpoint)')
     axs.plot(d_values, effects, label=label_m, color='b')
     axs.plot(d_values, zeros, line_0, label=label_0)
     axs.fill_between(d_values, upper, lower, alpha=0.3, color='b', label=label_ci)

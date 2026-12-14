@@ -16,7 +16,9 @@ try:
 except (ImportError, OSError):
     torch = None  # type: ignore[assignment]
 
+from mcf import mcf_version_inference as mcf_vi
 from mcf import mcf_cuda as mcf_c
+from mcf.mcf_estimation import joint_d_values
 from mcf import mcf_print_stats as mcf_ps
 
 if TYPE_CHECKING:
@@ -26,7 +28,7 @@ if TYPE_CHECKING:
 
 def compute_inference_cuda(estimate: torch.Tensor,
                            variance: torch.Tensor, *,
-                           var_floor: float = 1e-6,
+                           var_floor: float = 0.0,
                            ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute inference, CUDA version."""
     est = estimate.to(dtype=torch.float64 if estimate.dtype == torch.float64 else estimate.dtype)
@@ -46,35 +48,33 @@ def compute_inference_cuda(estimate: torch.Tensor,
 
 
 def joint_d_values_cuda(main_values: list[int] | torch.Tensor,
-                        sub_values: list[list[int]] | torch.Tensor,
+                        sub_values: list[list[int] | torch.Tensor] | torch.Tensor,
                         as_string: bool = False,
                         ) -> list[int] | list[str]:
-    """Create joint labels of main and subtreatments."""
-    main_vals = main_values.tolist() if isinstance(main_values, torch.Tensor) else main_values
-    sub_vals = sub_values.tolist() if isinstance(sub_values, torch.Tensor) else sub_values
+    """Use the CPU contrast codes for treatment-version values supplied as lists or tensors."""
+    def integer_list(values: list[int] | torch.Tensor) -> list[int]:
+        """Copy a tensor group to the host once before converting its labels."""
+        if torch is not None and isinstance(values, torch.Tensor):
+            values = values.tolist()
+        return [int(value) for value in values]
 
-    if as_string:
-        return [f'{main_val}_{sub_val}'
-                for main_idx, main_val in enumerate(main_vals)
-                for sub_val in sub_vals[main_idx]
-                ]
-
-    return [main_val * 1000 + sub_val
-            for main_idx, main_val in enumerate(main_vals)
-            for sub_val in sub_vals[main_idx]
-            ]
+    if torch is not None and isinstance(sub_values, torch.Tensor):
+        sub_values = sub_values.tolist()
+    main_vals = integer_list(main_values)
+    sub_vals = [integer_list(group) for group in sub_values]
+    return joint_d_values(main_vals, sub_vals, as_string=as_string)
 
 
-def effect_from_potential_cuda(
-        pot_y: torch.Tensor,
-        pot_y_var: torch.Tensor,
+def effect_from_potential_cuda(pot_y: torch.Tensor,
+        pot_y_var: torch.Tensor | mcf_vi.VersionVariance | None,
         d_values_in: list[int | float] | torch.Tensor, *,
         se_yes: bool = True,
         continuous: bool = False,
         return_comparison: bool = True,
         sequential: bool = False,
         sequential_dic: dict | None = None,
-        d_sub_values: list[list[int]] | torch.Tensor | None = None,
+        effect_var: torch.Tensor | None = None,
+        d_sub_values: list[list[int] | torch.Tensor] | torch.Tensor | None = None,
         ) -> tuple[torch.Tensor,
                    torch.Tensor | None,
                    torch.Tensor | None,
@@ -88,7 +88,13 @@ def effect_from_potential_cuda(
     d_values = d_values_in if d_sub_values is None else joint_d_values_cuda(
         d_values_in, d_sub_values)
 
-    d_vals = torch.as_tensor(d_values, device=device)
+    label_dtype = torch.int64 if d_sub_values is not None else None
+    d_vals = torch.as_tensor(d_values, dtype=label_dtype, device=device)
+
+    if effect_var is not None and (continuous or sequential):
+        raise ValueError('Explicit effect variances require discrete treatment contrasts.')
+    if effect_var is not None and effect_var.shape != (len(d_values) * (len(d_values)-1) // 2,):
+        raise ValueError('Incorrect effect variance shape or comparison count.')
 
     if sequential:
         if continuous:
@@ -121,7 +127,7 @@ def effect_from_potential_cuda(
     if continuous:
         est = pot_y[1:] - pot_y[:-1]
         if se_yes:
-            var = torch.clamp(pot_y_var[1:] + pot_y_var[:-1], min=0)
+            var = mcf_vi.adjacent_effect_variance(pot_y_var)
             stderr, t_val, p_val = compute_inference_cuda(est, var)
         else:
             stderr = t_val = p_val = None
@@ -138,7 +144,7 @@ def effect_from_potential_cuda(
     est = pot_y[jnd] - pot_y[idx]
 
     if se_yes:
-        var = pot_y_var[jnd] + pot_y_var[idx]
+        var = mcf_vi.effect_variance(pot_y_var) if effect_var is None else effect_var
         stderr, t_val, p_val = compute_inference_cuda(est, var)
     else:
         stderr = t_val = p_val = None
@@ -159,6 +165,7 @@ def weight_var_cuda(w0_dat: torch.Tensor,
                     p_cfg: 'PCfg', *,
                     normalize: bool = True,
                     w_for_diff: torch.Tensor | None = None,
+                    w_reference: torch.Tensor | None = None,
                     bootstrap: int = 0,
                     keep_some_0: bool = False,
                     se_yes: bool = True,
@@ -167,10 +174,38 @@ def weight_var_cuda(w0_dat: torch.Tensor,
                     zero_tol: float = 1e-10,
                     sum_tol: float = 1e-8,
                     residual_dat: torch.Tensor | None = None,
+                    auxiliary_residuals: bool = False,
+                    keep_point_weights: bool = False,
                     seed: int = 123345,
                     min_obs: int = 5,
                     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
-    """Generate the weight-based variance (CUDA version)."""
+    """Generate weight-based variance, matching the CPU ratio linearization.
+
+    Analytic SEs of normalized means use outcomes centered at their weighted mean.
+    Point estimates use the original outcomes. With w_reference, use joint
+    ratio linearization for a difference of normalized means. IV-scaled
+    weights retain their existing variance calculation. Supplied analytic residuals
+    instead use squared final weights, including final difference weights for a contrast.
+    keep_point_weights retains all supplied coefficients for the point estimate only;
+    variance filtering and its nonparametric regression sample remain unchanged.
+    """
+    if w_reference is not None:
+        if normalize or w_for_diff is not None:
+            raise ValueError('Contrast inference requires normalize=False and w_for_diff=None.')
+        return weight_var_contrast_cuda(w0_dat, y0_dat, cl_dat, p_cfg, w_reference,
+                                       bootstrap=bootstrap, keep_some_0=keep_some_0,
+                                       se_yes=se_yes, keep_all=keep_all, precision=precision,
+                                       zero_tol=zero_tol, sum_tol=sum_tol,
+                                       residual_dat=residual_dat, seed=seed, min_obs=min_obs)
+
+    if (p_cfg.cluster_std and cl_dat is not None and bootstrap < 1
+            and w_for_diff is None):
+        return weight_var_clustered_cuda(w0_dat, y0_dat, cl_dat, p_cfg,
+                                         normalize=normalize, keep_some_0=keep_some_0,
+                                         se_yes=se_yes, keep_all=keep_all, precision=precision,
+                                         zero_tol=zero_tol, sum_tol=sum_tol,
+                                         residual_dat=residual_dat, seed=seed, min_obs=min_obs)
+
     mcf_c.require_torch()  # Raises error if torch import failed
     device = w0_dat.device
     dtype = mcf_c.tdtype('float', precision)
@@ -214,15 +249,13 @@ def weight_var_cuda(w0_dat: torch.Tensor,
 
     w_ret = w_dat.clone()
 
-    if (residual_vec is not None and bootstrap < 2
-            and torch.any(torch.abs(w_dat * residual_vec) > zero_tol)):
-        # Versions estimator
+    if residual_vec is not None and bootstrap < 2 and not auxiliary_residuals:
+        if residual_vec.numel() != w_dat.numel() or y_dat.numel() != w_dat.numel():
+            raise ValueError('Residuals, weights, and outcomes must have equal length.')
+        # Preserve the established regression-residual estimate and arithmetic.
         est = torch.dot(w_dat, y_dat.reshape(-1))
-        if se_yes:
-            var = torch.dot(w_dat ** 2, residual_vec ** 2) # Variance formula for OLS & Ridge
-            return  est, var, w_ret
-
-        return  est, None, w_ret
+        var = torch.dot(w_dat ** 2, residual_vec ** 2) if se_yes else None
+        return est, var, w_ret
 
     if (not se_yes) and (bootstrap < 1) and (not p_cfg.cond_var) and (not p_cfg.cluster_std):
         est = torch.dot(w_dat, y_dat.reshape(-1))
@@ -272,7 +305,18 @@ def weight_var_cuda(w0_dat: torch.Tensor,
     y_use = y_use.reshape(-1)
 
     obs = int(w_dat2.numel())
-    est = torch.dot(w_dat2, y_use.reshape(-1))
+    est = (torch.dot(w_dat, y_dat.reshape(-1)) if keep_point_weights
+           else torch.dot(w_dat2, y_use.reshape(-1)))
+
+    if residual_vec is not None and bootstrap < 2 and auxiliary_residuals:
+        if residual_vec.numel() != w_dat.numel() or y_dat.numel() != w_dat.numel():
+            raise ValueError('Residuals, weights, and outcomes must have equal length.')
+        # Use all final weights for the noise variance, independently of point filtering.
+        if se_yes:
+            weighted_residual = w_dat.to(torch.float64) * residual_vec.to(torch.float64)
+            var = torch.dot(weighted_residual, weighted_residual)
+            return est, var, w_ret
+        return est, None, w_ret
 
     if obs < min_obs:
         variance = torch.full_like(est, float('nan')) if se_yes else None
@@ -322,12 +366,10 @@ def weight_var_cuda(w0_dat: torch.Tensor,
                                         )
                 w_b = w_dat2[idx].clone()
                 if normalize:
-                    sum_w_b = w_b.sum().abs()
-                    sum_w_b_val = float(sum_w_b)
-                    close_zero = sum_w_b_val < sum_tol
-                    close_one = abs(sum_w_b_val - 1.0) < sum_tol
-                    if not (close_zero or close_one):
-                        w_b = w_b / sum_w_b
+                    sum_w_b = w_b.sum()
+                    if abs(float(sum_w_b)) <= sum_tol:
+                        return est, torch.full_like(est, float('nan')), w_ret
+                    w_b = w_b / sum_w_b
 
                 est_b[b_idx] = torch.dot(w_b, y_use[idx])
 
@@ -335,18 +377,23 @@ def weight_var_cuda(w0_dat: torch.Tensor,
 
         # Analytic SE
         else:
+            y_var = y_use
+            sum_w_var = w_dat2.sum()
+            if normalize and abs(float(sum_w_var)) > sum_tol:
+                # Linearize the normalized mean: w_i * (y_i - weighted_mean).
+                # Subtract an anchor first to avoid cancellation for large outcome levels.
+                y_var = y_var - y_var[0]
+                y_var = y_var - torch.dot(w_dat2, y_var) / sum_w_var
             if p_cfg.cond_var:
-                sort_ind = torch.argsort(w_dat2)
-                y_s = y_use[sort_ind]
+                sort_ind = torch.argsort(w_dat2, stable=True)
+                y_s = y_var[sort_ind]
                 w_s = w_dat2[sort_ind]
 
                 if p_cfg.knn:
                     k = int(round(p_cfg.knn_const * sqrt(obs) * 2.0))
                     k = max(p_cfg.knn_min_k, min(k, obs // 2))
 
-                    exp_y_cond_w, var_y_cond_w = moving_avg_mean_var_cuda(y_s, k,
-                                                                          precision=precision,
-                                                                          )
+                    exp_y_cond_w, var_y_cond_w = knn_weight_moments_cuda(y_s, w_s, k)
                 else:
                     band = bandwidth_nw_rule_of_thumb_cuda(w_s,
                                                            kernel=p_cfg.nw_kern, zero_tol=zero_tol,
@@ -362,11 +409,252 @@ def weight_var_cuda(w0_dat: torch.Tensor,
                 variance = variance + obs * torch.var(w_s * exp_y_cond_w, unbiased=False)
                 variance = variance * obs / (obs - 1)
             else:
-                variance = obs * torch.var(w_dat2 * y_use.reshape(-1), unbiased=False)
+                variance = obs * torch.var(w_dat2 * y_var, unbiased=False)
                 variance = variance * obs / (obs - 1)
     else:
         variance = None
 
+    return est, variance, w_ret
+
+
+def weight_var_clustered_cuda(w0_dat: torch.Tensor,
+                              y_dat: torch.Tensor,
+                              cl_dat: torch.Tensor,
+                              p_cfg: 'PCfg', *,
+                              normalize: bool = True,
+                              keep_some_0: bool = False,
+                              se_yes: bool = True,
+                              keep_all: bool = False,
+                              precision: int = 32,
+                              zero_tol: float = 1e-10,
+                              sum_tol: float = 1e-8,
+                              residual_dat: torch.Tensor | None = None,
+                              seed: int = 123345,
+                              min_obs: int = 5,
+                              ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    """Compute analytical clustered inference from cluster contributions, matching CPU."""
+    mcf_c.require_torch()
+    device = w0_dat.device
+    dtype = mcf_c.tdtype('float', precision)
+    weights = w0_dat.to(device=device, dtype=dtype).reshape(-1)
+    outcome = y_dat.to(device=device, dtype=dtype).reshape(-1)
+    clusters = cl_dat.to(device=device).reshape(-1)
+    if weights.numel() != outcome.numel() or weights.numel() != clusters.numel():
+        raise ValueError('Weights, outcomes and cluster indicators must have equal length.')
+    residual = (None if residual_dat is None
+                else residual_dat.to(device=device, dtype=dtype).reshape(-1))
+    if residual is not None and residual.numel() != weights.numel():
+        raise ValueError('Residuals must contain one value per observation.')
+
+    cluster_values, inverse = torch.unique(clusters, return_inverse=True)
+    no_clusters = int(cluster_values.numel())
+    nonzero = weights.abs() > zero_tol
+    selected = inverse[nonzero]
+    weights, outcome = weights[nonzero], outcome[nonzero]
+    sum_weights = weights.sum()
+    valid_total = abs(float(sum_weights)) > sum_tol
+    if normalize and valid_total:
+        weights = weights / sum_weights
+
+    def aggregate(values: torch.Tensor) -> torch.Tensor:
+        result = torch.zeros(no_clusters, device=device, dtype=dtype)
+        return result.scatter_add_(0, selected, values)
+
+    w_ret = aggregate(weights)
+    est = torch.dot(weights, outcome)
+    if not se_yes:
+        return est, None, w_ret
+    if not weights.numel() or (normalize and not valid_total):
+        return est, torch.full_like(est, float('nan')), w_ret
+
+    if residual is not None:
+        residual = residual[nonzero]
+        if torch.any((weights * residual).abs() > zero_tol):
+            scores = aggregate(weights * residual)
+            return est, torch.dot(scores, scores), w_ret
+
+    observed = torch.zeros(no_clusters, device=device, dtype=torch.bool)
+    observed[selected] = True
+    keep = torch.ones_like(observed) if keep_all else observed
+    if keep_some_0 and not keep_all:
+        zeros = torch.nonzero(~keep, as_tuple=False).reshape(-1)
+        count = min(int(zeros.numel()), round(0.05 * no_clusters))
+        if count:
+            generator = torch.Generator(device=device)
+            generator.manual_seed(seed)
+            positions = torch.randperm(zeros.numel(), generator=generator, device=device)[:count]
+            keep[zeros[positions]] = True
+    obs = int(keep.sum())
+    if obs < max(2, min_obs):
+        return est, torch.full_like(est, float('nan')), w_ret
+
+    if normalize:
+        centered = outcome - outcome[0]
+        centered = centered - torch.dot(weights, centered) / weights.sum()
+        contributions = weights * centered
+    else:
+        contributions = weights * outcome
+    scores = aggregate(contributions)[keep]
+    coordinate = w_ret[keep].clone()
+    if p_cfg.cond_var and float(coordinate.max() - coordinate.min()) > zero_tol:
+        if float(coordinate[torch.argmax(coordinate.abs())]) < 0:
+            coordinate = -coordinate
+        order = torch.argsort(coordinate, stable=True)
+        scores, coordinate = scores[order], coordinate[order]
+        if p_cfg.knn:
+            k = int(round(p_cfg.knn_const * sqrt(obs) * 2))
+            k = max(p_cfg.knn_min_k, min(k, obs // 2))
+            mean_cond, var_cond = knn_weight_moments_cuda(scores, coordinate, k)
+        else:
+            bandwidth = (bandwidth_nw_rule_of_thumb_cuda(
+                coordinate, kernel=p_cfg.nw_kern, zero_tol=zero_tol) * p_cfg.nw_bandw)
+            mean_cond = nadaraya_watson_cuda(
+                scores, coordinate, coordinate, p_cfg.nw_kern, bandwidth, zero_tol=zero_tol)
+            var_cond = nadaraya_watson_cuda(
+                (scores - mean_cond)**2, coordinate, coordinate, p_cfg.nw_kern, bandwidth,
+                zero_tol=zero_tol)
+        variance = var_cond.clamp_min(0.0).sum() + obs * torch.var(mean_cond, unbiased=False)
+    else:
+        variance = obs * torch.var(scores, unbiased=False)
+    variance = variance * obs / (obs - 1)
+    return est, variance, w_ret
+
+
+
+def weight_var_contrast_cuda(w_diff: torch.Tensor,
+                             y_dat: torch.Tensor,
+                             cl_dat: torch.Tensor | None,
+                             p_cfg: 'PCfg',
+                             w_reference: torch.Tensor, *,
+                             bootstrap: int = 0,
+                             keep_some_0: bool = False,
+                             se_yes: bool = True,
+                             keep_all: bool = False,
+                             precision: int = 32,
+                             zero_tol: float = 1e-10,
+                             sum_tol: float = 1e-8,
+                             residual_dat: torch.Tensor | None = None,
+                             seed: int = 123345,
+                             min_obs: int = 5,
+                             ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    """Compute the joint contrast variance on the input tensor's device.
+
+    Match weight_var_contrast, including joint resampling, component normalization,
+    conditional moments of linearized contributions and aggregation by cluster.
+    """
+    mcf_c.require_torch()
+    device, dtype = w_diff.device, mcf_c.tdtype('float', precision)
+    w_diff = w_diff.to(device=device, dtype=dtype).reshape(-1)
+    w_b = w_reference.to(device=device, dtype=dtype).reshape(-1)
+    y_dat = y_dat.to(device=device, dtype=dtype).reshape(-1)
+    if w_diff.shape != w_b.shape or w_diff.shape != y_dat.shape:
+        raise ValueError('Contrast weights, reference weights and outcomes must have equal length.')
+    cl_use = None if cl_dat is None else cl_dat.to(device=device).reshape(-1)
+    if cl_use is not None and cl_use.numel() != y_dat.numel():
+        raise ValueError('Cluster indicators and outcomes must have equal length.')
+
+    w_a = w_diff + w_b
+    est = torch.dot(w_diff, y_dat)
+    w_ret = w_diff.clone()
+    clustered = p_cfg.cluster_std and cl_use is not None
+    if clustered and bootstrap < 2:
+        clusters, inverse_all = torch.unique(cl_use, return_inverse=True)
+        w_ret = torch.zeros(clusters.numel(), device=device, dtype=dtype)
+        w_ret.scatter_add_(0, inverse_all, w_diff)
+    if not se_yes:
+        return est, None, w_ret
+    if residual_dat is not None and bootstrap < 2:
+        residual = residual_dat.to(device=device, dtype=torch.float64).reshape(-1)
+        if residual.numel() != w_diff.numel():
+            raise ValueError('Residuals and contrast weights must have equal length.')
+        contribution = w_diff.to(torch.float64) * residual
+        if clustered:
+            cluster_contribution = torch.zeros(clusters.numel(), device=device,
+                                               dtype=torch.float64)
+            cluster_contribution.scatter_add_(0, inverse_all, contribution)
+            contribution = cluster_contribution
+        return est, torch.dot(contribution, contribution), w_ret
+    if not bool(torch.any(w_diff != 0)):
+        variance = 0.0 if abs(float(w_b.sum())) > sum_tol else float('nan')
+        return est, torch.full_like(est, variance), w_ret
+
+    keep = torch.ones_like(w_diff, dtype=torch.bool) if keep_all else (
+        (w_a.abs() > zero_tol) | (w_b.abs() > zero_tol))
+    if keep_some_0 and not keep_all:
+        zeros = torch.nonzero(~keep, as_tuple=False).reshape(-1)
+        count = min(zeros.numel(), round(0.05 * w_diff.numel()))
+        if count:
+            generator_keep = torch.Generator(device=device)
+            generator_keep.manual_seed(seed)
+            order = torch.randperm(zeros.numel(), generator=generator_keep, device=device)
+            keep[zeros[order[:count]]] = True
+    w_a, w_b, y_use = w_a[keep], w_b[keep], y_dat[keep]
+    difference = w_diff[keep]
+    if not y_use.numel():
+        return est, torch.full_like(est, float('nan')), w_ret
+
+    y_use = y_use - y_use[0]
+    ay, by = w_a * y_use, w_b * y_use
+    if clustered:
+        clusters, inverse = torch.unique(cl_use[keep], return_inverse=True)
+        count = clusters.numel()
+        a_cluster = torch.zeros(count, device=device, dtype=dtype)
+        b_cluster = torch.zeros_like(a_cluster)
+        ay_cluster = torch.zeros_like(a_cluster)
+        by_cluster = torch.zeros_like(a_cluster)
+        diff_cluster = torch.zeros_like(a_cluster)
+        a_cluster.scatter_add_(0, inverse, w_a)
+        b_cluster.scatter_add_(0, inverse, w_b)
+        ay_cluster.scatter_add_(0, inverse, ay)
+        by_cluster.scatter_add_(0, inverse, by)
+        diff_cluster.scatter_add_(0, inverse, difference)
+        w_a, w_b, ay, by = a_cluster, b_cluster, ay_cluster, by_cluster
+        difference = diff_cluster
+
+    obs = w_a.numel()
+    sum_a, sum_b = w_a.sum(), w_b.sum()
+    if (obs < max(2, min_obs)
+            or abs(float(sum_a)) <= sum_tol or abs(float(sum_b)) <= sum_tol):
+        return est, torch.full_like(est, float('nan')), w_ret
+
+    if bootstrap > 1:
+        generator = torch.Generator(device=device)
+        generator.manual_seed(seed)
+        estimates = torch.empty(bootstrap, device=device, dtype=dtype)
+        for idx in range(bootstrap):
+            sample = torch.randint(0, obs, (obs,), generator=generator, device=device)
+            den_a, den_b = w_a[sample].sum(), w_b[sample].sum()
+            if abs(float(den_a)) <= sum_tol or abs(float(den_b)) <= sum_tol:
+                return est, torch.full_like(est, float('nan')), w_ret
+            estimates[idx] = (sum_a * ay[sample].sum() / den_a
+                              - sum_b * by[sample].sum() / den_b)
+        return est, torch.var(estimates, unbiased=False), w_ret
+
+    mean_a, mean_b = ay.sum() / sum_a, by.sum() / sum_b
+    influence = (ay - w_a * mean_a) - (by - w_b * mean_b)
+    if p_cfg.cond_var and float(difference.max() - difference.min()) > zero_tol:
+        # Match the CPU orientation for invariance to reversing the contrast.
+        if float(difference[torch.argmax(difference.abs())]) < 0:
+            difference = -difference
+        order = torch.argsort(difference, stable=True)
+        influence, difference = influence[order], difference[order]
+        if p_cfg.knn:
+            k = int(round(p_cfg.knn_const * sqrt(obs) * 2))
+            k = max(p_cfg.knn_min_k, min(k, obs // 2))
+            mean_cond, var_cond = knn_weight_moments_cuda(
+                influence, difference, k, weight_scale=(w_a.abs() + w_b.abs())[order])
+        else:
+            bandwidth = (bandwidth_nw_rule_of_thumb_cuda(
+                difference, kernel=p_cfg.nw_kern, zero_tol=zero_tol) * p_cfg.nw_bandw)
+            mean_cond = nadaraya_watson_cuda(
+                influence, difference, difference, p_cfg.nw_kern, bandwidth, zero_tol=zero_tol)
+            var_cond = nadaraya_watson_cuda(
+                (influence - mean_cond)**2, difference, difference, p_cfg.nw_kern, bandwidth,
+                zero_tol=zero_tol)
+        variance = var_cond.clamp_min(0.0).sum() + obs * torch.var(mean_cond, unbiased=False)
+    else:
+        variance = obs * torch.var(influence, unbiased=False)
+    variance = variance * obs / (obs - 1)
     return est, variance, w_ret
 
 
@@ -546,6 +834,64 @@ def aggregate_cluster_nonzero_w_cuda(cl_dat: torch.Tensor,
     return w_agg, y_agg, w2_agg, y2_agg, r_agg
 
 
+def knn_weight_moments_cuda(data: torch.Tensor, coordinate: torch.Tensor, k: int, *,
+                            weight_scale: torch.Tensor | None = None,
+                            ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Estimate conditional moments from full tied neighbourhoods on the current device."""
+    n = data.numel()
+    q = coordinate.to(torch.float64).contiguous()
+    values = data.to(torch.float64)
+    scale = q.abs() if weight_scale is None else weight_scale.to(torch.float64)
+    if weight_scale is not None:
+        # Equal conditioning coefficients must share their numerical resolution.
+        groups, counts = torch.unique_consecutive(q, return_counts=True)
+        if groups.numel() < n:
+            scale = torch.segment_reduce(scale, 'max', lengths=counts).repeat_interleave(counts)
+    radius = torch.finfo(torch.float32).eps * scale
+    lower, upper = q - radius, q + radius
+    # Equal opposite extremes have no unique sign convention. Keep their windows symmetric.
+    symmetric = (q[0] < 0) & (q[-1] > 0) & ((q[0] + q[-1]).abs() <= radius[0] + radius[-1])
+    # Stop at directly overlapping intervals. Pairwise overlap is not transitive.
+    left = torch.searchsorted(upper.cummax(dim=0).values, lower)
+    right = torch.searchsorted(lower.flip((0,)).cummin(dim=0).values.flip((0,)), upper,
+                               right=True) - 1
+    middle = left + right  # Twice the midrank.
+    k = min(k, n)
+    width = (k + symmetric * ((middle - k + 1) % 2)).clamp(max=n)
+    start = torch.where(symmetric, (middle - width + 1) // 2, middle // 2 - (k - 1) // 2)
+    start = torch.minimum(start.clamp_min(0), n - width)
+    stop = right[start + width - 1] + 1
+    start = left[start]
+    length = stop - start
+
+    anchor = values.median()
+    centered = values - anchor
+    sums = torch.cat((values.new_zeros(1), centered.cumsum(dim=0)))
+    squares = torch.cat((values.new_zeros(1), centered.square().cumsum(dim=0)))
+    mean = (sums[stop] - sums[start]) / length
+    variance = (squares[stop] - squares[start]) / length - mean.square()
+    # A large earlier outcome or a nearly constant window can exhaust prefix-sum precision.
+    unstable = variance <= (32 * sqrt(torch.finfo(torch.float64).eps) * squares[stop] / length)
+    mean = mean + anchor
+    if unstable.any():
+        changes = torch.cat((start.new_zeros(1), (values[1:] != values[:-1]).cumsum(dim=0)))
+        flat = unstable & (changes[stop - 1] == changes[start])
+        mean[flat], variance[flat] = values[start[flat]], 0
+        repair = unstable & ~flat
+        bounds = torch.stack((start[repair], stop[repair]), dim=1)
+        unique, inverse = torch.unique(bounds, dim=0, return_inverse=True)
+        if unique.numel():
+            means, variances = [], []
+            for lo, hi in unique.tolist():
+                part = values[lo:hi]
+                var, avg = torch.var_mean(part - part[0], unbiased=False)
+                means.append(avg + part[0])
+                variances.append(var)
+            mean[repair] = torch.stack(means)[inverse]
+            variance[repair] = torch.stack(variances)[inverse]
+    return mean.to(data.dtype), variance.clamp_min(0).to(data.dtype)
+
+
 def moving_avg_mean_var_cuda(data: torch.Tensor,
                              k: int,
                              mean_and_var: bool = True,
@@ -694,12 +1040,7 @@ def nadaraya_watson_cuda(y_dat: torch.Tensor,
     estimate : Tensor. Estimated quantity.
 
     """
-    mcf_c.require_torch()
-    f_yx = kernel_density_y_cuda(y_dat, x_dat, grid, kernel, bandwidth)
-    f_x = kernel_density_cuda(x_dat, grid, kernel, bandwidth)
-    f_x = torch.clamp(f_x, min=zero_tol)
-
-    return f_yx / f_x
+    return _kernel_grid_cuda(x_dat, grid, kernel, bandwidth, y_dat=y_dat, min_density=zero_tol)
 
 
 def kernel_density_cuda(data: torch.Tensor,
@@ -720,32 +1061,7 @@ def kernel_density_cuda(data: torch.Tensor,
     -------
     f_grid : Tensor, shape (m,). Estimated density at grid points.
     """
-    mcf_c.require_torch()
-    # Ensure 1d
-    data = data.reshape(-1)
-    grid = grid.reshape(-1)
-
-    device = data.device
-    dtype = data.dtype
-
-    # Move grid to same device/dtype as data (no cost if already there)
-    grid = grid.to(device=device, dtype=dtype)
-
-    # Bandwidth as scalar tensor on same device/dtype
-    bw = torch.as_tensor(bandwidth, device=device, dtype=dtype)
-    if bw <= 0:
-        raise ValueError(f'Bandwidth must be positive, got {float(bw)}.')
-
-    # differ has shape (n, m)
-    differ = data.unsqueeze(1) - grid.unsqueeze(0)
-
-    # Kernel evaluation; expects tensor on correct device
-    y_dach_i = kernel_proc_cuda(differ / bw, kernel)
-
-    # Average over observations and divide by bandwidth
-    f_grid = y_dach_i.mean(dim=0) / bw
-
-    return f_grid
+    return _kernel_grid_cuda(data, grid, kernel, bandwidth)
 
 
 def kernel_density_y_cuda(y_dat: torch.Tensor,
@@ -758,58 +1074,67 @@ def kernel_density_y_cuda(y_dat: torch.Tensor,
 
     Parameters
     ----------
-    y_dat : Tensor, shape (n,) or (n, q). Dependent variable.
-    x_dat : Tensor, shape (n,). Independent variable.
-    grid : Tensor, shape (m,) or (m, 1). Evaluation grid.
+    y_dat : Tensor with one row per observation. Weights can be shared across grid points
+        or supplied separately for each point. One grid point also accepts multiple columns.
+    x_dat : Tensor with one coordinate per observation.
+    grid : Tensor of evaluation points.
     kernel : int. 1: Epanechnikov, 2: Gaussian.
-    bandwidth : float or 0-dim tensor. Bandwidth.
+    bandwidth : Positive scalar.
 
     Returns
     -------
-    f_grid : Tensor, shape (m,) if y_dat was 1d, else (m, q).
+    Tensor of weighted densities, with the original scalar result for two 1d inputs of
+    observations and one grid point.
     """
+    result = _kernel_grid_cuda(x_dat, grid, kernel, bandwidth, y_dat=y_dat)
+    return result.squeeze(-1) if y_dat.ndim == 1 else result
+
+
+def _kernel_grid_cuda(data: torch.Tensor, grid: torch.Tensor, kernel: int,
+                      bandwidth: float | torch.Tensor, *, y_dat: torch.Tensor | None = None,
+                      min_density: float | None = None) -> torch.Tensor:
+    """Evaluate each grid block once for the density, weighted density or their ratio."""
     mcf_c.require_torch()
-    # Ensure 1d x and grid
-    x = x_dat.reshape(-1)
-    grid = grid.reshape(-1)
-
-    if y_dat.ndim == 1:
-        y = y_dat.reshape(-1, 1)
-        squeeze_out = True
-    elif y_dat.ndim == 2:
-        y = y_dat
-        squeeze_out = False
-    else:
-        raise TypeError('y_dat must be 1d or 2d.')
-
-    if y.shape[0] != x.shape[0]:
-        raise ValueError('First dimension of y_dat and x_dat must match.')
-
-    device = x.device
-    dtype = x.dtype
-
-    # Move everything to same device/dtype
-    x = x.to(device=device, dtype=dtype)
-    grid = grid.to(device=device, dtype=dtype)
-    y = y.to(device=device, dtype=dtype)
-
-    bw = torch.as_tensor(bandwidth, device=device, dtype=dtype,)
+    x = data.reshape(-1)
+    grid = grid.reshape(-1).to(x)
+    bw = torch.as_tensor(bandwidth, device=x.device, dtype=x.dtype)
     if bw <= 0:
         raise ValueError(f'Bandwidth must be positive, got {float(bw)}.')
+    if y_dat is not None:
+        if y_dat.ndim not in (1, 2):
+            raise TypeError('y_dat must be 1d or 2d.')
+        if y_dat.shape[0] != x.numel():
+            raise ValueError('First dimension of y_dat and x_dat must match.')
+        y = y_dat.unsqueeze(1) if y_dat.ndim == 1 else y_dat
+        n_grid = y.shape[1] if grid.numel() == 1 else grid.numel()
+        y = y.to(x).expand(-1, n_grid)
+    else:
+        n_grid, y = grid.numel(), None
 
-    # differ has shape (n_obs, n_grid)
-    differ = x.unsqueeze(1) - grid.unsqueeze(0)
-
-    y_dach_i = kernel_proc_cuda(differ / bw, kernel)
-
-    # y_dach_i: (n, m), y: (n, q)  -> broadcasting ok
-    # mean over observations (dim 0)
-    f_grid = (y_dach_i * y).mean(dim=0) / bw
-
-    if squeeze_out:
-        f_grid = f_grid.squeeze(-1)
-
-    return f_grid
+    # Limit one kernel matrix to 4 MiB, or one donor column for very large samples.
+    dtype = x.dtype if x.is_floating_point() else torch.get_default_dtype()
+    result = torch.empty(n_grid, device=x.device, dtype=dtype)
+    bytes_per_column = max(1, x.numel()) * result.element_size()
+    block_size = max(1, (4 * 1024**2) // bytes_per_column)
+    shared_weights = None
+    if grid.numel() == 1 and n_grid > 1:
+        # All outcome columns at a single point share one column of kernel weights.
+        shared_weights = kernel_proc_cuda((x[:, None] - grid) / bw, kernel)
+    for start in range(0, max(1, n_grid), block_size):
+        cols = slice(start, start + block_size)
+        weights = shared_weights
+        if weights is None:
+            weights = kernel_proc_cuda((x[:, None] - grid[cols]) / bw, kernel)
+        if y is None:
+            result[cols] = weights.mean(dim=0) / bw
+        else:
+            weighted = (weights * y[:, cols]).mean(dim=0) / bw
+            if min_density is not None:
+                density = weights.mean(dim=0) / bw
+                weighted = weighted / density.clamp_min(min_density)
+            result[cols] = weighted
+        del weights
+    return result
 
 
 def kernel_proc_cuda(data: torch.Tensor, kernel: int) -> torch.Tensor:
@@ -845,10 +1170,11 @@ def kernel_proc_cuda(data: torch.Tensor, kernel: int) -> torch.Tensor:
 
 
 
-def analyse_weights_cuda(weights: torch.Tensor,
+def analyse_weights_cuda(weights: torch.Tensor | list[torch.Tensor],
                          title: str | None,
                          gen_cfg: 'GenCfg',
                          p_cfg: 'PCfg', *,
+                         n_total: int | None = None,
                          gen_tv_total_treat: int | None = None,
                          ate: bool = True,
                          continuous: bool = False,
@@ -867,7 +1193,7 @@ def analyse_weights_cuda(weights: torch.Tensor,
                                     ]:
     """Describe the weights (CUDA version)."""
     mcf_c.require_torch()
-    device = weights.device
+    device = weights[0].device if isinstance(weights, list) else weights.device
     float_dtype = mcf_c.tdtype('float', precision)
     int_dtype = mcf_c.tdtype('int', precision)
 
@@ -905,28 +1231,27 @@ def analyse_weights_cuda(weights: torch.Tensor,
     sum_larger = torch.zeros((no_of_treat, len(p_cfg.q_w)), device=device, dtype=float_dtype,)
     obs_larger = torch.zeros_like(sum_larger)
 
-    # Precompute row sums
-    sum_weights = weights.sum(dim=1)
-
     # Quantiles for "largest q" shares
     quantiles = torch.tensor([0.99, 0.95, 0.90], device=device, dtype=float_dtype,)
     few_obs_flag = False
 
     for j in range(no_of_treat):
-        sum_j = float(sum_weights[j])
+        row = weights[j]
+        total = row.sum()
+        sum_j = float(total)
 
         close_to_one = abs(sum_j - 1.0) < sum_tol
         close_to_zero = abs(sum_j) < zero_tol
 
         if (not (close_to_one or close_to_zero)) and (not iv):
-            w_j = weights[j] / sum_weights[j]
+            w_j = row / total
         else:
-            w_j = weights[j]
+            w_j = row
 
         # Positive / relevant weights (by absolute value > sum_tol)
         w_pos = w_j[torch.abs(w_j) > zero_tol]
         n_pos = int(w_pos.numel())
-        n_all = int(w_j.numel())
+        n_all = w_j.numel() if n_total is None else n_total
 
         nonzero[j] = n_pos
         equal_0[j] = n_all - n_pos
@@ -935,7 +1260,7 @@ def analyse_weights_cuda(weights: torch.Tensor,
             mean_nonzero[j] = w_pos.mean()
             std_pos[j] = w_pos.std(unbiased=False)
 
-            gini_all[j] = gini_coeff_pos_cuda(w_j, zero_tol=zero_tol)
+            gini_all[j] = gini_coeff_pos_cuda(w_j, zero_tol=zero_tol, n_total=n_all)
             gini_nonzero[j] = gini_coeff_pos_cuda(w_pos, zero_tol=zero_tol)
 
             w_pos_abs = w_pos.abs()
@@ -976,7 +1301,8 @@ def analyse_weights_cuda(weights: torch.Tensor,
             )
 
 
-def gini_coeff_pos_cuda(x_dat: torch.Tensor, zero_tol: float = 1e-10,) -> torch.Tensor:
+def gini_coeff_pos_cuda(x_dat: torch.Tensor, zero_tol: float = 1e-10, *,
+                        n_total: int | None = None) -> torch.Tensor:
     """Compute Gini coefficient of absolute tensor values."""
     mcf_c.require_torch()
 
@@ -987,7 +1313,9 @@ def gini_coeff_pos_cuda(x_dat: torch.Tensor, zero_tol: float = 1e-10,) -> torch.
         return torch.zeros((), device=x_flat.device, dtype=x_flat.dtype)
 
     x_sorted = torch.sort(x_flat).values
-    n_obs = x_sorted.numel()
-    ranks = torch.arange(1, n_obs + 1, device=x_flat.device, dtype=x_flat.dtype)
+    n_obs = x_sorted.numel() if n_total is None else n_total
+    # Implicit zeros precede every stored absolute weight in the sorted sample.
+    first_rank = n_obs - x_sorted.numel() + 1
+    ranks = torch.arange(first_rank, n_obs + 1, device=x_flat.device, dtype=x_flat.dtype)
 
     return 2 * torch.sum(ranks * x_sorted) / (n_obs * sss) - (n_obs + 1) / n_obs

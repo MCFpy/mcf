@@ -5,20 +5,53 @@ Created on Thu Aug  3 15:23:17 2023
 # -*- coding: utf-8 -*-
 @author: MLechner
 """
+from collections.abc import Iterable, Sequence
 from copy import deepcopy
-from itertools import combinations
-from math import comb
+from functools import lru_cache
+from itertools import combinations, count
+from numbers import Real
 from typing import Any, TYPE_CHECKING
 
 from numba import njit, prange
 import numpy as np
 from numpy.typing import NDArray
 from pandas import DataFrame
+from scipy.optimize import linprog
+from scipy.sparse import coo_matrix
 
 from mcf import mcf_print_stats as mcf_ps
 if TYPE_CHECKING:
     from mcf.optpolicy_main import OptimalPolicy
     from mcf.optpolicy_init import GenCfg, VarCfg, FairCfg, OtherCfg, PtCfg
+
+
+def merge_trees(*, tree_l: int | list[list], tree_r: int | list[list],
+                name_x_m: str, type_x_m: str, val_x: Real | set[Real],
+                _id_gen=count(1),
+                ) -> list[list]:
+    """Join the two search results. A terminal daughter stores its assigned treatment."""
+    parent = [next(_id_gen), None, None, None, 1, name_x_m, type_x_m, val_x, [None, None]]
+    tree = [parent]
+    for side, daughter in enumerate((tree_l, tree_r)):
+        if isinstance(daughter, list):
+            child = daughter[0].copy()
+            child[1] = parent[0]
+            parent[2 + side] = child[0]
+            parent[4] = 0
+            tree.append(child)
+            tree.extend(daughter[1:])
+        else:
+            parent[8][side] = int(daughter)
+    return tree
+
+
+def format_policy_tree_cutoff(value: float) -> str:
+    """Display four significant digits in decimal notation, retaining leading zeros."""
+    value = float(value)
+    if value == 0:
+        return '0'
+    return np.format_float_positional(value, precision=4, unique=False, fractional=False,
+                                     trim='-')
 
 
 def describe_tree(optp_: 'OptimalPolicy',
@@ -59,6 +92,8 @@ def describe_tree(optp_: 'OptimalPolicy',
             leaf_key = 'Leaf' + str(i) + str(j)
             tree_dic[leaf_key] = {'splits': deepcopy(splits[j]), 'treatment': int(treat[i][j])}
             txt += f'\nLeaf {i:d}{j:d}:  '
+            if not splits[j]:
+                txt += 'All observations'
             if fairness_corrected:
                 variables_leaf_name = []
 
@@ -91,7 +126,8 @@ def describe_tree(optp_: 'OptimalPolicy',
                     else:
                         txt += ' > '
                         tree_dic[leaf_key]['split_type'] = 'values are > than'
-                    txt += f'{splits_dic["cut-off or set"]:8.3f} '
+                    cutoff_text = format_policy_tree_cutoff(splits_dic['cut-off or set'])
+                    txt += f'{cutoff_text:>8} '
                     tree_dic[leaf_key]['cut-off or set'] = splits_dic['cut-off or set']
             txt += f'\nAlloc Treatment: {treat[i][j]:3d} '
             if obs is not None:
@@ -101,7 +137,7 @@ def describe_tree(optp_: 'OptimalPolicy',
                 tmp = score_val[i][j] / obs[i][j] - other_cfg.costs_of_treat[treat[i][j]]
                 txt += f'Avg.score-costs: {tmp:7.3f} '
 
-            if fairness_corrected:
+            if fairness_corrected and variables_leaf_name:
                 # Indices of obs in leaf
                 variables_leaf_name = list(set(variables_leaf_name))
                 idx = indx_in_leaf[i][j].to_numpy().reshape(-1)
@@ -125,7 +161,7 @@ def describe_tree(optp_: 'OptimalPolicy',
             txt += '\n' + '- ' * 50
     txt += ('\nNote: For ordered variables, conditions use the fitted split thresholds.'
             '\nValues equal to a threshold follow the <= branch; larger values follow the > branch.'
-            '\nThresholds are displayed rounded to three decimal places.'
+            '\nThresholds are displayed with four significant digits and leading zeros.'
             '\nUse the fitted tree for allocation when full numerical precision is required.'
             ) + '\n' + '-' * 100
     mcf_ps.print_mcf(gen_cfg, txt, summary=True)
@@ -244,8 +280,161 @@ def isinteger(floating: NDArray[Any]) -> bool:
     return np.all(np.abs(floating - np.round(floating)) < 1e-8)
 
 
-def automatic_cost(optp_: 'OptimalPolicy', data_df: DataFrame) -> list[float]:
-    """Compute costs that fulfill constraints."""
+def allocate_tied_rows(rows: NDArray[Any], counts: NDArray[Any],
+                       decision_data: DataFrame,
+                       ) -> NDArray[Any]:
+    """Split tied demand across treatments, keeping identical decisions together where possible."""
+    active = np.flatnonzero(counts)
+    assignment = np.repeat(active, counts[active])
+    if len(active) <= 1 or not len(decision_data.columns):
+        return assignment
+    keys = tuple(decision_data[name].to_numpy()[rows] for name in reversed(decision_data.columns))
+    order = np.lexsort(keys)
+    boundaries = np.zeros(len(rows) - 1, dtype=bool)
+    for key in keys:
+        ordered = key[order]
+        boundaries |= ordered[1:] != ordered[:-1]
+    starts = np.r_[0, np.flatnonzero(boundaries) + 1, len(rows)]
+    sizes = np.diff(starts)
+    # Give indivisible groups to the smallest bin that fits, largest groups first. If a whole
+    # group cannot fit, revert to allocating tied rows in decision-variable order.
+    if sizes.max() > 1:
+        remaining = counts.copy()
+        groups = np.empty(len(sizes), dtype=np.intp)
+        for group in np.argsort(-sizes, kind='stable'):
+            possible = np.flatnonzero(remaining >= sizes[group])
+            if not len(possible):
+                break
+            treat = possible[np.argmin(remaining[possible])]
+            groups[group] = treat
+            remaining[treat] -= sizes[group]
+        else:
+            assignment = np.repeat(groups, sizes)
+    result = np.empty_like(assignment)
+    result[order] = assignment
+    return result
+
+
+def clearing_prices(scores: NDArray[Any], capacities: NDArray[Any],
+                    decision_data: DataFrame, trial: NDArray[Any] | None = None,
+                    ) -> tuple[NDArray[Any], NDArray[Any]]:
+    """Clear positive-capacity treatments and price out excluded arms."""
+    active = np.flatnonzero(capacities > 0)
+    if len(active) < scores.shape[1]:
+        if len(active) == 1:
+            costs, allocation = np.zeros(1), np.zeros(len(scores), dtype=np.intp)
+        else:
+            start = None if trial is None else trial[active]
+            costs, allocation = clearing_prices(scores[:, active], capacities[active],
+                                                decision_data, start)
+        prices = np.zeros(scores.shape[1])
+        prices[active] = costs
+        outside = np.flatnonzero(capacities == 0)
+        best = (scores[:, active] - costs).max(axis=1)
+        prices[outside] = np.maximum(0, (scores[:, outside] - best[:, None]).max(axis=0))
+        return prices, active[allocation]
+    if trial is not None and len(active) > 2:
+        # At a marginal price, demand depends only on the set of best arms per row. The
+        # feasibility check remains small even when inferior arms have many distinct scores.
+        adjusted = scores - trial
+        best = adjusted.max(axis=1, keepdims=True)
+        tolerance = 8 * np.finfo(float).eps * (np.abs(scores) + trial + np.abs(best))
+        eligible = best - adjusted <= tolerance
+        eligible_groups, groups, sizes = np.unique(eligible, axis=0, return_inverse=True,
+                                                    return_counts=True)
+        supply_rows, arms = np.nonzero(eligible_groups)
+        variables = np.arange(len(arms))
+        ones = np.ones(len(arms))
+        supply = coo_matrix((ones, (supply_rows, variables)), shape=(len(sizes), len(arms)))
+        capacity = coo_matrix((ones, (arms, variables)), shape=(len(active), len(arms)))
+        # Maximise the use of priced arms among all feasible assignments on these edges.
+        objective = np.where(trial[arms] > 0, -1.0, 0.0)
+        solution = linprog(objective, A_eq=supply, b_eq=sizes, A_ub=capacity,
+                           b_ub=capacities, method='highs-ds')
+        if solution.success:
+            counts = np.zeros(eligible_groups.shape, dtype=np.int64)
+            counts[supply_rows, arms] = np.rint(solution.x).astype(np.int64)
+            used = counts.sum(axis=0)
+            if (np.all(counts.sum(axis=1) == sizes) and np.all(used <= capacities)
+                    and np.all(used[trial > 0] == capacities[trial > 0])):
+                return trial, labels_from_counts(groups, counts, decision_data)
+    return clearing_positive_prices(scores, capacities, decision_data)
+
+
+def labels_from_counts(groups: NDArray[Any], counts: NDArray[Any],
+                       decision_data: DataFrame,
+                       ) -> NDArray[Any]:
+    """Allocate the required treatment counts within each group of tied preferences."""
+    order = np.argsort(groups, kind='stable')
+    starts = np.r_[0, counts.sum(axis=1).cumsum()]
+    allocation = np.empty(len(groups), dtype=np.intp)
+    for group, assigned in enumerate(counts):
+        rows = order[starts[group]:starts[group + 1]]
+        allocation[rows] = allocate_tied_rows(rows, assigned, decision_data)
+    return allocation
+
+
+def clearing_positive_prices(scores: NDArray[Any], capacities: NDArray[Any],
+                             decision_data: DataFrame,
+                             ) -> tuple[NDArray[Any], NDArray[Any]]:
+    """Find treatment prices and a capacity-feasible allocation at marginal score ties."""
+    if scores.shape[1] == 2:
+        # Only the score difference matters. Fill strict preferences first, then split the
+        # observations at the clearing margin using the available treatment capacities.
+        margin = scores[:, 1] - scores[:, 0]
+        preferred = (margin > 0).astype(np.intp)
+        demand = np.bincount(preferred, minlength=2)
+        crowded = int(np.argmax(demand - capacities))
+        limit = capacities[crowded]
+        margin = margin if crowded == 1 else -margin
+        rank = len(margin) - max(1, limit)
+        cutoff = max(0.0, np.partition(margin, rank)[rank])
+        prices = np.zeros(2)
+        prices[crowded] = cutoff
+        allocation = np.where(margin > cutoff, crowded, 1 - crowded)
+        rows = np.flatnonzero(margin == cutoff)
+        tied_counts = np.zeros(2, dtype=np.int64)
+        tied_counts[crowded] = min(len(rows), limit - np.count_nonzero(margin > cutoff))
+        tied_counts[1 - crowded] = len(rows) - tied_counts[crowded]
+        allocation[rows] = allocate_tied_rows(rows, tied_counts, decision_data)
+        return prices, allocation
+
+    # A row-specific constant does not affect treatment choices. Identical score differences
+    # form one supply group, regardless of how many observations have that profile.
+    margins = scores - scores.max(axis=1, keepdims=True)
+    profiles, groups, sizes = np.unique(margins, axis=0, return_inverse=True, return_counts=True)
+    no_groups, no_treat = profiles.shape
+    # Each assignment variable belongs to one group supply and one treatment capacity.
+    columns = np.arange(profiles.size)
+    ones = np.ones(profiles.size)
+    supply = coo_matrix((ones, (columns // no_treat, columns)), shape=(no_groups, len(columns)))
+    capacity = coo_matrix((ones, (columns % no_treat, columns)), shape=(no_treat, len(columns)))
+    scale = -profiles.min() or 1.0
+    solution = linprog(-profiles.ravel() / scale, A_eq=supply, b_eq=sizes,
+                       A_ub=capacity, b_ub=capacities, method='highs-ds')
+    if not solution.success:
+        raise RuntimeError(f'Treatment-cost calibration failed: {solution.message}')
+    # The transportation constraints with integer supplies and capacities have integral vertices.
+    counts = np.rint(solution.x.reshape(profiles.shape)).astype(np.int64)
+    if np.any(counts.sum(axis=1) != sizes) or np.any(counts.sum(axis=0) > capacities):
+        raise RuntimeError('Treatment-cost calibration failed to recover integer allocations.')
+    prices = -solution.ineqlin.marginals * scale
+    # Other treatments can have different (inferior) scores in profiles that tie on exactly
+    # the same best treatments. Pool those profiles before assigning the clearing labels.
+    adjusted = profiles - prices
+    best = adjusted.max(axis=1, keepdims=True)
+    tolerance = 8 * np.finfo(float).eps * (np.abs(profiles) + prices + np.abs(best))
+    tied = best - adjusted <= tolerance
+    _, tie_group = np.unique(tied, axis=0, return_inverse=True)
+    tied_counts = np.zeros((tie_group.max() + 1, no_treat), dtype=np.int64)
+    np.add.at(tied_counts, tie_group, counts)
+    return prices, labels_from_counts(tie_group[groups], tied_counts, decision_data)
+
+
+def automatic_cost(optp_: 'OptimalPolicy', data_df: DataFrame, *,
+                   return_allocation: bool = False,
+                   ) -> list[float] | tuple[list[float], NDArray[Any] | None]:
+    """Calibrate costs and optionally return a clearing allocation for tied score margins."""
     gen_cfg, var_cfg = optp_.gen_cfg, optp_.var_cfg
     other_cfg = optp_.other_cfg
 
@@ -261,6 +450,8 @@ def automatic_cost(optp_: 'OptimalPolicy', data_df: DataFrame) -> list[float]:
     max_iterations = 1000
     active_treatments = np.zeros(gen_cfg.no_of_treat, dtype=bool)
 
+    seen_allocations = set()
+    tie_allocation = None
     converged = False
     for iterations in range(max_iterations):
         adjusted_scores = data_ps - costs_of_treat
@@ -272,6 +463,12 @@ def automatic_cost(optp_: 'OptimalPolicy', data_df: DataFrame) -> list[float]:
         if not np.any(violations):
             converged = True
             break
+
+        # A hash keeps the cycle check bounded by iterations even for large training samples.
+        state = hash(treatments.tobytes())
+        if state in seen_allocations:
+            break
+        seen_allocations.add(state)
 
         if iterations % 100 == 0 and gen_cfg.with_output:
             iter_string = ' '.join(f'({int(s):3d})' for s in excess_allocations)
@@ -321,23 +518,30 @@ def automatic_cost(optp_: 'OptimalPolicy', data_df: DataFrame) -> list[float]:
             if first_to_stay > last_to_move:
                 cost_increase = last_to_move + (first_to_stay - last_to_move) / 2
             else:
-                cost_increase = last_to_move + numerical_tolerance
+                # Stop at the clearing margin before the tied group moves as a whole.
+                costs_of_treat[active_treatments] += last_to_move
+                break
         else:
             cost_increase = last_to_move + numerical_tolerance
 
         costs_of_treat[active_treatments] += max(cost_increase, numerical_tolerance)
 
     if not converged:
-        excess_allocations = excess_allocations.astype(np.int64).tolist()
-        raise RuntimeError('Automatic treatment-cost calibration did not converge within '
-                           f'{max_iterations} iterations. Remaining excess allocations: '
-                           f'{excess_allocations}'
-                           )
+        shadow_prices, tie_allocation = clearing_prices(data_ps - base_costs, max_by_treat,
+                                                       data_df[list(optp_.var_x_type)],
+                                                       costs_of_treat - base_costs)
+        costs_of_treat = base_costs + shadow_prices
     shadow_costs = costs_of_treat - base_costs
     cost_multipliers = np.asarray(other_cfg.costs_of_treat_mult, dtype=float,)
     costs_of_treat_neu = (base_costs + shadow_costs * cost_multipliers).tolist()
+    if tie_allocation is not None or gen_cfg.with_output:
+        adjusted = data_ps - np.asarray(costs_of_treat_neu)
+    if tie_allocation is not None:
+        # A user multiplier can intentionally move marginal observations away from a tie.
+        if not individually_optimal(adjusted, tie_allocation):
+            tie_allocation = None
     if gen_cfg.with_output:
-        treatments = np.argmax(data_ps - np.asarray(costs_of_treat_neu), axis=1)
+        treatments = np.argmax(adjusted, axis=1) if tie_allocation is None else tie_allocation
         alloc = np.bincount(treatments, minlength=gen_cfg.no_of_treat).astype(np.int32)
         txt = ('\n' + '=' * 100 +
                '\nAutomatic determination of cost that fullfil contraints in'
@@ -363,42 +567,42 @@ def automatic_cost(optp_: 'OptimalPolicy', data_df: DataFrame) -> list[float]:
         txt += '\n' + '-' * 100
         mcf_ps.print_mcf(gen_cfg, txt, summary=True)
 
+    if return_allocation:
+        return costs_of_treat_neu, tie_allocation
     return costs_of_treat_neu
 
 
-# No longer used, more efficient version available
+def individually_optimal(scores: NDArray[Any], allocation: NDArray[Any]) -> bool:
+    """Check equality with the row-wise maximum to floating-point precision."""
+    maximum = scores.max(axis=1)
+    selected = scores[np.arange(len(scores)), allocation]
+    tolerance = 8 * np.finfo(float).eps * np.maximum(np.abs(maximum), np.abs(selected))
+    return bool(np.all(maximum - selected <= tolerance))
+
+
 def combinations_categorical(single_x_np: NDArray[Any],
                              ps_np_diff: NDArray[Any],
                              no_of_evalupoints: int,
                              with_numba: bool, *,
                              seed: int = 123456,
                              zero_tol: float = 1e-10,
-                             ) -> list[range]:
-    """Create all possible combinations of list elements, w/o complements."""
+                             ) -> list[tuple]:
+    """Choose distinct categorical partitions for the legacy policy tree."""
     values = np.unique(single_x_np)
     no_of_values = len(values)
     no_of_combinations = total_sample_splits_categorical(no_of_values)
-    if no_of_combinations < no_of_evalupoints:
+    if no_of_combinations <= no_of_evalupoints:
         combinations_new = all_combinations_no_complements(list(values))
     else:
         values_sorted, no_of_ps = get_values_ordered(single_x_np, ps_np_diff, values, no_of_values,
                                                      with_numba=with_numba, zero_tol=zero_tol,
                                                      )
-        combinations_t = sorted_values_into_combinations(values_sorted, no_of_ps, no_of_values)
-        combinations_ = drop_complements(combinations_t, list(values))
-        len_c = len(combinations_)
-        if len_c > no_of_evalupoints:
-            rng = np.random.default_rng(seed=seed)
-            indx = rng.choice(range(len_c), size=no_of_evalupoints,
-                              replace=False).tolist()
-            combinations_new = [combinations_[i] for i in indx]
-        else:
-            combinations_new = combinations_
+        combinations_new = sorted_values_into_combinations(
+            values_sorted, no_of_ps, no_of_values, budget=no_of_evalupoints, seed=seed)
 
     return combinations_new
 
 
-# No longer needed, more efficient version available
 def total_sample_splits_categorical(no_of_values: int) -> int:
     """
     Compute total # of sample splits that can be generated by categoricals.
@@ -412,11 +616,9 @@ def total_sample_splits_categorical(no_of_values: int) -> int:
     no_of_splits: Int.
 
     """
-    no_of_splits = sum(comb(no_of_values, i) for i in range(1, no_of_values))
-    return no_of_splits // 2  # no complements
+    return (1 << (no_of_values - 1)) - 1 if no_of_values > 1 else 0
 
 
-# No longer needed, more efficient version available
 def all_combinations_no_complements(values: list) -> list[tuple]:
     """Create all possible combinations of list elements, removing complements.
 
@@ -429,72 +631,142 @@ def all_combinations_no_complements(values: list) -> list[tuple]:
     list_without_complements : List of tuples.
 
     """
-    all_combinations = [comb for length in range(1, len(values))
-                        for comb in combinations(values, length)
-                        ]
-    # Remove complements
-    list_without_complements = drop_complements(all_combinations, values)
-
-    return list_without_complements
+    candidates = (group for size in range(1, len(values)) for group in combinations(values, size))
+    return drop_complements(candidates, values)
 
 
-# No longer needed, more efficient version available
-def drop_complements(list_all: list[tuple],
-                     values: list
-                     ) -> list[tuple]:
-    """
-    Identify and remove complements.
-
-    Parameters
-    ----------
-    list_all : List of tuples. Tuples with combinations.
-    values : List. All relevant values.
-
-    Returns
-    -------
-    list_wo_compl : List of Tuples. List_all with complements removed.
-
-    """
-    list_w_compl, list_wo_compl = [], []
-    for i in list_all:
-        if i not in list_w_compl:
-            list_wo_compl.append(i)
-            compl_of_i = values[:]
-            for drop_i in i:
-                compl_of_i.remove(drop_i)
-            list_w_compl.append(tuple(compl_of_i))
-
-    return list_wo_compl
+def drop_complements(list_all: Iterable[tuple], values: Sequence[Real]) -> list[tuple]:
+    """Keep the first representation of each proper binary partition."""
+    if len(values) < 2:
+        return []
+    universe = frozenset(values)
+    anchor = values[-1]
+    seen = set()
+    splits = []
+    for combination in list_all:
+        side = frozenset(combination)
+        key = universe - side if anchor in side else side
+        if key and key not in seen:
+            splits.append(tuple(combination))
+            seen.add(key)
+    return splits
 
 
-# No longer needed, more efficient version available
-def sorted_values_into_combinations(values_sorted: NDArray[Any],
-                                    no_of_ps: int,
-                                    no_of_values: int
+def sorted_values_into_combinations(values_sorted: NDArray[Any], no_of_ps: int, no_of_values: int,
+                                    *, budget: int | None = None, seed: int = 123456,
                                     ) -> list[tuple]:
-    """
-    Transfrom sorted values into unique combinations of values.
+    """Choose distinct score-ordered partitions and fill a budget with additional splits."""
+    if no_of_values < 2 or no_of_ps == 0:
+        return []
+    values = np.sort(values_sorted[:no_of_values, 0])
+    orders = np.searchsorted(values, values_sorted[:no_of_values, :no_of_ps])
+    prefixes = [0] * no_of_ps
+    suffixes = [0] * no_of_ps
+    full = (1 << no_of_values) - 1
+    available = np.zeros((no_of_ps, no_of_values), dtype=bool)
+    # Group by the smaller side's size: only splits at the same size can be duplicates.
+    # Record each distinct partition at its first score column and cut position.
+    for size in range(1, no_of_values // 2 + 1):
+        seen = set()
+        first = orders[size - 1].tolist()
+        last = orders[-size].tolist()
+        for col, (first_rank, last_rank) in enumerate(zip(first, last)):
+            prefixes[col] |= 1 << first_rank
+            suffixes[col] |= 1 << last_rank
+            for side, cut in ((prefixes[col], size), (suffixes[col], no_of_values - size)):
+                # At equal sizes either half can represent the same partition.
+                key = min(side, full ^ side) if 2 * size == no_of_values else side
+                if key not in seen:
+                    available[col, cut] = True
+                    seen.add(key)
 
-    Parameters
-    ----------
-    values_sorted : 2D numpy array. Sorted values for each policy score
-    no_of_ps : Int. Number of policy scores.
-    no_of_values : Int. Number of values.
+    # Retain score order when all candidates fit. Uniform sampling gives each partition
+    # one chance regardless of how many contrasts generated it. flatnonzero visits cuts
+    # in ascending order within each score column.
+    candidates = np.flatnonzero(available)
+    if budget is not None and len(candidates) > budget:
+        if budget == 1:
+            middle = len(candidates) // 2
+            candidates = candidates[middle:middle + 1]
+        else:
+            rng = np.random.default_rng(seed)
+            indices = rng.choice(len(candidates), size=budget, replace=False)
+            candidates = candidates[indices]
+    columns, cuts = np.divmod(candidates, no_of_values)
+    # Share the original NumPy scalar labels between the retained partitions.
+    labels = np.fromiter(values, dtype=object, count=no_of_values)
+    splits = [tuple(labels[orders[:cut, col]]) for col, cut in zip(columns, cuts)]
+    if budget is not None and len(splits) < budget:
+        return add_combis(splits, values, budget, seed=seed)
+    return splits
 
-    Returns
-    -------
-    unique_combinations : Unique Tuples to be used for sample splitting.
 
-    """
-    unique_combinations = []
-    value_idx = np.arange(no_of_values-1)
-    for j in range(no_of_ps):
-        for i in value_idx:
-            next_combi = tuple(values_sorted[value_idx[:i+1], j])
-            if next_combi not in unique_combinations:
-                unique_combinations.append(next_combi)
+@lru_cache(maxsize=32)
+def random_category_subsets(no_values: int,
+                            target_size: int,
+                            seed: int,
+                            ) -> tuple[tuple[int, ...], ...]:
+    """Cache distinct random subsets of category positions, excluding the last."""
+    target_size = min(target_size, total_sample_splits_categorical(no_values))
+    rng = np.random.default_rng(seed=seed)
+    subsets = []
+    seen = set()
 
-    return unique_combinations
+    while len(subsets) < target_size:
+        selected = rng.integers(0, 2, size=no_values - 1, dtype=np.int8).astype(bool)
+        positions = tuple(np.flatnonzero(selected).tolist())
+        if not positions or positions in seen:
+            continue
+        subsets.append(positions)
+        seen.add(positions)
+
+    return tuple(subsets)
+
+
+def add_combis(combinations_: list[tuple],
+               values: NDArray[Any],
+               target_size: int, *,
+               seed: int,
+               ) -> list[tuple]:
+    """Add randomly selected combinations not represented so far."""
+    values = np.asarray(values)
+    target_size = min(target_size, total_sample_splits_categorical(len(values)))
+    if target_size <= 0:
+        return []
+    values_set = frozenset(values.tolist())
+    last_value = values[-1]
+
+    def canonical(combination: tuple) -> frozenset:
+        """Represent complementary splits by the same set."""
+        combination_set = frozenset(combination)
+        if last_value in combination_set:
+            combination_set = values_set - combination_set
+
+        return combination_set
+
+    combinations_new = []
+    combinations_set = set()
+    for combination in combinations_:
+        combination_key = canonical(combination)
+        if combination_key and combination_key not in combinations_set:
+            combinations_new.append(tuple(combination))
+            combinations_set.add(combination_key)
+
+    if len(combinations_new) >= target_size:
+        return combinations_new[:target_size]
+
+    for positions in random_category_subsets(len(values), target_size, seed):
+        combination = tuple(values[position] for position in positions)
+        combination_key = frozenset(combination)
+        if combination_key in combinations_set:
+            continue
+
+        combinations_new.append(combination)
+        combinations_set.add(combination_key)
+        if len(combinations_new) >= target_size:
+            break
+
+    return combinations_new
 
 
 def get_values_ordered(single_x_np: NDArray[Any],
@@ -634,7 +906,7 @@ def get_values_ordered_numba_prange(single_x_np: NDArray[Any],
         for j in range(no_of_ps):  # wg numba
             mean_y_by_values[i, j] = np.mean(ps_group[:, j])
 
-    values_sorted = np.empty((no_of_values, no_of_ps))
+    values_sorted = np.empty((no_of_values, no_of_ps), dtype=values.dtype)
     for j in range(no_of_ps):
         indices = np.argsort(mean_y_by_values[:, j])
         values_sorted[:, j] = values[indices]
@@ -669,7 +941,7 @@ def get_values_ordered_no_numba(single_x_np: NDArray[Any],
     mean_y_by_values = np.zeros_like(score_sums)
     np.divide(score_sums, counts[:, None], out=mean_y_by_values, where=counts[:, None] > 0)
 
-    values_sorted = np.empty((no_of_values, no_of_ps))
+    values_sorted = np.empty((no_of_values, no_of_ps), dtype=values.dtype)
     for idx in range(no_of_ps):
         indices = np.argsort(mean_y_by_values[:, idx])
         values_sorted[:, idx] = values[indices]

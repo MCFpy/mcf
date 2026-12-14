@@ -10,7 +10,7 @@ Michael Lechner & SEW Causal Machine Learning Team
 Swiss Institute for Empirical Economics Research
 University of St. Gallen, Switzerland
 
-Version: 0.11.0
+Version: 0.12.0
 
 Minimal MCF example: specify treatment, outcome and at least one feature.
 Other estimation settings use their defaults; adapt them to the application.

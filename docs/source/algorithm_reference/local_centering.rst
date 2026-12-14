@@ -35,9 +35,15 @@ column names are available in
 When efficiency improvements are enabled, the corresponding local
 centering models are used to restore the outcome levels.
 
-See the :py:class:`API <mcf_main.ModifiedCausalForest>` for estimator choices
+See the :py:class:`API <mcf.mcf_main.ModifiedCausalForest>` for estimator choices
 and resolved settings.
 
+
+If you report potential earnings, add the estimated conditional mean back
+to the centred prediction to express it in the original units. In a policy
+that uses observed earnings for some people and modelled earnings for others,
+only the modelled outcomes need this adjustment. Adding the mean to observed
+earnings would count it twice.
 
 Example
 ~~~~~~~
@@ -45,7 +51,7 @@ Example
 .. code-block:: python
 
    from mcf.example_data import example_data
-   from mcf.mcf_main import ModifiedCausalForest
+   from mcf import ModifiedCausalForest
 
    # Generate example data using the built-in function `example_data()`
    training_df, prediction_df, name_dict = example_data()

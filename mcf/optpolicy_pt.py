@@ -7,15 +7,15 @@ Created on Thu Aug  3 15:23:17 2023
 # -*- coding: utf-8 -*-
 @author: MLechner
 """
-from copy import deepcopy
-from itertools import count
-from numbers import Real  # For type checking only
+from copy import copy, deepcopy
 from math import inf, ceil
 from typing import Any, TYPE_CHECKING
 
 import numpy as np
 from numpy.typing import NDArray
 from pandas import DataFrame
+from scipy.optimize import Bounds, LinearConstraint, milp
+from scipy.sparse import coo_matrix
 try:
     import ray
 except (ImportError, OSError):
@@ -36,6 +36,9 @@ from mcf.mcfoptp_parallel_backends_base import (batched_tasks, batch_size_fct, S
                                                 )
 if TYPE_CHECKING:
     from mcf.optpolicy_main import OptimalPolicy
+    from mcf.optpolicy_init import GenCfg, OtherCfg, PtCfg
+
+TreeResult = tuple[int | np.integer | list[list[Any]] | None, float, NDArray[Any] | None]
 
 
 def policy_tree_allocation(optp_: 'OptimalPolicy',
@@ -53,70 +56,28 @@ def policy_tree_allocation(optp_: 'OptimalPolicy',
     else:
         txt_warning = ''
 
+    tie_allocation = None
     if other_cfg.restricted:
-        costs_of_treat_update = opt_pt_add.automatic_cost(optp_, data_df)
+        costs, tie_allocation = opt_pt_add.automatic_cost(optp_, data_df, return_allocation=True)
     else:
-        costs_of_treat_update = other_cfg.costs_of_treat
-    # Do not update cost information in attribute but keep it separate
-    optp_.pt_cfg.cost_of_treat_restrict = np.array(costs_of_treat_update)
+        costs = other_cfg.costs_of_treat
+    pt_cfg.cost_of_treat_restrict = np.asarray(costs, dtype=float)
 
-    tree_levels = 2 if pt_cfg.depth_tree_2 > 1 else 1
-    data_df_list = [data_df]   # Put df in list for use of iterators
-    level_2_dic = {'level_1_tree': None, 'level_2_tree_list': []}
-    for tree_number in range(tree_levels):  # Iterate over levels
-        for idx, data_tmp_df in enumerate(data_df_list):  # Iterate over leaves
-            optp_local = get_adjusted_optp(optp_, tree_number, tree_levels)
-            best_tree = None
-            level_str = 'first' if tree_number == 0 else 'second'
-            txt = f'\nCreating {level_str} level optimal policy tree'
-            if tree_number == 1:
-                txt += f'. Leaf of first tree: {idx+1}'
-            if optp_.gen_cfg.with_output:
-                mcf_ps.print_mcf(optp_.gen_cfg, txt, summary=False)
-            while best_tree is None:
-                if optp_.gen_cfg.method == 'policy_tree':
-                    best_tree, _, _ = opt_pt_eff.optimal_tree_eff_proc(
-                        optp_local, data_tmp_df, seed=12345, zero_tol=optp_.int_cfg.zero_tol,
-                        )
-                elif optp_.gen_cfg.method == 'policy tree old':
-                    best_tree, _, _ = optimal_tree_proc(optp_local, data_tmp_df, seed=12345)
-                if best_tree is None:
-                    if optp_.gen_cfg.with_output:
-                        txt = ('No tree obtained for depth '
-                               f'{optp_local.pt_cfg.depth-1}. Depth is '
-                               'reduced.\nIf results are desired for original '
-                               'depth level, try reducing the minimum leaf size'
-                               ' or increasing the # of evaluation points.'
-                               )
-                        mcf_ps.print_mcf(optp_.gen_cfg, txt, summary=True)
-                    optp_local.pt_cfg.depth -= 1
-                    if optp_local.pt_cfg.depth == 1:
-                        break
-            if best_tree is None:
-                if tree_number == 0:
-                    raise RuntimeError('No feasible first-level tree could be constructed, even '
-                                       'with a depth of one. Reduce pt_min_leaf_size or provide '
-                                       'policy variables with sufficient variation.'
-                                       )
-                level_2_dic['level_2_tree_list'].append(None)
-                continue
-
-            if tree_number == 1:
-                level_2_dic['level_2_tree_list'].append(best_tree)
-
-        if tree_levels == 1:
-            optp_.pt_cfg.policy_tree = best_tree
-        elif tree_levels == 2:
-            if tree_number == 0:
-                level_2_dic['level_1_tree'] = best_tree
-                # create new data_tmp_df_list from trainings data in leaf
-                data_df_list, leaf_id_df_list = get_data_from_tree(optp_local, data_df, best_tree)
-            elif tree_number == 1:
-                # collect all trees and form new tree from the two tree levels
-                optp_.pt_cfg.policy_tree = merge_tree_levels(leaf_id_df_list, level_2_dic)
-
-    optp_.pt_cfg.policy_tree = renumber_tree(optp_.pt_cfg.policy_tree)
+    tree = (fit_policy_tree(optp_, data_df) if tie_allocation is None
+            else capacity_tied_tree(optp_, data_df, tie_allocation))
+    if tree is None:
+        raise RuntimeError('No feasible first-level policy tree. Check the minimum '
+                           'leaf size and the treatment-share restrictions.')
+    pt_cfg.policy_tree = tree
     pt_alloc_np, _, _, pt_alloc_txt, tree_info_dic = pred_policy_allocation(optp_, data_df)
+    if other_cfg.restricted and tie_allocation is None:
+        capacities = other_cfg.max_by_treat
+        if np.any(np.bincount(pt_alloc_np, minlength=len(capacities)) > capacities):
+            revised = capacity_tied_tree(optp_, data_df, None, tree=tree)
+            if revised is not tree:
+                pt_cfg.policy_tree = revised
+                pt_alloc_np, _, _, pt_alloc_txt, tree_info_dic = pred_policy_allocation(optp_,
+                                                                                         data_df)
     allocation_df = DataFrame(data=pt_alloc_np, columns=('Policy Tree',))
     if pt_alloc_txt is None:
         return allocation_df, '', tree_info_dic
@@ -124,12 +85,188 @@ def policy_tree_allocation(optp_: 'OptimalPolicy',
     return allocation_df, pt_alloc_txt + txt_warning, tree_info_dic
 
 
+def capacity_tied_tree(optp_: 'OptimalPolicy', data_df: DataFrame,
+                       clearing: NDArray[Any] | None, *, tree: list[list] | None = None,
+                       ) -> list[list] | None:
+    """Prefer a feasible tree among equally valuable training rules."""
+    caps = optp_.other_cfg.max_by_treat
+    scores = data_df[optp_.var_cfg.polscore_name].to_numpy() - optp_.pt_cfg.cost_of_treat_restrict
+    candidate = None
+    if clearing is not None:
+        candidate, alternative = tree_for_marginal_ties(optp_, data_df, clearing)
+        if candidate is not None and opt_pt_add.individually_optimal(scores, alternative):
+            # Feasible and attains the upper bound for any policy based on these scores.
+            return candidate
+
+    if tree is None:
+        tree = fit_policy_tree(optp_, data_df)
+        if tree is None:
+            return candidate
+    local = copy(optp_)
+    local.pt_cfg = copy(optp_.pt_cfg)
+    local.pt_cfg.policy_tree = tree
+    predicted, _, _, _, result = pred_policy_allocation(local, data_df, with_regions=True)
+    feasible = np.all(np.bincount(predicted, minlength=len(caps)) <= caps)
+    if not feasible:
+        regions = result['region_df']['region_id'].to_numpy()
+        tied, repaired = assign_tied_leaves(tree, regions, scores, caps)
+        if repaired is not None:
+            return repaired
+        if tied and clearing is None:
+            # Aggregate leaf rewards can tie even when every individual preference is strict.
+            counts = np.bincount(np.argmax(scores, axis=1), minlength=len(caps))
+            if np.all(counts <= caps):
+                rows = np.arange(len(data_df))
+                guide = opt_pt_add.allocate_tied_rows(rows, counts, data_df[list(optp_.var_x_type)])
+                candidate, alternative = tree_for_marginal_ties(optp_, data_df, guide)
+    if candidate is not None:
+        rows = np.arange(len(scores))
+        difference = scores[rows, alternative] - scores[rows, predicted]
+        tolerance = 8 * np.finfo(float).eps * np.sum(np.abs(difference))
+        gain = difference.sum()
+        if gain > tolerance or (not feasible and gain >= -tolerance):
+            return candidate
+    return tree
+
+
+def assign_tied_leaves(tree: list[list], region_ids: NDArray[Any], scores: NDArray[Any],
+                       capacities: NDArray[Any],
+                       ) -> tuple[bool, list[list] | None]:
+    """Reassign whole fitted leaves among their equally valuable treatments if feasible."""
+    ids, positions, sizes = np.unique(region_ids, return_inverse=True, return_counts=True)
+    # Subtract the same score from every arm within a row to compare leaf totals accurately.
+    margins = scores - scores[:, :1]
+    totals = np.zeros((len(ids), scores.shape[1]))
+    np.add.at(totals, positions, margins)
+    rows = np.arange(len(ids))
+    best_arm = np.argmax(totals, axis=1)
+    best = totals[rows, best_arm, None]
+    absolute = np.zeros_like(totals)
+    np.add.at(absolute, positions, np.abs(margins))
+    tolerance = 8 * np.finfo(float).eps * (absolute + absolute[rows, best_arm, None])
+    ties = best - totals <= tolerance
+    if not np.any(ties.sum(axis=1) > 1):
+        return False, None
+    choices = ties & (sizes[:, None] <= capacities)
+    if np.any(~np.any(choices, axis=1)):
+        return True, None
+    # Solve only over the leaves of this fitted tree. A leaf is indivisible and gets one arm.
+    leaves, arms = np.nonzero(choices)
+    variables = np.arange(len(leaves))
+    matrix = coo_matrix((np.r_[np.ones(len(leaves)), sizes[leaves]],
+                         (np.r_[leaves, len(ids) + arms], np.tile(variables, 2))),
+                        shape=(len(ids) + len(capacities), len(leaves)))
+    lower = np.r_[np.ones(len(ids)), np.zeros(len(capacities))]
+    upper = np.r_[np.ones(len(ids)), capacities]
+    result = milp(np.zeros(len(leaves)), integrality=np.ones(len(leaves)), bounds=Bounds(0, 1),
+                  constraints=LinearConstraint(matrix, lower, upper))
+    if not result.success:
+        return True, None
+    selected = result.x > 0.5
+    repaired = deepcopy(tree)
+    by_id = {node[0]: node for node in repaired}
+    for region, arm in zip(ids[leaves[selected]], arms[selected]):
+        node, side = divmod(int(region), 2)
+        by_id[node][8][side] = int(arm)
+    return True, repaired
+
+
+def tree_for_marginal_ties(optp_: 'OptimalPolicy', data_df: DataFrame,
+                           allocation: NDArray[Any],
+                           ) -> tuple[list[list] | None, NDArray[Any] | None]:
+    """Try a deterministic tree that follows a feasible individual assignment."""
+    local = copy(optp_)
+    local.pt_cfg = copy(optp_.pt_cfg)
+    no_treat = len(optp_.other_cfg.max_by_treat)
+    local.pt_cfg.cost_of_treat_restrict = np.zeros(no_treat)
+    # These scores count how many training decisions a candidate tree reproduces. Use distinct
+    # temporary columns so a policy score can itself also be a decision variable.
+    local.var_cfg = copy(optp_.var_cfg)
+    training = data_df.copy(deep=False)
+    guide_names = []
+    for treatment in range(no_treat):
+        name = f'_tie_treatment_{treatment}'
+        while name in training:
+            name += '_'
+        guide_names.append(name)
+        training[name] = (allocation == treatment).astype(np.int8)
+    local.var_cfg.polscore_name = guide_names
+    local.pt_cfg.policy_tree = fit_policy_tree(local, training)
+    if local.pt_cfg.policy_tree is None:
+        return None, None
+    predicted = pred_policy_allocation(local, training, with_regions=True)[0]
+    counts = np.bincount(predicted, minlength=no_treat)
+    if np.any(counts > optp_.other_cfg.max_by_treat):
+        return None, None
+    return local.pt_cfg.policy_tree, predicted
+
+
+def fit_policy_tree(optp_: 'OptimalPolicy', data_df: DataFrame) -> list[list] | None:
+    """Fit and combine the requested stages of a policy tree."""
+    pt_cfg = optp_.pt_cfg
+    tree_levels = 2 if pt_cfg.depth_tree_2 > 1 else 1
+    data_df_list = [data_df]   # Put df in list for use of iterators
+    level_2_dic = {'level_1_tree': None, 'level_2_tree_list': []}
+    for tree_number in range(tree_levels):  # Iterate over levels
+        for idx, data_tmp_df in enumerate(data_df_list):  # Iterate over leaves
+            optp_local = get_adjusted_optp(optp_, tree_number)
+            best_tree = None
+            level_str = 'first' if tree_number == 0 else 'second'
+            txt = f'\nCreating {level_str} level optimal policy tree'
+            if tree_number == 1:
+                txt += f'. Leaf of first tree: {idx+1}'
+            if optp_.gen_cfg.with_output:
+                mcf_ps.print_mcf(optp_.gen_cfg, txt, summary=False)
+            if optp_.gen_cfg.method == 'policy_tree':
+                best_tree, _, _ = opt_pt_eff.optimal_tree_eff_proc(
+                    optp_local, data_tmp_df, seed=12345, zero_tol=optp_.int_cfg.zero_tol,
+                    )
+            else:
+                best_tree, _, _ = optimal_tree_proc(optp_local, data_tmp_df, seed=12345)
+            if best_tree is None:
+                if tree_number == 0:
+                    return None
+                level_2_dic['level_2_tree_list'].append(None)
+                continue
+
+            if isinstance(best_tree, (int, np.integer)):
+                best_tree = [[0, None, None, None, 1, None, None, None, [int(best_tree), None]]]
+            if tree_number == 1:
+                level_2_dic['level_2_tree_list'].append(best_tree)
+
+        if tree_levels == 1:
+            tree = best_tree
+        elif tree_levels == 2:
+            if tree_number == 0:
+                level_2_dic['level_1_tree'] = best_tree
+                # create new data_tmp_df_list from trainings data in leaf
+                data_df_list, leaf_id_df_list = get_data_from_tree(optp_local, data_df, best_tree)
+            elif tree_number == 1:
+                # collect all trees and form new tree from the two tree levels
+                tree = merge_tree_levels(leaf_id_df_list, level_2_dic)
+
+    return renumber_tree(tree)
+
+
 def policy_tree_prediction_only(optp_: 'OptimalPolicy',
                                 data_df: DataFrame
-                                ) -> tuple[DataFrame, str]:
+                                ) -> tuple[DataFrame, str | None]:
     """Predict allocation with policy tree from potentially new data."""
-    # Check if all variables used from training are included
+    data_df = prepare_policy_tree_prediction(optp_, data_df)
+    pt_alloc_np, _, _, pt_alloc_txt, _ = pred_policy_allocation(optp_, data_df)
+    allocation_df = DataFrame(data=pt_alloc_np, columns=('Policy Tree',))
+
+    return allocation_df, pt_alloc_txt
+
+
+def prepare_policy_tree_prediction(optp_: 'OptimalPolicy',
+                                   data_df: DataFrame, *,
+                                   required_names: tuple[str, ...] | None = None,
+                                   ) -> DataFrame:
+    """Validate prediction features and lowercase names without changing the input."""
     x_type, x_values = optp_.var_x_type, optp_.var_x_values
+    if required_names is not None:
+        x_type = {name: x_type[name] for name in required_names}
     # Some consistency check of the data
 
     # Use lower-case column names without modifying the caller's dataframe.
@@ -163,16 +300,23 @@ def policy_tree_prediction_only(optp_: 'OptimalPolicy',
             raise ValueError(f'The following values of {name} were not contained in the training '
                              f'data: {unseen_values.tolist()}'
                              )
-    pt_alloc_np, _, _, pt_alloc_txt, _ = pred_policy_allocation(optp_, data_df)
-    allocation_df = DataFrame(data=pt_alloc_np, columns=('Policy Tree',))
-
-    return allocation_df, pt_alloc_txt
+    return data_df
 
 
 def pred_policy_allocation(optp_: 'OptimalPolicy',
-                           data_df: DataFrame,
-                           ) -> tuple[NDArray[Any], list, list, str, dict]:
+                           data_df: DataFrame, *,
+                           with_regions: bool = False,
+                           with_details: bool = True,
+                           permutation: tuple[frozenset[str], NDArray[np.integer]] | None = None,
+                           ) -> tuple[NDArray[Any], list, list, str | None, dict | None]:
     """Get predictions of optimal policy tree.
+
+    With ``with_regions=True``, the final dictionary contains ``'region_df'`` and
+    ``'regions'`` instead of the printed tree description. Region IDs identify
+    terminal node sides and remain unchanged when predicting on a subset.
+    ``with_details=False`` omits descriptions and per-leaf indices unless regions
+    are requested. A permutation supplies split names and a common donor row for
+    each observation. The results stay in the recipient rows' original order.
 
     Content of tree for each node:
     0: Node identifier (INT: 0-...)
@@ -192,6 +336,8 @@ def pred_policy_allocation(optp_: 'OptimalPolicy',
     pt_cfg = optp_.pt_cfg
     gen_cfg = optp_.gen_cfg
     policy_tree = pt_cfg.policy_tree
+    with_details = with_details or with_regions
+    permuted_names, row_order = (frozenset(), None) if permutation is None else permutation
 
     if not policy_tree:
         raise RuntimeError('No fitted policy tree is available for prediction.')
@@ -208,7 +354,7 @@ def pred_policy_allocation(optp_: 'OptimalPolicy',
     terminal_leafs_id = [leaf[0] for leaf in terminal_leafs]
     terminal_positions = {leaf[0]: idx for idx, leaf in enumerate(terminal_leafs)}
 
-    split_types = {leaf[5]: leaf[6] for leaf in policy_tree}
+    split_types = {leaf[5]: leaf[6] for leaf in policy_tree if leaf[5] is not None}
     x_arrays = {name: data_df[name].to_numpy(copy=False) for name in split_types}
     for name, var_type in split_types.items():
         if var_type == 'unord':
@@ -216,6 +362,8 @@ def pred_policy_allocation(optp_: 'OptimalPolicy',
 
     total_obs = len(data_df)
     predicted_treatment = np.empty(total_obs, dtype=np.int64)
+    predicted_region = np.empty(total_obs, dtype=np.int64) if with_regions else None
+    region_rows = []
     assigned = np.zeros(total_obs, dtype=bool)
 
     splits_seq = [None] * len(terminal_leafs)
@@ -228,26 +376,27 @@ def pred_policy_allocation(optp_: 'OptimalPolicy',
 
     while stack:
         leaf, indices, path = stack.pop()
-        values = x_arrays[leaf[5]][indices]
-
-        if leaf[6] == 'unord':
-            goes_left = np.isin(values, tuple(leaf[7]))
+        if leaf[5] is None:  # The fitted policy assigns one treatment to the entire sample.
+            indices_by_side, paths_by_side, terminal_sides = (indices,), (path,), (0,)
         else:
-            goes_left = values <= leaf[7]
+            split_name = leaf[5]
+            split_rows = indices
+            if row_order is not None and split_name in permuted_names:
+                split_rows = row_order[indices]
+            values = x_arrays[split_name][split_rows]
+            if leaf[6] == 'unord':
+                goes_left = np.isin(values, tuple(leaf[7]))
+            else:
+                goes_left = values <= leaf[7]
+            indices_by_side = (indices[goes_left], indices[~goes_left])
+            if with_details:
+                paths_by_side = tuple(path + [final_leaf_dict(leaf, branch)]
+                                      for branch in ('left', 'right'))
+            terminal_sides = [side for side in (0, 1) if leaf[side + 2] is None]
 
-        left_indices = indices[goes_left]
-        right_indices = indices[~goes_left]
-
-        left_split = final_leaf_dict(leaf, 'left')
-        right_split = final_leaf_dict(leaf, 'right')
-
-        indices_by_side = (left_indices, right_indices)
-        splits_by_side = (left_split, right_split)
-        terminal_sides = [side for side in (0, 1) if leaf[side + 2] is None]
-
-        if terminal_sides:
+        if terminal_sides and with_details:
             position = terminal_positions[leaf[0]]
-            splits_seq[position] = tuple(path + [splits_by_side[side]] for side in terminal_sides)
+            splits_seq[position] = tuple(paths_by_side[side] for side in terminal_sides)
             obs[position] = tuple(len(indices_by_side[side]) for side in terminal_sides)
             treat[position] = tuple(leaf[8][side] for side in terminal_sides)
             indx_in_leaf[position] = tuple(
@@ -255,22 +404,38 @@ def pred_policy_allocation(optp_: 'OptimalPolicy',
                           columns=('Sorter',))
                 for side in terminal_sides
                 )
-            for side in terminal_sides:
-                predicted_treatment[indices_by_side[side]] = leaf[8][side]
-                assigned[indices_by_side[side]] = True
+        for side in terminal_sides:
+            predicted_treatment[indices_by_side[side]] = leaf[8][side]
+            assigned[indices_by_side[side]] = True
+            if with_regions:
+                region_id = 2 * int(leaf[0]) + side
+                predicted_region[indices_by_side[side]] = region_id
+                branch = 'root' if leaf[5] is None else ('left', 'right')[side]
+                region_rows.append({'region_id': region_id,
+                                    'node_id': int(leaf[0]),
+                                    'side': branch,
+                                    'treatment': int(leaf[8][side]),
+                                    'rule': region_rule(paths_by_side[side]),
+                                    'n_obs': len(indices_by_side[side]),
+                                    })
 
         for side in (1, 0):
             child_id = leaf[side + 2]
             if child_id is not None:
                 stack.append((tree_by_id[child_id], indices_by_side[side],
-                              path + [splits_by_side[side]]))
+                              paths_by_side[side] if with_details else path))
 
     if not assigned.all():
         missing = np.flatnonzero(~assigned)
         raise RuntimeError('Policy-tree prediction left observations '
                            f'unassigned: {missing[:10].tolist()}'
                            )
-    if gen_cfg.with_output:
+    if with_regions:
+        region_df = DataFrame({'region_id': predicted_region, 'treatment': predicted_treatment})
+        regions = DataFrame(region_rows).sort_values('region_id').reset_index(drop=True)
+        text = None
+        tree_dic = {'region_df': region_df, 'regions': regions}
+    elif with_details and gen_cfg.with_output:
         fairness_xvariable_correction = (
             optp_.fair_cfg.solvefair_used
             and optp_.fair_cfg.adjust_target in ('xvariables', 'scores_xvariables')
@@ -282,7 +447,26 @@ def pred_policy_allocation(optp_: 'OptimalPolicy',
     else:
         text = tree_dic = None
 
+    if not with_details:
+        return predicted_treatment, [], [], None, None
     return predicted_treatment, indx_in_leaf, terminal_leafs_id, text, tree_dic
+
+
+def region_rule(splits: list[dict[str, Any]]) -> str:
+    """Describe a region path, rounding displayed thresholds to four significant digits."""
+    conditions = []
+    for split in splits:
+        name = split['x_name']
+        left = split['left or right'] == 'left'
+        if split['x_type'] == 'unord':
+            values = sorted(int(value) for value in split['cut-off or set'])
+            comparison = 'in' if left else 'not in'
+            conditions.append(f'{name} {comparison} {values}')
+        else:
+            comparison = '<=' if left else '>'
+            cutoff = split['cut-off or set']
+            conditions.append(f'{name} {comparison} {opt_pt_add.format_policy_tree_cutoff(cutoff)}')
+    return ' and '.join(conditions) if conditions else 'All observations'
 
 
 def two_leafs_info(tree: list[list, ...],
@@ -405,11 +589,11 @@ def subsample_leaf(any_df: DataFrame,
     return any_df_red, x_df_red
 
 
-# No longer used part of old policy tree
+# Classical policy-tree search
 def optimal_tree_proc(optp_: 'OptimalPolicy',
                       data_df: DataFrame,
                       seed: int = 12345,
-                      ) -> tuple[list, NDArray[Any], int]:
+                      ) -> TreeResult:
     """Build optimal policy tree."""
     gen_cfg, pt_cfg, int_cfg = optp_.gen_cfg, optp_.pt_cfg, optp_.int_cfg
     other_cfg = optp_.other_cfg
@@ -421,6 +605,11 @@ def optimal_tree_proc(optp_: 'OptimalPolicy',
      ) = opt_pt_add.prepare_data_for_tree_building(optp_, data_df, seed=seed)
 
     if gen_cfg.mp_parallel > 1.5:
+        terminal, best_reward, stop = _terminal_candidate(
+            data_ps, gen_cfg, other_cfg, pt_cfg, pt_cfg.depth, int_cfg.with_numba,
+            )
+        if stop or not type_x:
+            return terminal
         ray_err_txt='Ray does not start up in policy tree estimation.'
         if int_cfg.mp_use_old_ray:
             if ray is None or ray_tree_search_multip_single is None:
@@ -527,12 +716,18 @@ def optimal_tree_proc(optp_: 'OptimalPolicy',
                 executor.shutdown()
 
 
-        optimal_reward = np.empty(len(type_x))
-        for idx, tree in enumerate(x_trees):
-            optimal_reward[idx] = tree[1]
-        max_i = np.argmax(optimal_reward)
-        optimal_reward = optimal_reward[max_i]
-        optimal_tree, obs_total = x_trees[max_i][0], x_trees[max_i][2]
+        optimal_tree, optimal_reward, obs_total = terminal
+        prefer_tied_split = pt_cfg.depth_tree_2 > 1
+        for candidate_tree, candidate_reward, candidate_counts in x_trees:
+            if candidate_tree is None:
+                continue
+            if candidate_reward > best_reward or (prefer_tied_split
+                                                   and candidate_reward == best_reward):
+                optimal_tree, optimal_reward, obs_total = (
+                    candidate_tree, candidate_reward, candidate_counts,
+                    )
+                best_reward = candidate_reward
+                prefer_tied_split = False
     else:
         optimal_tree, optimal_reward, obs_total = tree_search(data_ps,
                                                               data_ps_diff=data_ps_diff,
@@ -576,179 +771,118 @@ def tree_search_multip_single_backend_policy_final(*, data: dict[str, Any],
     )
 
 
+def _terminal_candidate(data_ps: NDArray[Any],
+                        gen_cfg: 'GenCfg',
+                        other_cfg: 'OtherCfg',
+                        pt_cfg: 'PtCfg',
+                        treedepth: int,
+                        with_numba: bool,
+                        ) -> tuple[TreeResult, float, bool]:
+    """Return the leaf, its comparison reward and whether splitting can stop."""
+    if len(data_ps) < pt_cfg.min_leaf_size:
+        return (None, -inf, None), -inf, True
 
-# No longer used, part of old policy tree (therefore no annotations)
-def tree_search(data_ps, *,
-                data_ps_diff, data_x, name_x, type_x, values_x,
-                pt_cfg, gen_cfg, other_cfg, treedepth, no_further_splits=False,
-                with_numba=True, seed=12345, zero_tol: float = 1e-10,
-                ):
-    """Build tree.
-
-    Parameters
-    ----------
-    data_ps : Numpy array. Policy scores.
-    data_ps_diff : Numpy array. Policy scores as differences.
-    data_x : Numpy array. Policy variables.
-    ind_sort_x : Numpy array. Sorted Indices with respect to cols. of x
-    ind_leaf: Numpy array. Remaining data in leaf.
-    name_x : List of strings. Name of policy variables.
-    type_x : List of strings. Type of policy variable.
-    values_x : List of sets. Values of x for non-continuous variables.
-    pt_cfg, gen_cfg : Dict's. Parameters.
-    treedepth : Int. Current depth of tree.
-    no_further_splits : Boolean.
-        Further splits do not matter. Take next (1st) split as final. Default
-        is False.
-
-    Returns
-    -------
-    tree : List of lists. Current tree.
-    reward : Float. Total reward that comes from this tree.
-    no_by_treat : List of int. Number of treated by treatment state (0-...)
-
-    """
-    if treedepth == 1:  # Evaluate tree
-        tree, reward, no_by_treat = opt_pt_add.evaluate_leaf(
-            data_ps, gen_cfg, other_cfg, pt_cfg, with_numba=with_numba)
-    else:
-        if not no_further_splits and (treedepth < pt_cfg.depth):
-            no_further_splits = opt_pt_add.only_1st_tree_fct3(
-                data_ps, pt_cfg.cost_of_treat_restrict
-                )
-        min_leaf_size = pt_cfg.min_leaf_size * 2**(treedepth - 2)
-        no_of_x, reward = len(type_x), -inf
-        tree = no_by_treat = None
-        for m_i in range(no_of_x):
-            if gen_cfg.with_output:
-                if treedepth == pt_cfg.depth:
-                    txt = (f'{name_x[m_i]:20s}  {m_i / no_of_x * 100:4.1f}%'
-                           ' of variables completed')
-                    mcf_ps.print_mcf(gen_cfg, txt, summary=False)
-            match type_x[m_i]:
-                case 'cont':
-                    values_x_to_check = opt_pt_add.get_values_cont_x(
-                        data_x[:, m_i], pt_cfg.no_of_evalupoints,
-                        with_numba=with_numba
-                        )
-                case 'disc':
-                    values_x_to_check = values_x[m_i][:]
-                case _:
-                    if treedepth < pt_cfg.depth:
-                        values_x_to_check = opt_pt_add.combinations_categorical(
-                            data_x[:, m_i], data_ps_diff,
-                            pt_cfg.no_of_evalupoints, with_numba,
-                            seed=seed, zero_tol=zero_tol,
-                            )
-                    else:
-                        values_x_to_check = values_x[m_i][:]
-            for val_x in values_x_to_check:
-                if type_x[m_i] == 'unord':
-                    left = np.isin(data_x[:, m_i], val_x)
-                else:
-                    left = data_x[:, m_i] <= val_x
-                obs_left = np.count_nonzero(left)
-                if not (min_leaf_size <= obs_left
-                        <= (len(left) - min_leaf_size)):
-                    continue
-                right = np.invert(left)
-                tree_l, reward_l, no_by_treat_l = tree_search(data_ps[left, :],
-                                                             data_ps_diff=data_ps_diff[left, :],
-                                                             data_x=data_x[left, :], name_x=name_x,
-                                                             type_x=type_x, values_x=values_x,
-                                                             pt_cfg=pt_cfg, gen_cfg=gen_cfg,
-                                                             other_cfg=other_cfg,
-                                                             treedepth=treedepth - 1,
-                                                             no_further_splits=no_further_splits,
-                                                             with_numba=with_numba, seed=seed+1,
-                                                             zero_tol=zero_tol,
-                                                             )
-                tree_r, reward_r, no_by_treat_r = tree_search(data_ps[right, :],
-                                                              data_ps_diff=data_ps_diff[right, :],
-                                                              data_x=data_x[right, :],
-                                                              name_x= name_x, type_x=type_x,
-                                                              values_x=values_x, pt_cfg=pt_cfg,
-                                                              gen_cfg=gen_cfg, other_cfg=other_cfg,
-                                                              treedepth=treedepth - 1,
-                                                              no_further_splits=no_further_splits,
-                                                              with_numba=with_numba, seed=seed+1,
-                                                              zero_tol=zero_tol,
-                                                              )
-                if other_cfg.restricted and pt_cfg.enforce_restriction:
-                    reward_l, reward_r = opt_pt_add.adjust_reward(
-                        no_by_treat_l=no_by_treat_l, no_by_treat_r=no_by_treat_r, reward_l=reward_l,
-                        reward_r=reward_r, with_numba=with_numba,
-                        max_by_treat=other_cfg.max_by_treat,
-                        )
-                if reward_l + reward_r > reward:
-                    reward = reward_l + reward_r
-                    no_by_treat = no_by_treat_l + no_by_treat_r
-                    tree = merge_trees(tree_l=tree_l, tree_r=tree_r, name_x_m=name_x[m_i],
-                                       type_x_m=type_x[m_i], val_x=val_x, treedepth=treedepth
-                                       )
-                if no_further_splits and tree is not None:
-                    return tree, reward, no_by_treat
-
-    return tree, reward, no_by_treat
+    terminal = opt_pt_add.evaluate_leaf(data_ps, gen_cfg, other_cfg, pt_cfg,
+                                        with_numba=with_numba)
+    treat, reward, _ = terminal
+    restricted = other_cfg.restricted and pt_cfg.enforce_restriction
+    comparison_reward = reward
+    if restricted and len(data_ps) > other_cfg.max_by_treat[treat]:
+        # A daughter can return the existing fallback for its parent's joint penalty.
+        # A terminal root has no parent to enforce the capacity.
+        comparison_reward = -inf
+        if treedepth == pt_cfg.depth:
+            terminal = (None, -inf, None)
+    stop = treedepth == 1 or len(data_ps) < 2 * pt_cfg.min_leaf_size
+    if stop or restricted:
+        return terminal, comparison_reward, stop
+    same_treatment = opt_pt_add.only_1st_tree_fct3(data_ps, pt_cfg.cost_of_treat_restrict)
+    return terminal, reward, same_treatment
 
 
-def merge_trees(*, tree_l: list[list],
-                tree_r: list[list],
-                name_x_m: str,
-                type_x_m: str,
-                val_x: Real | set[Real],
+def tree_search(data_ps: NDArray[Any], *,
+                data_ps_diff: NDArray[Any],
+                data_x: NDArray[Any],
+                name_x: list[str],
+                type_x: list[str],
+                values_x: list[Any],
+                pt_cfg: 'PtCfg',
+                gen_cfg: 'GenCfg',
+                other_cfg: 'OtherCfg',
                 treedepth: int,
-                _id_gen=count(1),
-                ) -> list[list]:
-    """Merge trees and add new split.
-
-    0: Node identifier (INT: 0-...)
-    1: Parent knot
-    2: Child node left
-    3: Child node right
-    4: Type of node (1: Terminal node, no further splits
-                    0: previous node that lead already to further splits)
-    5: String: Name of variable used for decision of next split
-    6: x_type of variable (policy categorisation, maybe different from MCF)
-    7: If x_type = 'unordered': Set of values that goes to left daughter
-    7: If x_type = 0: Cut-off value (larger goes to right daughter)
-    8: List of Treatment state for both daughters [left, right]
-
-    Parameters
-    ----------
-    tree_l : List of lists. Left tree.
-    tree_r : List of lists. Right tree.
-    name_x_m : String. Name of variables used for splitting.
-    type_x_m : String. Type of variables used for splitting.
-    val_x : Float, Int, or set of Int. Values used for splitting.
-    treedepth : Int. Current level of tree. 1: final level.
-
-    Returns
-    -------
-    new_tree : List of lists. The merged trees.
-
-    """
-    leaf = [None for _ in range(9)]
-    leaf[0], leaf[1] = next(_id_gen), None
-    leaf[5], leaf[6], leaf[7] = name_x_m, type_x_m, val_x
-    if treedepth == 2:  # Final split (defines 2 final leaves)
-        leaf[2], leaf[3], leaf[4] = None, None, 1
-        leaf[8] = [tree_l, tree_r]  # For 1st tree --> treatment states
-        new_tree = [leaf]
+                with_numba: bool = True,
+                seed: int = 12345,
+                zero_tol: float = 1e-10,
+                root_feature: int | None = None,
+                ) -> TreeResult:
+    """Choose a terminal treatment or a split within the remaining depth."""
+    if root_feature is None:
+        best, best_reward, stop = _terminal_candidate(data_ps, gen_cfg, other_cfg, pt_cfg,
+                                                      treedepth, with_numba)
+        if stop:
+            return best
+        features = range(len(type_x))
     else:
-        leaf[2], leaf[3], leaf[4] = tree_l[0][0], tree_r[0][0], 0
-        tree_l[0][1], tree_r[0][1] = leaf[0], leaf[0]
-        new_tree = [None for _ in range(1 + 2 * len(tree_l))]
-        new_tree[0] = leaf
-        i = 1
-        for i_l in tree_l:
-            new_tree[i] = i_l
-            i += 1
-        for i_r in tree_r:
-            new_tree[i] = i_r
-            i += 1
+        # The parallel driver evaluates the unsplit root once for all workers.
+        if treedepth <= 1 or len(data_ps) < 2 * pt_cfg.min_leaf_size:
+            return None, -inf, None
+        best, best_reward = (None, -inf, None), -inf
+        features = (root_feature,)
 
-    return new_tree
+    # A tied split in the first stage can enable an improving split in the second stage.
+    prefer_tied_split = root_feature is None and pt_cfg.depth_tree_2 > 1
+    min_leaf_size = pt_cfg.min_leaf_size
+    for m_i in features:
+        if gen_cfg.with_output and treedepth == pt_cfg.depth and root_feature is None:
+            txt = f'{name_x[m_i]:20s}  {m_i / len(type_x) * 100:4.1f}% of variables completed'
+            mcf_ps.print_mcf(gen_cfg, txt, summary=False)
+        match type_x[m_i]:
+            case 'cont':
+                values_x_to_check = opt_pt_add.get_values_cont_x(
+                    data_x[:, m_i], pt_cfg.no_of_evalupoints, with_numba=with_numba,
+                    )
+            case 'unord' if treedepth < pt_cfg.depth:
+                values_x_to_check = opt_pt_add.combinations_categorical(
+                    data_x[:, m_i], data_ps_diff, pt_cfg.no_of_evalupoints, with_numba,
+                    seed=seed, zero_tol=zero_tol,
+                    )
+            case _:
+                values_x_to_check = values_x[m_i]
+
+        for val_x in values_x_to_check:
+            if type_x[m_i] == 'unord':
+                left = np.isin(data_x[:, m_i], val_x)
+            else:
+                left = data_x[:, m_i] <= val_x
+            obs_left = np.count_nonzero(left)
+            if not min_leaf_size <= obs_left <= len(left) - min_leaf_size:
+                continue
+
+            right = ~left
+            tree_l, reward_l, counts_l = tree_search(
+                data_ps[left], data_ps_diff=data_ps_diff[left], data_x=data_x[left],
+                name_x=name_x, type_x=type_x, values_x=values_x, pt_cfg=pt_cfg, gen_cfg=gen_cfg,
+                other_cfg=other_cfg, treedepth=treedepth - 1, with_numba=with_numba,
+                seed=seed + 1, zero_tol=zero_tol,
+                )
+            tree_r, reward_r, counts_r = tree_search(
+                data_ps[right], data_ps_diff=data_ps_diff[right], data_x=data_x[right],
+                name_x=name_x, type_x=type_x, values_x=values_x, pt_cfg=pt_cfg, gen_cfg=gen_cfg,
+                other_cfg=other_cfg, treedepth=treedepth - 1, with_numba=with_numba,
+                seed=seed + 1, zero_tol=zero_tol,
+                )
+            if other_cfg.restricted and pt_cfg.enforce_restriction:
+                reward_l, reward_r = opt_pt_add.adjust_reward(
+                    no_by_treat_l=counts_l, no_by_treat_r=counts_r, reward_l=reward_l,
+                    reward_r=reward_r, with_numba=with_numba, max_by_treat=other_cfg.max_by_treat,
+                    )
+            split_reward = reward_l + reward_r
+            if split_reward > best_reward or (prefer_tied_split and split_reward == best_reward):
+                tree = opt_pt_add.merge_trees(tree_l=tree_l, tree_r=tree_r, name_x_m=name_x[m_i],
+                                              type_x_m=type_x[m_i], val_x=val_x)
+                best, best_reward = (tree, split_reward, counts_l + counts_r), split_reward
+                prefer_tied_split = False
+    return best
 
 
 # No longer used, more efficient code available (no annotations)
@@ -772,96 +906,28 @@ def _ray_tree_search_multip_single(data_ps, *,
 ray_tree_search_multip_single = (ray.remote(_ray_tree_search_multip_single) if ray is not None
                                  else None
                                  )
-# No longer used, more efficient code available (no annotations)
-def tree_search_multip_single(data_ps, *,
-                              data_ps_diff, data_x, name_x, type_x,
-                              values_x, gen_cfg, pt_cfg, other_cfg, treedepth,
-                              m_i, with_numba=True, seed=12345,
+
+
+def tree_search_multip_single(data_ps: NDArray[Any], *,
+                              data_ps_diff: NDArray[Any],
+                              data_x: NDArray[Any],
+                              name_x: list[str],
+                              type_x: list[str],
+                              values_x: list[Any],
+                              gen_cfg: 'GenCfg',
+                              pt_cfg: 'PtCfg',
+                              other_cfg: 'OtherCfg',
+                              treedepth: int,
+                              m_i: int,
+                              with_numba: bool = True,
+                              seed: int = 12345,
                               zero_tol: float = 1e-10,
-                              ):
-    """Build tree. Only first level. For multiprocessing only.
-
-    Parameters
-    ----------
-    data_ps : Numpy array. Policy scores.
-    data_ps_diff : Numpy array. Policy scores relative to reference category.
-    data_x : Numpy array. Policy variables.
-    ind_sort_x : Numpy array. Sorted Indices with respect to cols. of x
-    ind_leaf: Numpy array. Remaining data in leaf.
-    name_x : List of strings. Name of policy variables.
-    type_x : List of strings. Type of policy variable.
-    values_x : List of sets. Values of x for non-continuous variables.
-    pt_cfg : PtCfg dataclass. Parameters.
-    gen_cfg : gen_cfg dataclass. Parameters.
-    treedepth : Int. Current depth of tree.
-    seed: Int. Seed for combinatorical.
-
-    Returns
-    -------
-    tree : List of lists. Current tree.
-    reward : Float. Total reward that comes from this tree.
-    no_by_treat : List of int. Number of treated by treatment state (0-...)
-
-    """
-    assert treedepth != 1, 'This should not happen in Multiprocessing.'
-    reward, tree, no_by_treat = -inf, None, None
-    if type_x[m_i] == 'cont':
-        values_x_to_check = opt_pt_add.get_values_cont_x(
-            data_x[:, m_i], pt_cfg.no_of_evalupoints, with_numba=with_numba
-            )
-    elif type_x[m_i] == 'disc':
-        values_x_to_check = values_x[m_i][:]
-    else:
-        if treedepth < pt_cfg.depth:
-            values_x_to_check = opt_pt_add.combinations_categorical(
-                data_x[:, m_i], data_ps_diff, pt_cfg.no_of_evalupoints,
-                with_numba, seed=seed, zero_tol=zero_tol,
-                )
-        else:
-            values_x_to_check = values_x[m_i][:]
-    for val_x in values_x_to_check:
-        if type_x[m_i] == 'unord':
-            left = np.isin(data_x[:, m_i], val_x)
-        else:
-            left = data_x[:, m_i] <= val_x
-        obs_left = np.count_nonzero(left)
-        if not (pt_cfg.min_leaf_size <= obs_left
-                <= (len(left)-pt_cfg.min_leaf_size)
-                ):
-            continue
-        right = np.invert(left)
-        tree_l, reward_l, no_by_treat_l = tree_search(data_ps[left, :],
-                                                      data_ps_diff=data_ps_diff[left, :],
-                                                      data_x=data_x[left, :], name_x=name_x,
-                                                      type_x=type_x, values_x=values_x,
-                                                      pt_cfg=pt_cfg, gen_cfg=gen_cfg,
-                                                      other_cfg=other_cfg, treedepth=treedepth-1,
-                                                      with_numba=with_numba, seed=seed+1,
-                                                      zero_tol=zero_tol,
-                                                      )
-        tree_r, reward_r, no_by_treat_r = tree_search(data_ps[right, :],
-                                                      data_ps_diff=data_ps_diff[right, :],
-                                                      data_x=data_x[right, :], name_x=name_x,
-                                                      type_x=type_x, values_x=values_x,
-                                                      pt_cfg=pt_cfg, gen_cfg=gen_cfg,
-                                                      other_cfg=other_cfg, treedepth=treedepth - 1,
-                                                      with_numba=with_numba, seed=seed+1,
-                                                      zero_tol=zero_tol,
-                                                      )
-        if other_cfg.restricted and pt_cfg.enforce_restriction:
-            reward_l, reward_r = opt_pt_add.adjust_reward(no_by_treat_l=no_by_treat_l,
-                                                          no_by_treat_r=no_by_treat_r,
-                                                          reward_l=reward_l, reward_r=reward_r,
-                                                          with_numba=with_numba,
-                                                          max_by_treat=other_cfg.max_by_treat,
-                                                          )
-        if reward_l + reward_r > reward:
-            reward = reward_l + reward_r
-            no_by_treat = no_by_treat_l + no_by_treat_r
-            tree = merge_trees(tree_l=tree_l, tree_r=tree_r, name_x_m=name_x[m_i],
-                               type_x_m=type_x[m_i], val_x=val_x, treedepth=treedepth
-                               )
-    return tree, reward, no_by_treat
+                              ) -> TreeResult:
+    """Search one root feature using the same daughter search as serial fitting."""
+    return tree_search(data_ps, data_ps_diff=data_ps_diff, data_x=data_x, name_x=name_x,
+                       type_x=type_x, values_x=values_x, pt_cfg=pt_cfg, gen_cfg=gen_cfg,
+                       other_cfg=other_cfg, treedepth=treedepth, root_feature=m_i,
+                       with_numba=with_numba, seed=seed, zero_tol=zero_tol)
 
 
 def final_leaf_dict(leaf: list, left_right: str) -> dict:
@@ -889,20 +955,15 @@ def final_leaf_dict(leaf: list, left_right: str) -> dict:
 
 def get_adjusted_optp(optp_: 'OptimalPolicy',
                       tree_number: int,
-                      tree_levels: int,
                       ) -> 'OptimalPolicy':
     """Copy and adjust instance of policy tree."""
     optp_local = deepcopy(optp_)
     match tree_number:
         case 0:
             optp_local.pt_cfg.depth = optp_.pt_cfg.depth_tree_1
-            if tree_levels == 2:
-                # Adjust minimum leaf size --> speeds up computation
-                optp_local.pt_cfg.min_leaf_size = round(
-                    optp_.pt_cfg.min_leaf_size * 2**(optp_.pt_cfg.depth_tree_2 - 1)
-                    )
         case 1:
             optp_local.pt_cfg.depth = optp_.pt_cfg.depth_tree_2
+            optp_local.pt_cfg.depth_tree_2 = 1  # No further stage follows this search.
         case _:
             raise NotImplementedError('Not yet (?) implemented for more than 2 '
                                       'levels of optimal trees.'
@@ -913,16 +974,19 @@ def get_adjusted_optp(optp_: 'OptimalPolicy',
 def get_data_from_tree(optp_local: 'OptimalPolicy',
                        data_df: DataFrame,
                        tree: list[list]
-                       ) -> tuple[list[DataFrame], list[int]]:
-    """Get the data for the final leafs as list."""
+                       ) -> tuple[list[DataFrame], list[tuple[int, int]]]:
+    """Get the data and the attachment point for each terminal region."""
     leaf_data_df_list, leaf_id_list = [], []
     optp_local.pt_cfg.policy_tree = tree
     optp_local.gen_cfg.with_output = False
     _, idx_in_leaf, leaf_id, _, _ = pred_policy_allocation(optp_local, data_df)
-    for idx, id_ in zip(idx_in_leaf, leaf_id):
-        for idx_left_right in idx:
-            leaf_id_list.append(id_)
-            leaf_data_df_list.append(data_df.iloc[idx_left_right['Sorter'].tolist()])
+    by_id = {node[0]: node for node in tree}
+    for indices, node_id in zip(idx_in_leaf, leaf_id, strict=True):
+        node = by_id[node_id]
+        sides = (0,) if node[5] is None else [side for side in (0, 1) if node[2 + side] is None]
+        for side, positions in zip(sides, indices, strict=True):
+            leaf_id_list.append((node_id, side))
+            leaf_data_df_list.append(data_df.iloc[positions['Sorter'].to_numpy()])
 
     return leaf_data_df_list, leaf_id_list
 
@@ -943,36 +1007,27 @@ def renumber_tree(tree: list[list], first_id: int = 0) -> list[list]:
     return tree
 
 
-def merge_tree_levels(leaf_id_list: list[int],
+def merge_tree_levels(leaf_id_list: list[tuple[int, int]],
                       level_2_dic: dict,
                       ) -> list[list]:
-    """Merge second level trees to first level tree."""
-    no_final_double_leafs = round(len(leaf_id_list) / 2)
+    """Attach each second-stage tree to its exact first-stage terminal region."""
     tree = deepcopy(level_2_dic['level_1_tree'])
-    next_id = max(node[0] for node in tree) + 1
-    for idx in range(no_final_double_leafs):
-        # Find leaf in 1st tree that has to be adapted
-        leaf_1_idx = find_leaf_one_idx(tree, leaf_id_list[idx*2])
-        # Relevant trees of second round
-        tree_2_l = deepcopy(level_2_dic['level_2_tree_list'][idx*2])
-        tree_2_r = deepcopy(level_2_dic['level_2_tree_list'][idx*2+1])
-        for side, subtree in enumerate((tree_2_l, tree_2_r)):
-            if subtree is None:
-                continue
-            subtree = renumber_tree(subtree, next_id)
-            next_id += len(subtree)
-            subtree[0][1] = tree[leaf_1_idx][0]
-            tree[leaf_1_idx][side + 2] = subtree[0][0]
-            tree[leaf_1_idx][4] = 0
-            tree.extend(subtree)
+    subtrees = level_2_dic['level_2_tree_list']
+    if tree[0][5] is None:
+        return tree if subtrees[0] is None else deepcopy(subtrees[0])
 
+    by_id = {node[0]: node for node in tree}
+    next_id = max(by_id) + 1
+    for (node_id, side), subtree in zip(leaf_id_list, subtrees, strict=True):
+        if subtree is None:
+            continue
+        parent = by_id[node_id]
+        if subtree[0][5] is None:
+            parent[8][side] = subtree[0][8][0]
+            continue
+        subtree = renumber_tree(deepcopy(subtree), next_id)
+        next_id += len(subtree)
+        subtree[0][1] = node_id
+        parent[side + 2], parent[4], parent[8][side] = subtree[0][0], 0, None
+        tree.extend(subtree)
     return tree
-
-
-def find_leaf_one_idx(tree: list[list], leaf_id: int) -> int:
-    """Find id of a leaf in another tree."""
-    for idx, leaf in enumerate(tree):
-        if leaf_id == leaf[0]:
-            return idx
-
-    raise ValueError('Leaf id not found.')

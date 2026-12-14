@@ -1,14 +1,20 @@
 from copy import deepcopy
+from numbers import Integral
 from pathlib import Path
 from time import time
 
 import numpy as np
 from pandas import DataFrame
 
+from mcf import __version__
 from mcf.mcf_feature_selection import FsCfg
 from mcf.optpolicy_data import dataframe_checksum
+from mcf.mcf_result_metadata import policy_metadata
+from mcf.optpolicy_evaluation import WelfareImportanceGroups
 from mcf import optpolicy_init as op_init
 from mcf import optpolicy_methods as op_methods
+from mcf import optpolicy_pt as op_pt
+from mcf import optpolicy_fair as op_fair
 from mcf import optpolicy_version as op_version
 from mcf.mcf_print_stats import print_mcf
 
@@ -37,7 +43,8 @@ class OptimalPolicy:
 
     estrisk_value : Float or integer (or None), optional
         Finite multiplier k in 'policy_score - k * standard_error', used to adjust policy scores
-        for estimation risk. NaN and infinite values raise ValueError during initialization.
+        for estimation risk. Python and NumPy integer and floating-point scalars are accepted.
+        NaN and infinite multipliers raise ValueError during initialization.
         If computing the adjustment overflows floating-point arithmetic, adjustment raises
         ValueError even when the multiplier, original scores and standard errors are finite.
         Default (or None) is 1.
@@ -261,6 +268,8 @@ class OptimalPolicy:
         If neither list supplies variables, or any requested variable is missing from the evaluation
         data, this analysis is skipped. The random reference allocation and allocations assigning
         every observation to the same treatment are also skipped.
+        For fitted policy trees, evaluate() additionally reports the loss of net welfare when
+        decision variables are permuted. Set the groups and repetition count in evaluate().
         Default (or None) is True.
 
     other_costs_of_treat : List or tuple of floats (or None), optional
@@ -290,7 +299,10 @@ class OptimalPolicy:
         ``'var_polscore_name'``. Values must be finite and between 0 and 1
         inclusive, and their sum must be at least 1.
         Integer capacities are computed as ``floor(n * share)``, where ``n`` is
-        the number of observations used by :meth:`~OptimalPolicy.solve`.
+        the number of observations used by :meth:`~OptimalPolicy.solve`. A product within two
+        floating-point spacings of a whole number uses that integer capacity. For NumPy float16
+        and float32 shares, a whole-number capacity is also recognised when its implied share
+        matches at the supplied precision and that precision resolves individual slots.
         If the total capacity falls short by one observation, one extra slot is
         assigned to a treatment with a positive share. Larger shortfalls raise
         ``ValueError``.
@@ -298,7 +310,9 @@ class OptimalPolicy:
         the unrestricted ``'bb'`` allocation is also returned.
         For ``'bps_classifier'``, the restrictions apply to the constrained training
         allocations; classifier predictions need not satisfy them.
-        Policy trees use calibrated costs and may exceed the requested shares.
+        Policy trees use calibrated costs and prefer capacity-feasible assignments when leaf
+        rewards tie. Each fitted leaf has one treatment. The tree may exceed the requested
+        shares, including on a new prediction sample.
         The default is None, which uses 1 for every treatment.
 
     pt_depth_tree_1 : Integer or float (or None), optional
@@ -333,7 +347,7 @@ class OptimalPolicy:
         The candidate limit is the product of this multiplier and
         ``'pt_no_of_evalupoints'``, truncated to an integer and bounded below by 1.
         If the number of possible splits does not exceed this limit, all are considered.
-        The default is 1. Explicit None, nonnumeric input, or a value below 0.1 uses 2.
+        The default (or None) is 1. Nonnumeric input or a value below 0.1 uses 2.
 
     pt_no_of_evalupoints : Integer or float (or None), optional
         Controls candidate split values for ordered features in ``'policy_tree'`` and
@@ -359,8 +373,7 @@ class OptimalPolicy:
         multiplied by the smallest positive maximum treatment share.
         Supplied and automatically computed values are rounded to the nearest
         integer and bounded below by 1.
-        When a second tree stage is enabled, the first-stage minimum is multiplied
-        by ``2 ** d2``; the second stage uses the unscaled minimum.
+        The same minimum applies to terminal leaves in both stages.
         Only used for policy trees.
         The default is None.
 
@@ -413,19 +426,20 @@ class OptimalPolicy:
     var_polscore_desc_name : String, list or tuple (or None), optional
         Names of additional treatment-specific scores used by :meth:`~OptimalPolicy.evaluate`.
         Supply a flat sequence of names or nested lists/tuples, which are flattened.
-        Names are converted to lowercase and deduplicated before forming consecutive blocks of
-        K names, where K is the number of treatments. Each block defines one additional score set
-        and must follow the treatment order in 'var_polscore_name'.
+        Each consecutive block of K names follows the treatment order in 'var_polscore_name'.
+        Names are case-insensitive. Several treatments or blocks may use the same column.
+        Identical complete blocks are reported once. If distinct blocks start with the same
+        score name, later output labels include the evaluated block number.
         A block is evaluated only if it contains K names and all its columns exist in the
         evaluation data. Incomplete blocks and blocks with missing columns are skipped.
         Default is None.
 
-    var_polscore_name : String, list or tuple of strings (or None), optional
+    var_polscore_name : String, list or tuple of strings, required
         Names of treatment-specific policy scores, usually estimated potential outcomes.
         Their order defines treatment codes 0 to K - 1, where K is the number of scores.
-        Names must be supplied when creating the instance, before calling any method.
-        Default is None, but omitting the names or passing None currently raises TypeError during
-        initialization.
+        Supply at least one nonempty column name when creating the instance. Omitting the
+        keyword, passing None, or supplying an empty selection raises ValueError.
+        OptimalPolicyVersions derives these names from its treatment-to-score mapping.
 
     var_polscore_se_name : String, list or tuple of strings (or None), optional
         Names of columns containing the standard errors of the policy scores.
@@ -487,6 +501,8 @@ class OptimalPolicy:
         They are also used to describe allocations.
         For 'policy_tree', 'policy tree old' and 'bps_classifier', use integer-coded categories with
         at least three distinct values in the training data retained after initial cleaning.
+        A fitted 'bps_classifier' accepts any subset of these codes. A known code can be
+        supplied as an integer or as the same numeric value in a floating-point column.
         Specify binary variables through 'var_x_name_ord' instead.
         The requirement for at least one decision variable is described under 'var_x_name_ord'.
         Default is None, which supplies no unordered decision variables.
@@ -559,6 +575,11 @@ class OptimalPolicy:
         Only used when ``'_int_mp_use_old_ray'`` is False.
         The default is None. This selects ``'joblib'`` on Windows or when Ray
         cannot be imported. Otherwise, None selects ``'ray'``.
+        On Intel Macs, use Joblib and the conda-forge installation in the README.
+        On Python 3.14 platforms with a Ray wheel, install the optional backend with
+        ``python -m pip install "mcf[ray]==0.12.0"``. Select ``_int_mp_backend='ray'``
+        to request it explicitly. On Python 3.15, use Joblib for multiprocessing.
+        Ray 2.61.0 has no CPython 3.15 wheel.
         Internal variable, change default only if you know what you do.
 
     _int_mp_batches : Integer, float or string (or None), optional
@@ -595,7 +616,7 @@ class OptimalPolicy:
         The base directory is removed only if the executor created it and
         it is empty. A directory that already existed is retained.
         Cleanup failures issue warnings and may leave temporary files.
-        Default is Path.cwd() / 'joblibtemp', evaluated at module import.
+        The default is None.
         Internal variable, change default only if you know what you do.
 
     Attributes
@@ -658,7 +679,7 @@ class OptimalPolicy:
                  fair_type='Quantiled',
                  fs_rel_vi_threshold=0, fs_other_sample=True, fs_other_sample_share=0.33,
                  fs_yes=False,
-                 gen_method='best_policy_score', gen_mp_parallel='None',
+                 gen_method='best_policy_score', gen_mp_parallel=None,
                  gen_outfiletext='txtFileWithOutput', gen_outpath=None, gen_output_type=2,
                  gen_variable_importance=True,
                  other_costs_of_treat=None, other_costs_of_treat_mult=None, other_max_shares=None,
@@ -677,10 +698,11 @@ class OptimalPolicy:
                 _int_mp_use_old_ray=False,
                 _int_mp_backend=None, _int_mp_batches='automatic',
                 _int_mp_memmap_min_bytes=4*1024*1024,
-                _int_mp_memmap_dir=Path.cwd() / 'joblibtemp',
+                _int_mp_memmap_dir=None,
                 _int_show_plots: bool | None = True,
+                _int_version_gen_cfg: op_init.GenCfg | None = None,
                 ):
-        self.__version__ = '0.11.0'
+        self.__version__ = __version__
 
         self.int_cfg = op_init.IntCfg.from_args(cuda=False,
                                                 output_no_new_dir=_int_output_no_new_dir,
@@ -695,13 +717,16 @@ class OptimalPolicy:
                                                 mp_memmap_min_bytes=_int_mp_memmap_min_bytes,
                                                 mp_memmap_dir=_int_mp_memmap_dir,
                                                 )
-        self.gen_cfg = op_init.GenCfg.from_args(method=gen_method, mp_parallel=gen_mp_parallel,
-                                                outfiletext=gen_outfiletext,
-                                                outpath=gen_outpath, output_type=gen_output_type,
-                                                variable_importance=gen_variable_importance,
-                                                with_output=self.int_cfg.with_output,
-                                                new_outpath=not self.int_cfg.output_no_new_dir,
-                                                )
+        if _int_version_gen_cfg is None:
+            self.gen_cfg = op_init.GenCfg.from_args(
+                method=gen_method, mp_parallel=gen_mp_parallel, outfiletext=gen_outfiletext,
+                outpath=gen_outpath, output_type=gen_output_type,
+                variable_importance=gen_variable_importance, with_output=self.int_cfg.with_output,
+                new_outpath=not self.int_cfg.output_no_new_dir,
+                )
+        else:
+            # Version trees use the main run's output files from the start of construction.
+            self.gen_cfg = deepcopy(_int_version_gen_cfg)
         self.dc_cfg = op_init.DataCleanCfg.from_args(check_perfectcorr=dc_check_perfectcorr,
                                                      min_dummy_obs=dc_min_dummy_obs,
                                                      )
@@ -747,6 +772,7 @@ class OptimalPolicy:
                                                   adj_type=fair_type,
                                                   )
         self.fs_cfg = FsCfg.from_args(rel_vi_threshold=fs_rel_vi_threshold,
+                                      mse_for_classifier=False,
                                       other_sample=fs_other_sample,
                                       other_sample_share=fs_other_sample_share,
                                       yes=fs_yes
@@ -776,6 +802,8 @@ class OptimalPolicy:
         For 'policy_tree', 'policy tree old' and 'bps_classifier', first run solve() or solvefair()
         on this instance to fit the allocation rule. With 'best_policy_score', allocate() computes
         allocations directly from the supplied policy scores and does not require prior training.
+        Each batch uses capacities computed from its eligible observations. Only an explicit
+        solve() or solvefair() records a training sample and training allocation for reporting.
 
         Parameters
         ----------
@@ -783,8 +811,8 @@ class OptimalPolicy:
             Input data with at least features or policy scores
             (depending on algorithm).
 
-        data_title : String, optional
-            This string is used as title in outputs. The default is ''.
+        data_title : String (or None), optional
+            Title used in outputs. The default (or None) is ''.
 
         fair_adjust_decision_vars : Boolean, optional
             Controls recomputation of decision-variable fairness adjustments.
@@ -796,6 +824,9 @@ class OptimalPolicy:
             does not require decision variables, so False does not trigger their adjustment.
             If all current policy-score columns are supplied, earlier risk and fairness inputs are
             unnecessary for best-policy-score allocation unless True requests variable adjustment.
+            When recomputing an adjustment, best-policy-score allocation first removes rows
+            with missing required inputs. A fitted tree or classifier requires complete inputs
+            for every prediction row.
             On an instance that has not used :meth:`~OptimalPolicy.solvefair`,
             this option has no effect.
             The default is False.
@@ -805,24 +836,92 @@ class OptimalPolicy:
         results : Dictionary.
             Contains the results. This dictionary has the following structure:
             'allocation_df' : DataFrame
+
                 Treatment allocations, with one row per observation used for allocation
                 and one column per allocation rule. Entries are treatment codes.
                 Column names depend on the allocation method and restrictions.
                 The input features and policy scores are not included.
+
+            'retained_positions' : 1-D NumPy array of int64, for 'best_policy_score'
+
+                Zero-based positions of the input rows in allocation order. Use
+                data_df.iloc[results['retained_positions']] to select the corresponding rows.
+
             'outpath' : Path or None
+
                 Directory in which output is saved.
                 None if _int_with_output is False.
 
         """
-        allocation_df, self.gen_cfg.outpath = op_methods.allocate_method(
+        if data_title is None:
+            data_title = ''
+        allocation_df, self.gen_cfg.outpath, retained_positions = op_methods.allocate_method(
             self, data_df, data_title=data_title,
             fair_adjust_decision_vars=fair_adjust_decision_vars,
             )
         results_dic = {'allocation_df': allocation_df, 'outpath': self.gen_cfg.outpath}
+        if retained_positions is not None:
+            results_dic['retained_positions'] = retained_positions
 
         return results_dic
 
-    def evaluate(self, allocation_df, data_df, data_title='', seed=12434):
+    def predict_regions(self: 'OptimalPolicy', data_df: DataFrame,
+                        fair_adjust_decision_vars: bool = False,
+                        ) -> dict[str, DataFrame]:
+        """Return membership and rules for every terminal region of a fitted policy tree.
+
+        Parameters
+        ----------
+        data_df : DataFrame
+            Prediction observations with the decision variables required by the fitted tree.
+            Rows are neither removed nor reordered. Names are matched without case sensitivity.
+        fair_adjust_decision_vars : Boolean, optional
+            Apply the same fairness preprocessing as :meth:`~OptimalPolicy.allocate`.
+            False reuses available adjusted variables and computes missing required ones.
+            True recomputes them after :meth:`~OptimalPolicy.solvefair`. Default is False.
+
+        Returns
+        -------
+        results : Dictionary
+            ``'region_df'`` is a DataFrame with ``'region_id'`` and ``'treatment'`` in input row
+            order, with a consecutive index starting at zero. ``'regions'`` describes all fitted
+            terminal regions, including those receiving no prediction observations. Its columns
+            are ``'region_id'``, ``'node_id'``, ``'side'``, ``'treatment'``, ``'rule'``
+            and ``'n_obs'``.
+            Rules use the fitted decision variables, including adjusted variables after solvefair.
+            A region ID is twice its stored node ID plus zero for the left side or one for the
+            right side. An unsplit root is region 0 and has side 'root'.
+            IDs need not be consecutive. They are independent of the prediction
+            sample, recommended treatment and output settings, but refer to this fitted tree only.
+
+        Notes
+        -----
+        First fit a ``'policy_tree'`` or ``'policy tree old'`` rule using
+        :meth:`~OptimalPolicy.solve`.
+        Unlike grouping by recommended treatment, region membership keeps separate terminal
+        leaves that recommend the same treatment. No outcomes or policy scores are required.
+        """
+        if self.gen_cfg.method not in ('policy_tree', 'policy tree old'):
+            raise ValueError('predict_regions() requires a fitted policy-tree allocation rule.')
+        if not self.pt_cfg.policy_tree:
+            raise RuntimeError('No fitted policy tree is available for prediction.')
+        data_df = data_df.reset_index(drop=True).rename(columns=str.casefold)
+        if self.fair_cfg.solvefair_used:
+            data_df, self.fair_cfg, _ = op_fair.fair_adjust_data_for_pred(self.fair_cfg,
+                                                                          self.gen_cfg,
+                                                                          self.var_cfg,
+                                                                          data_df,
+                                                                          fair_adjust_decision_vars,
+                                                                          )
+        data_df = op_pt.prepare_policy_tree_prediction(self, data_df)
+        _, _, _, _, results = op_pt.pred_policy_allocation(self, data_df, with_regions=True)
+        return results
+
+    def evaluate(self, allocation_df: DataFrame, data_df: DataFrame, data_title: str | None = '',
+                 seed: int | None = 12434, *,
+                 welfare_vi_groups: WelfareImportanceGroups | None = None,
+                 welfare_vi_repetitions: int | None = None,
+                 ) -> dict:
         """
         Evaluate allocation with potential outcome data.
 
@@ -855,11 +954,35 @@ class OptimalPolicy:
             protected columns; nonnumeric categories receive NaN for this measure. Categorical
             dependence measures are still computed when the distinct-value threshold permits them.
 
-        data_title : String, optional
-            This string is used as title in outputs. The default is ''.
+        data_title : String (or None), optional
+            Title used in outputs. The default (or None) is ''.
 
-        seed : Integer, optional
-            Seed for random number generators. The default is 12434.
+        seed : Integer (or None), optional
+            Seed for random number generators. The default (or None) is 12434.
+
+        welfare_vi_groups : Mapping from strings to decision-variable names, optional
+            Choose the rows shown in the welfare-importance table for a fitted policy tree.
+            The default (None) reports each split variable individually. An explicit mapping
+            specifies the complete set of groups to evaluate. Each key supplies the displayed
+            label. Its value can be one fitted decision-variable name or a sequence of names.
+            For example, {'Work history': ('months_out_of_work', 'recent_employment')} reports
+            one row, with both variables taken from the same donor row on each shuffle.
+            Names match without case sensitivity. Use the fitted names after fairness adjustment.
+            A group containing only unused decision variables has zero loss. Each group is
+            evaluated separately. Group losses can overlap and need not add up.
+
+        welfare_vi_repetitions : Nonnegative integer or None, optional
+            Number of independent row permutations averaged per group. Omission or None selects
+            five. Zero skips welfare importance. Use more repetitions to reduce Monte Carlo
+            variation at the cost of additional predictions. Each group uses the same sequence
+            of permutations, controlled by seed. The tree is fitted only during policy learning.
+            With output and gen_variable_importance enabled, evaluate() computes the baseline
+            by applying the fitted tree to the original evaluation inputs. Shuffling a group
+            can route a row to a different leaf. The original row's evaluation scores and
+            treatment costs determine its welfare under both assignments. The average welfare
+            loss is in score units per observation. A positive number denotes lower welfare
+            after shuffling. The table also reports the percentage of rows changing treatment.
+            For a capacity-constrained tree, shuffling can change treatment shares.
 
         Returns
         -------
@@ -875,15 +998,38 @@ class OptimalPolicy:
                 scores are available, gross mean welfare is stored under the same key as the outer
                 entry, and net mean welfare under 'welfare net of costs'. Additional score summaries
                 and fairness diagnostics are included when applicable.
+            'policy_metadata': Detached snapshot of the treatment order, policy configuration and
+                fitted rule at evaluation time. McfLlm uses it to interpret this evaluation.
+            'policy_tree_welfare_importance': When requested for a policy tree, a dictionary
+                with the unshuffled mean net welfare, a description and a table with one row
+                per feature or group. The table and baseline are None when the diagnostic is
+                unavailable. A positive loss means that shuffling reduced mean net welfare.
             'outpath' : Path or None
                 Directory in which output is saved.
                 None if _int_with_output is False.
 
         """
-        results_dic, self.gen_cfg.outpath = op_methods.evaluate_method(
-            self, allocation_df, data_df, data_title=data_title, seed=seed
-            )
-        results_all_dic = {'results_dic': results_dic, 'outpath': self.gen_cfg.outpath}
+        if data_title is None:
+            data_title = ''
+        if seed is None:
+            seed = 12434
+        if welfare_vi_repetitions is None:
+            welfare_vi_repetitions = 5
+        if (not isinstance(welfare_vi_repetitions, Integral)
+                or isinstance(welfare_vi_repetitions, bool) or welfare_vi_repetitions < 0):
+            raise ValueError('welfare_vi_repetitions must be a nonnegative integer or None.')
+        results_dic, self.gen_cfg.outpath, welfare_importance = op_methods.evaluate_method(
+            self, allocation_df, data_df, data_title=data_title, seed=seed,
+            welfare_vi_groups=welfare_vi_groups, welfare_vi_repetitions=welfare_vi_repetitions)
+        results_all_dic = {'results_dic': results_dic, 'outpath': self.gen_cfg.outpath,
+                           'policy_metadata': policy_metadata(self)}
+        if welfare_importance is not None:
+            table = welfare_importance.table
+            results_all_dic['policy_tree_welfare_importance'] = {
+                'baseline_net_welfare': welfare_importance.baseline_net_welfare,
+                'table': None if table is None else table.copy(),
+                'description': welfare_importance.description,
+                }
 
         return results_all_dic
 
@@ -917,6 +1063,7 @@ class OptimalPolicy:
         results_dic : Dictionary.
             Contains the results. This dictionary has the following structure:
             'outpath' : Path
+
                 Location of directory in which output is saved.
 
         """
@@ -950,25 +1097,32 @@ class OptimalPolicy:
             column and its keyword entry. Repeated calls may replace previously generated scores.
             Column names are converted to lowercase in the returned data.
 
-        data_title : String, optional
-            This string is used as title in outputs. The default is ''.
+        data_title : String (or None), optional
+            Title used in outputs. The default (or None) is ''.
 
         Returns
         -------
         results_dic : Dictionary.
             Contains the results. This dictionary has the following structure:
             'data_estrisk_df' : DataFrame
+
                 Input data with additional policy scores adjusted for estimation risk:
                 policy_score - estrisk_value * standard_error.
                 The added column names have the suffix '_estrisk'.
                 The row index is reset to consecutive integers starting at zero.
+
             'estrisk_scores_names' : List of strings.
+
                 Names of adjusted scores.
+
             'outpath' : Path or None
+
                 Directory in which output is saved.
                 None if _int_with_output is False.
 
         """
+        if data_title is None:
+            data_title = ''
         (data_estrisk_df, estrisk_scores_names, self.gen_cfg.outpath
          ) = op_methods.estrisk_adjust_method(self, data_df, data_title=data_title)
         results_dic = {'data_estrisk_df': data_estrisk_df,
@@ -990,6 +1144,9 @@ class OptimalPolicy:
         replaced rather than adjusted a second time. The latest call replaces the cached training
         data used for decision-variable adjustment during allocate(). If estrisk_adjust() was used
         before the first call, these input policy scores are the risk-adjusted scores.
+        Fairness adjustments are fitted on observations complete in the required policy scores,
+        fairness inputs and features used by the requested method. For best-policy-score rules,
+        'result_dic' includes their zero-based 'retained_positions' in the input data.
         Generated column names must not coincide with another configured input variable name.
         Such conflicts raise ValueError; rename the conflicting input column and its keyword entry.
         When both scores and decision variables are adjusted, use separately named input columns for
@@ -1000,26 +1157,33 @@ class OptimalPolicy:
         ----------
         data_df : DataFrame
             Input data to train particular allocation algorithm.
-        data_title : String, optional
-            This string is used as title in outputs. The default is ''.
+        data_title : String (or None), optional
+            Title used in outputs. The default (or None) is ''.
 
         Returns
         -------
         results_all_dict : Dictionary.
             Contains the results. This dictionary has the following structure:
             'allocation_df' : DataFrame
+
                 Treatment allocations, with one row per observation used for allocation
                 and one column per allocation rule. Entries are treatment codes.
                 Column names depend on the allocation method and restrictions.
                 The input features and policy scores are not included.
+
             'result_dic' : Dictionary
+
                 Contains additional information about trained allocation rule.
                 Only complete when keyword _int_with_output is True.
+
             'outpath' : Path or None
+
                 Directory in which output is saved.
                 None if _int_with_output is False.
 
         """
+        if data_title is None:
+            data_title = ''
         (allocation_df, result_dic, self.gen_cfg.outpath
          ) = op_methods.solvefair_method(self, data_df, data_title=data_title)
         results_all_dic = {'allocation_df': allocation_df,
@@ -1034,30 +1198,40 @@ class OptimalPolicy:
         Training preparation keeps the required columns and removes rows with missing
         values in those columns. This cleaning is always performed.
         Covariate screening runs automatically for 'policy_tree', 'policy tree old'
-        and 'bps_classifier'. It is skipped for 'best_policy_score'.        
+        and 'bps_classifier'. It is skipped for 'best_policy_score'.
+        If screening removes every decision variable, a policy tree can still assign one
+        treatment to all observations, subject to its minimum leaf size and restrictions.
 
         Parameters
         ----------
         data_df : DataFrame
             Input data to train particular allocation algorithm.
-        data_title : String, optional
-            This string is used as title in outputs. The default is ''.
+        data_title : String (or None), optional
+            Title used in outputs. The default (or None) is ''.
 
         Returns
         -------
         results_all_dict : Dictionary.
             Contains the results. This dictionary has the following structure:
             'allocation_df' : DataFrame
+
                 Treatment allocations, with one row per observation used for allocation
                 and one column per allocation rule. Entries are treatment codes.
                 Column names depend on the allocation method and restrictions.
                 The input features and policy scores are not included.
+
             'result_dic' : Dictionary
+
                 Contains additional information about trained allocation rule.
                 Only complete when keyword _int_with_output is True.
+                For 'best_policy_score', 'retained_positions' gives the zero-based input
+                positions in allocation order, including when _int_with_output is False.
+
             'outpath' : Path or None
+
                 Directory in which output is saved.
                 None if _int_with_output is False.
+
         data_df : DataFrame
             Second item of the returned tuple. Contains the input data for the observations used to
             train the allocation rule. Rows removed during preparation or reserved for feature
@@ -1067,6 +1241,8 @@ class OptimalPolicy:
             be added during preparation.
 
         """
+        if data_title is None:
+            data_title = ''
         allocation_df, result_dic, self.gen_cfg.outpath, data_df = op_methods.solve_method(
             self, data_df, data_title=data_title
             )
@@ -1081,16 +1257,20 @@ class OptimalPolicy:
 
         Parameters
         ----------
-        title : String, optional
-            Text appended to the summary heading. Default is ''.
-        line_length : Integer, optional
+        title : String (or None), optional
+            Text appended to the summary heading. The default (or None) is ''.
+        line_length : Integer (or None), optional
             Number of '=' characters in the heading's separator line. It does not wrap the text.
-            Default is 100.
+            The default (or None) is 100.
 
         Returns
         -------
         None
         """
+        if title is None:
+            title = ''
+        if line_length is None:
+            line_length = 100
         txt = '\n' + '=' * line_length + '\nSummary of computation times of all steps '
         txt += title
         print_mcf(self.gen_cfg, txt, summary=True)
@@ -1104,7 +1284,7 @@ class OptimalPolicy:
                        welfare_df: DataFrame, *,
                        welfare_reference_df = None,   # : DataFrame | None = None,
                        outpath: str | Path | None = None,
-                       title: str = '',
+                       title: str | None = '',
                        ) -> dict:      # dict[str, DataFrame | Path | None]:
         """
         Compare the winners and loser.
@@ -1144,14 +1324,15 @@ class OptimalPolicy:
             None reuses the instance's configured text-file paths.
             The default is None.
 
-        title : String, optional
-            Title used in the statistics. The default is ''.
+        title : String (or None), optional
+            Title used in the statistics. The default (or None) is ''.
 
         Returns
         -------
         results_dict : Dictionary.
             Contains the results. This dictionary has the following structure:
             'data_plus_cluster_number_df' : DataFrame
+
                 ``data_df`` with a cluster-label column named
                 ``'Welfare_change_cluster_<welfare>_minus_<reference>'``.
                 ``<welfare>`` and ``<reference>`` are the column names from
@@ -1160,7 +1341,9 @@ class OptimalPolicy:
                 Labels start at 0 and increase with the cluster's mean welfare change.
                 If welfare changes are constant, every observation receives label 0.
                 The supplied ``data_df`` is modified in place.
+
             'outpath' : Path or None
+
                 Supplied directory converted to Path, or the existing
                 self.gen_cfg.outpath when outpath is None.
                 Assigned to self.gen_cfg.outpath on successful return.
@@ -1177,6 +1360,8 @@ class OptimalPolicy:
         text. With outpath=None, this case can also run with output disabled.
 
         """
+        if title is None:
+            title = ''
         data_plus_cluster_number_df, self.gen_cfg.outpath = op_methods.winners_losers_method(
              self, data_df, welfare_df,
              welfare_reference_df=welfare_reference_df, outpath=outpath, title=title,
@@ -1226,7 +1411,8 @@ class OptimalPolicyVersions:
 
     params_optpol : Dictionary (or None), optional
         Keyword arguments for the underlying OptimalPolicy instances. Unspecified settings use
-        their defaults. ``'var_polscore_name'`` is set internally from ``'policyscores_dict'``.
+        their defaults. A missing or None ``'gen_method'`` selects ``'best_policy_score'``.
+        ``'var_polscore_name'`` is set internally from ``'policyscores_dict'``.
         If supplied, ``'other_costs_of_treat'`` needs one value per main treatment, in dictionary
         order; each version inherits its main treatment's cost.
         For ``'gen_method'`` == ``'policy_tree'``, supplied ``'other_max_shares'`` and
@@ -1234,6 +1420,8 @@ class OptimalPolicyVersions:
         unrestricted shares and cost multipliers of 1; their depths follow ``'depth_version_tree'``.
         With other methods, these two parameters use one value per treatment version, in the
         flattened score order of ``'policyscores_dict'``.
+        For 'policy_tree', the main tree opens the run's output directory. All version trees
+        append to the same detailed and summary logs when file output is enabled.
         For 'policy_tree', 'var_d_name' in this dictionary refers to observed main treatments and
         is ignored by version trees. Set this class's 'var_d_name' to provide the observed main
         treatment/version pair for final evaluation.
@@ -1281,7 +1469,7 @@ class OptimalPolicyVersions:
                  params_optpol=None, policyscores_dict=None,
                  var_d_name=None,
                  ):
-        self.__version__ = '0.11.0'
+        self.__version__ = __version__
         self.version_cfg = op_init.VersionCfg.from_args(policyscores_dict=policyscores_dict,
                                                         depth_version_tree=depth_version_tree,
                                                         params_optpol=params_optpol,
@@ -1293,7 +1481,7 @@ class OptimalPolicyVersions:
 
     def allocate(self: 'OptimalPolicyVersions',
                  data_df: DataFrame,
-                 data_title: str = '',
+                 data_title: str | None = '',
                  ) -> dict:      # dict[str, DataFrame | Path | None]:
         """
         Allocate observations to treatment state.
@@ -1304,14 +1492,15 @@ class OptimalPolicyVersions:
             Input data with at least features or policy scores
             (depending on algorithm).
 
-        data_title : String, optional
-            This string is used as title in outputs. The default is ''.
+        data_title : String (or None), optional
+            Title used in outputs. The default (or None) is ''.
 
         Returns
         -------
         results : Dictionary.
             Contains the results. This dictionary has the following structure:
             'allocation_df' : DataFrame
+
                 Allocations to treatment versions, with one row per observation used for
                 allocation and one column per allocation rule.
                 Entries are integer codes starting at zero. Main treatments follow the
@@ -1319,11 +1508,20 @@ class OptimalPolicyVersions:
                 the corresponding score names. Codes run consecutively across all main
                 treatments. A main treatment without separate versions occupies one code.
                 The input features and policy scores are not included.
+
+            'retained_positions' : 1-D NumPy array of int64, for 'best_policy_score'
+
+                Zero-based positions of the input rows in allocation order. Use
+                data_df.iloc[results['retained_positions']] to select the corresponding rows.
+
             'outpath' : Path or None
+
                 Directory in which output is saved.
                 None if params_optpol sets _int_with_output to False.
 
         """
+        if data_title is None:
+            data_title = ''
         return op_version.allocate_version(self,
                                            data_df,
                                            data_title=data_title,
@@ -1351,11 +1549,11 @@ class OptimalPolicyVersions:
             have the same number of rows in the same observation order. Rows are paired by
             position; index labels and identifier columns are not used to align them.
 
-        data_title : String, optional
-            This string is used as title in outputs. The default is ''.
+        data_title : String (or None), optional
+            Title used in outputs. The default (or None) is ''.
 
-        seed : Integer, optional
-            Seed for random number generators. The default is 12434.
+        seed : Integer (or None), optional
+            Seed for random number generators. The default (or None) is 12434.
 
         Returns
         -------
@@ -1376,6 +1574,10 @@ class OptimalPolicyVersions:
                 None if params_optpol sets _int_with_output to False.
 
         """
+        if data_title is None:
+            data_title = ''
+        if seed is None:
+            seed = 12434
         return op_version.evaluate_version(self,
                                            allocation_df,
                                            data_df,
@@ -1391,14 +1593,15 @@ class OptimalPolicyVersions:
         ----------
         data_df : DataFrame
             Input data to train particular allocation algorithm.
-        data_title : String, optional
-            This string is used as title in outputs. The default is ''.
+        data_title : String (or None), optional
+            Title used in outputs. The default (or None) is ''.
 
         Returns
         -------
         results_all_dict : Dictionary.
             Contains the results. This dictionary has the following structure:
             'allocation_df' : DataFrame
+
                 Allocations to treatment versions, with one row per observation used for
                 allocation and one column per allocation rule.
                 Entries are integer codes starting at zero. Main treatments follow the
@@ -1406,7 +1609,9 @@ class OptimalPolicyVersions:
                 the corresponding score names. Codes run consecutively across all main
                 treatments. A main treatment without separate versions occupies one code.
                 The input features and policy scores are not included.
+
             'result_dic' : Dictionary or list
+
                 Additional information about the fitted allocation rules.
                 For 'policy_tree', a list with the 'result_dic' of the main tree first,
                 followed by one entry per main treatment, in 'policyscores_dict' order.
@@ -1415,7 +1620,9 @@ class OptimalPolicyVersions:
                 For other methods, the underlying OptimalPolicy instance's
                 'result_dic' dictionary.
                 Contents depend on the allocation method and output settings.
+
             'outpath' : Path or None
+
                 Directory in which output is saved.
                 None if params_optpol sets _int_with_output to False.
 
@@ -1429,6 +1636,8 @@ class OptimalPolicyVersions:
             be added during preparation.
 
         """
+        if data_title is None:
+            data_title = ''
         start_time = time()
 
         (policy_scores_main, self.policy_scores_all, policy_scores_main_version, txt_descr
@@ -1473,10 +1682,8 @@ class OptimalPolicyVersions:
                                                             gen_cfg_print
                                                             )
                 if tree_yes_v[idx]:
-                    optp_vers = OptimalPolicy(**params_v[idx])
-
-                    (optp_vers, old_index, data_version, row_name,
-                     ) = op_version.prepare_version_for_solve(optp_vers, gen_cfg_print, data_v[idx])
+                    optp_vers = OptimalPolicy(**params_v[idx], _int_version_gen_cfg=gen_cfg_print)
+                    old_index, data_version, row_name = op_version.prepare_version_data(data_v[idx])
 
                     results_all_dic_vers, data_version = optp_vers.solve(data_version,
                                                                          data_title=title_v[idx],
@@ -1550,16 +1757,20 @@ class OptimalPolicyVersions:
 
         Parameters
         ----------
-        title : String, optional
-            Text appended to the summary heading. Default is ''.
-        line_length : Integer, optional
+        title : String (or None), optional
+            Text appended to the summary heading. The default (or None) is ''.
+        line_length : Integer (or None), optional
             Number of '=' characters in the heading's separator line. It does not wrap the text.
-            Default is 100.
+            The default (or None) is 100.
 
         Returns
         -------
         None
         """
+        if title is None:
+            title = ''
+        if line_length is None:
+            line_length = 100
         txt = '\n' + '=' * line_length + '\nSummary of computation times of all steps '
         txt += title
         print_mcf(self.gen_cfg_print, txt, summary=True)

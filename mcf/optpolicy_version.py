@@ -14,10 +14,10 @@ from time import time
 from typing import Any, TYPE_CHECKING
 
 import numpy as np
+from numpy.typing import NDArray
 import pandas as pd
 
 from mcf.mcf_general import cleaned_var_names
-from mcf.mcf_general_sys import delete_path_or_file_if_exists
 from mcf.mcf_print_stats import print_mcf, print_timing
 from mcf.optpolicy_data import var_available
 from mcf.optpolicy_methods import allocate_method, evaluate_method
@@ -322,27 +322,8 @@ def solve_main_para_pt(params_optpol: dict,
     return params_optpol_new
 
 
-def adjust_attributes_version(optp_: 'OptimalPolicy', gen_cfg_print: Any) -> 'OptimalPolicy':
-    """Change some attributes in the instance of the OptimalPolicy class."""
-    if gen_cfg_print.with_output:
-        old_outpath = deepcopy(optp_.gen_cfg.outpath)
-        optp_.gen_cfg.outpath = deepcopy(gen_cfg_print.outpath)   # Path object
-        optp_.gen_cfg.outfiletext = deepcopy(gen_cfg_print.outfiletext)   # Path object
-        optp_.gen_cfg.outfilesummary = deepcopy(gen_cfg_print.outfilesummary)   # Path object
-        # Delete redundant directory
-        if old_outpath.resolve() != optp_.gen_cfg.outpath.resolve():  # old and new path different
-            delete_path_or_file_if_exists(old_outpath)
-
-    return optp_
-
-
-def prepare_version_for_solve(optp_: 'OptimalPolicy',
-                              gen_cfg_print: Any,
-                              data_v_idx: pd.DataFrame,
-                              ) -> tuple['OptimalPolicy', pd.Index, pd.DataFrame, str]:
-    """Prepare the instance and data for solving a treatment-version tree."""
-    optp_ = adjust_attributes_version(optp_, gen_cfg_print)
-
+def prepare_version_data(data_v_idx: pd.DataFrame) -> tuple[pd.Index, pd.DataFrame, str]:
+    """Track retained rows when fitting a tree on the observations assigned to one treatment."""
     data_version = data_v_idx.copy()
     old_index = data_version.index.copy()
 
@@ -353,7 +334,7 @@ def prepare_version_for_solve(optp_: 'OptimalPolicy',
     data_version[row_name] = np.arange(len(data_version), dtype=np.int64)
     data_version = data_version.reset_index(drop=True)
 
-    return optp_, old_index, data_version, row_name
+    return old_index, data_version, row_name
 
 
 def print_title_for_version_tree(idx: int,
@@ -402,7 +383,7 @@ def split_by_treatment(alloc_df: pd.DataFrame,
 def allocate_version(optp_version: 'OptimalPolicyVersions',
                      data_df: pd.DataFrame,
                      data_title: str = '',
-                     ) -> dict[str, pd.DataFrame | Path | None]:
+                     ) -> dict[str, pd.DataFrame | NDArray[np.int64] | Path | None]:
     """Allocate new observations to optimal treatment when there are treatment versions."""
     start_time = time()
     if optp_version.version_cfg.params_optpol['gen_method'] == 'policy_tree':
@@ -414,10 +395,9 @@ def allocate_version(optp_version: 'OptimalPolicyVersions',
         # Step 1: Allocate main treatments
         if optp_version.optp[0].gen_cfg.with_output:
             print_mcf(optp_version.optp[0].gen_cfg, '\n' * 2 + 'MAIN TREATMENT', summary=True)
-        allocation_df_main, outpath = allocate_method(optp_version.optp[0],
-                                                      data_df,
-                                                      data_title=data_title,
-                                                      )
+        allocation_df_main, outpath, retained_positions = allocate_method(
+            optp_version.optp[0], data_df, data_title=data_title,
+            )
         # Split data corresponding the main treatment value
         alloc_name = allocation_df_main.columns[0]
         no_treat_main = len(policy_scores_main_version)
@@ -455,10 +435,10 @@ def allocate_version(optp_version: 'OptimalPolicyVersions',
                 continue
 
             data_title_version = data_title + f'Main{main_idx}'
-            allocation_df_ver, _ = allocate_method(optp_version.optp[main_idx+1],
-                                                   data_versions_df.reset_index(drop=True),
-                                                   data_title=data_title_version,
-                                                   )
+            allocation_df_ver, _, _ = allocate_method(optp_version.optp[main_idx+1],
+                                                      data_versions_df.reset_index(drop=True),
+                                                      data_title=data_title_version,
+                                                      )
             alloc_v_name = allocation_df_ver.columns[0]
             allocation_df.iloc[positions, allocation_col] = (
                 allocation_df_ver[alloc_v_name].to_numpy(copy=False) + versions[0]
@@ -468,13 +448,14 @@ def allocate_version(optp_version: 'OptimalPolicyVersions',
         if optp_version.optp[0].gen_cfg.with_output:
             print_mcf(optp_version.optp[0].gen_cfg, txt_order, summary=True)
     else:
-        allocation_df, outpath = allocate_method(optp_version.optp,
-                                                 data_df,
-                                                 data_title=data_title,
-                                                 )
+        allocation_df, outpath, retained_positions = allocate_method(
+            optp_version.optp, data_df, data_title=data_title,
+            )
     results_dic = {'allocation_df': allocation_df,
                    'outpath': outpath,
                    }
+    if retained_positions is not None:
+        results_dic['retained_positions'] = retained_positions
     # Timing
     key, time_str = timestr_version(optp_version.gen_cfg_print,
                                     start_time,
@@ -501,7 +482,7 @@ def evaluate_version(optp_version: 'OptimalPolicyVersions',
     else:
         optp_eval, data_df = get_optp_for_eval_others(optp_version, data_df)
 
-    results_dic, outpath = evaluate_method(optp_eval,
+    results_dic, outpath, _ = evaluate_method(optp_eval,
                                            allocation_df,
                                            data_df,
                                            data_title=data_title,
@@ -510,6 +491,7 @@ def evaluate_version(optp_version: 'OptimalPolicyVersions',
                                            )
     results_all_dic = {'results_dic': results_dic,
                        'outpath': outpath,
+                       'policy_metadata': None,
                        }
     # Timing
     key, time_str = timestr_version(optp_version.gen_cfg_print,

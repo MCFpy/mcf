@@ -5,6 +5,7 @@ Created on Mon Dec 15 13:59:59 2025.
 @author: MLechner
 """
 from dataclasses import dataclass, replace
+from numbers import Real
 from typing import Any, TYPE_CHECKING
 
 import numpy as np
@@ -15,14 +16,17 @@ from sklearn.base import BaseEstimator
 from sklearn.model_selection import StratifiedKFold
 from sklearn.preprocessing import StandardScaler
 
+from mcf import mcf_bias_adjustment as mcf_ba
 from mcf import mcf_estimation_weighted_regression as mcf_ewr
 from mcf.mcf_data import dummies_for_unord, get_x_data
 from mcf.mcf_estimation import predict_scores, train_scores, get_score_names, dtype_score
-from mcf.mcf_general import get_key_values_in_list, to_numpy_big_data
+from mcf.mcf_general import (get_key_values_in_list, observed_median, offset_column,
+                             to_numpy_big_data)
 from mcf.mcf_print_stats import print_mcf
 
 if TYPE_CHECKING:
     from mcf.mcf_init import GenCfg, GenTvCfg, IntCfg, VarCfg
+    from mcf.mcf_init_predict import PBiasAdjustmentCfg
     from mcf.mcf_main import ModifiedCausalForest
 
 type ArrayLike = NDArray[Any] | None
@@ -66,6 +70,85 @@ class TvScores:
     feature_spec: TvFeatureSpec | None = None
 
 
+def version_reference_weights(n_pred: int, *,
+                              d_pred: NDArray[Any] | None,
+                              d_values: list[Number] | tuple[Number, ...] | NDArray[Any],
+                              reference_index: int,
+                              prediction_weights: NDArray[Any] | None = None,
+                              choice_based_probs: NDArray[Any] | list[float] | None = None,
+                              zero_tol: float = 1e-10,
+                              ) -> NDArray[np.float64]:
+    """Build prediction-row weights for an aggregate treatment-version estimand.
+
+    Reference zero uses all supplied rows. Reference j > 0 uses the rows whose
+    main treatment equals d_values[j - 1]. prediction_weights carries any kernel
+    or sampling weights already aligned with these rows. Choice-based factors
+    use the observed main treatment, as in forest-weight aggregation.
+    Empty reference populations retain zero total mass for existing fallbacks.
+    """
+    values = np.asarray(d_values)
+    if values.ndim != 1 or not 0 <= reference_index <= values.size:
+        raise ValueError('Invalid treatment values or version reference index.')
+    if prediction_weights is None:
+        weights = np.ones(n_pred, dtype=np.float64)
+    else:
+        weights = np.asarray(prediction_weights, dtype=np.float64).reshape(-1).copy()
+        if weights.size != n_pred:
+            raise ValueError('Prediction weights must match the prediction rows.')
+    if not np.all(np.isfinite(weights)) or np.any(weights < 0):
+        raise ValueError('Prediction weights must be finite and nonnegative.')
+
+    if reference_index == 0 and choice_based_probs is None:
+        return weights
+    if d_pred is None:
+        raise ValueError('Prediction treatments are required for this version reference.')
+    treatments = np.asarray(d_pred)
+    if treatments.ndim == 2 and treatments.shape[1] >= 1:
+        treatments = treatments[:, 0]
+    if treatments.ndim != 1 or treatments.size != n_pred:
+        raise ValueError('Prediction treatments must match the prediction rows.')
+
+    if choice_based_probs is not None:
+        probabilities = np.asarray(choice_based_probs, dtype=np.float64).reshape(-1)
+        if probabilities.size != values.size:
+            raise ValueError('Choice-based factors must contain one value per main treatment.')
+        if not np.all(np.isfinite(probabilities)) or np.any(probabilities < 0):
+            raise ValueError('Choice-based factors must be finite and nonnegative.')
+        factors = np.zeros(n_pred, dtype=np.float64)
+        matches = np.zeros(n_pred, dtype=np.int32)
+        for index, value in enumerate(values):
+            selected = np.isclose(treatments, value, atol=zero_tol, rtol=zero_tol)
+            factors[selected] = probabilities[index]
+            matches[selected] += 1
+        if np.any(matches != 1):
+            raise ValueError('Each prediction treatment must match exactly one main treatment.')
+        weights *= factors
+    if reference_index > 0:
+        weights *= np.isclose(treatments, values[reference_index - 1],
+                              atol=zero_tol, rtol=zero_tol)
+    return weights
+
+
+def _center_version_outcomes(values: NDArray[Any], *, score_outcome: int | None = None
+                             ) -> NDArray[Any]:
+    """Centre a private outcome array before version regression or prognostic-score fitting."""
+    if not len(values):
+        return values
+    origins = np.atleast_1d(values[0]).copy()
+    if score_outcome is not None:
+        # A score enters the design itself. Use an observed median independent of donor order.
+        target = values if values.ndim == 1 else values[:, score_outcome]
+        origins[score_outcome] = observed_median(target)
+    if values.dtype.kind == 'f':
+        # The selected rows already belong to this fit. Avoid a second outcome-matrix copy.
+        values -= origins[0] if values.ndim == 1 else origins
+        return values
+    if values.ndim == 1:
+        return offset_column(values, np.asarray(origins[0]).item())
+    return np.column_stack([offset_column(col, np.asarray(origin).item())
+                            for col, origin in zip(values.T, origins)])
+
+
 def version_wregr(weights: NDArray[np.floating],
                   *,
                   cfg: 'GenTvCfg',
@@ -85,12 +168,15 @@ def version_wregr(weights: NDArray[np.floating],
                   ridge: bool = True,
                   penalize_version: bool = False,
                   return_residuals: bool = True,
+                  ba_data: mcf_ba.BaData | None = None,
+                  ba_cfg: 'PBiasAdjustmentCfg | None' = None,
                   standardize_x: bool = True,
                   mp_parallel: int=round(cpu_count(logical=True) * 0.8),
                   obs_bigdata: int=100_000,
                   allow_local_version_scores: bool=True,
                   use_train_score_cache: bool = False,
                   scores_pred: ArrayLike = None,
+                  weights_eval: NDArray[np.floating] | None = None,
                   ) -> tuple[NDArray[np.floating],
                              WeightContainer,
                              NDArray[np.floating] | None,
@@ -109,10 +195,38 @@ def version_wregr(weights: NDArray[np.floating],
     it requires use_train_score_cache=True and an aligned outcome-sample cache.
     With w_index=None, the cache and y_train/d_train must contain the full forest
     outcome sample in the same row order. Otherwise, w_index selects cache rows.
+    weights_eval optionally weights x_pred rows in the target reference population.
+    Apply these weights after augmenting covariates with prediction scores.
+    Rows from too-small versions are excluded from fitting and cross-validation
+    after score augmentation. They inherit the main-arm estimate and have no version residuals.
+    With ba_data, supported versions balance additional regressors orthogonal to the native design.
+    Single-version arms and small versions use ordinary main-arm bias adjustment. The caller
+    handles joint inference using the final weights and, if requested, auxiliary residuals.
     """
+    if ba_data is not None:
+        if ba_cfg is None or ba_cfg.pos_weights_only:
+            raise ValueError('Combined bias adjustment requires a configuration allowing signed '
+                             'version weights.')
+        # The caller selects construction-sample residuals or final-weight inference.
+        return_residuals = False
+
+    def main_arm_weights() -> NDArray[np.floating]:
+        """Use the usual main-arm estimate when a version regression cannot be fitted."""
+        if ba_data is None or not np.any(np.abs(weights) > zero_tol):
+            return weights
+        return mcf_ba.bias_correction_wregr(
+            weights, y_train, ba_data, w_index=w_index, ridge=ba_cfg.ridge,
+            treatment_index=maintreat_idx, zero_tol=zero_tol, out_dtype=out_dtype)
+
     txt = ''
     d_sub_only = cfg.d_dict['sub_treat'][maintreat_idx]  # Subtreatments
     with_x = x_train is not None and x_pred is not None
+    if weights_eval is not None:
+        weights_eval = np.asarray(weights_eval, dtype=int_dtype)
+        if not with_x or weights_eval.ndim != 1 or weights_eval.size != x_pred.shape[0]:
+            raise ValueError('weights_eval must be a vector aligned with x_pred rows.')
+        if not np.all(np.isfinite(weights_eval)) or np.any(weights_eval < 0):
+            raise ValueError('weights_eval must contain finite, nonnegative weights.')
     xd_interacted = cfg.specification == 'interacted'
 
     score_type = cfg.score_type or ()
@@ -138,7 +252,7 @@ def version_wregr(weights: NDArray[np.floating],
     if not d_sub_only or len(d_sub_only) < 2:   # No subtreatments, regression not needed
         txt += f'\nMain treatment {maintreat_idx}: No subtreatment'
 
-        return weights, None, None, None, maintreat_idx + 1, 0, txt
+        return main_arm_weights(), None, None, None, maintreat_idx + 1, 0, txt
 
     y_train = np.asarray(y_train)
     if y_train.ndim not in (1, 2) or y_train.shape[0] != d_train.shape[0]:
@@ -198,7 +312,6 @@ def version_wregr(weights: NDArray[np.floating],
             x_train, x_pred = scale_by_sd_of_first(x_train, x_pred, ddof=0, zero_tol=zero_tol)
 
         y_tr = y_train[select_data]
-        y_tr_tune = y_tr if y_tr.ndim == 1 else y_tr[:, y_tree_index]
         d_sub_tr = d_train[select_data, 1]
         x_tr = x_train[select_data, :] if with_x else None
         x_score_tr = None  # x_score_train_all[select_data, :] if with_x else None
@@ -212,17 +325,19 @@ def version_wregr(weights: NDArray[np.floating],
         #    If not, set weights to average weights,i.e. just take weights as is
         subtreat_idx_too_small = too_small(d_sub_tr, d_sub_only, cfg.tv_min_subtreat)
 
+        fallback = main_arm_weights() if subtreat_idx_too_small and ba_data is not None else weights
         if len(subtreat_idx_too_small) == no_of_sub_treat:
             txt += ('\nAll subtreatments are too small for version regression. '
-                    f'Main_treatment: {main_treat_val}. Original weights are kept.'
+                    f'Main_treatment: {main_treat_val}. Main-treatment weights are used.'
                     )
             for sub_idx in range(no_of_sub_treat):
-                container_w[sub_idx] = weights.copy()
-                container_r[sub_idx] = (np.zeros(y_train.shape, dtype=weights.dtype)
-                                        if return_residuals else None
-                                        )
+                container_w[sub_idx] = fallback.copy()
         else:
-            # existing ridge/WLS code
+            # Version dummies span the constant, or ridge has an explicit unpenalised intercept.
+            local_prog = allow_local_version_scores and cfg.score_version_local and pg_version_yes
+            score_outcome = y_tree_index if local_prog else None
+            y_tr = _center_version_outcomes(y_tr, score_outcome=score_outcome)
+            y_tr_tune = y_tr if y_tr.ndim == 1 else y_tr[:, y_tree_index]
 
             # 2) Estimate either regression model or ridge with x_dat + d_dat as regressors
             # a) Define dummy variables for subtreatments
@@ -235,7 +350,8 @@ def version_wregr(weights: NDArray[np.floating],
                        f'regression: Main_treatment: {main_treat_val} '
                        f'Subtreatments: {small_txt}'
                        )
-            local_version_scores = allow_local_version_scores and cfg.score_version_local
+            local_version_scores = (allow_local_version_scores and cfg.score_version_local
+                                    and np.unique(d_sub_tr).size > 1)
             global_version_scores = not cfg.score_version_local
             version_scores = version_yes and (local_version_scores or global_version_scores)
 
@@ -294,11 +410,29 @@ def version_wregr(weights: NDArray[np.floating],
                                                 scores_pred_precomp=scores_pred,
                                                 )
             regr_tr = build_tv_regressors_train(d_dummy, x_tr, interacted=xd_interacted)
+            select_fit = select_data
+            if subtreat_idx_too_small:
+                # A dropped version dummy must also remove its rows from the regression.
+                fit_rows = np.any(d_dummy != 0, axis=1)
+                select_fit = select_data.copy()
+                select_fit[select_data] = fit_rows
+                regr_tr = regr_tr[fit_rows]
+                y_tr = y_tr[fit_rows]
+                y_tr_tune = y_tr_tune[fit_rows]
+                w_tr = w_tr[fit_rows]
 
             # Average the augmented covariates only after all scores have been predicted.
-            x_pred_mean = (None if x_pred is None
-                           else np.mean(x_pred, axis=0, dtype=int_dtype, keepdims=True)
-                           )
+            if x_pred is None:
+                x_pred_mean = None
+            elif weights_eval is None:
+                x_pred_mean = np.mean(x_pred, axis=0, dtype=int_dtype, keepdims=True)
+            else:
+                total_eval = np.sum(weights_eval, dtype=int_dtype)
+                if not np.isfinite(total_eval) or total_eval <= 0:
+                    raise ValueError('Version-regression evaluation weights must have '
+                                     'positive finite total mass.')
+                x_pred_mean = ((weights_eval / total_eval)
+                               @ np.asarray(x_pred, dtype=int_dtype)).reshape(1, -1)
             regr_eval_list_o = []
             col_1 = 0
             for sub_idx, _ in enumerate(d_sub_only):
@@ -334,6 +468,19 @@ def version_wregr(weights: NDArray[np.floating],
 
                 # Determine penalty by cross-validation
                 # Use the tree-building outcome to select one common penalty.
+                block_indices = None
+                no_versions_fit = d_dummy.shape[1]
+                # Restrict block setup to large systems with many versions.
+                if (xd_interacted and not penalize_version and no_versions_fit >= 10
+                        and x_tr is not None and regr_tr.shape[1] >= 256):
+                    no_features = (regr_tr.shape[1] - no_versions_fit) // no_versions_fit
+                    block_indices = tuple(
+                        np.concatenate((np.array([version_idx], dtype=np.intp),
+                                        np.arange(no_versions_fit + version_idx * no_features,
+                                                  no_versions_fit
+                                                  + (version_idx + 1) * no_features,
+                                                  dtype=np.intp)))
+                        for version_idx in range(no_versions_fit))
                 best_lam, _ = mcf_ewr.ridge_cv_penalty(regr_tr,
                                                        y_tr_tune,
                                                        w_tr.reshape(-1, 1),
@@ -343,6 +490,7 @@ def version_wregr(weights: NDArray[np.floating],
                                                        seed=1234566,
                                                        not_penalize_first_k=not_penalize_first_k,
                                                        dtype=int_dtype,
+                                                       block_indices=block_indices,
                                                        )
                 weights_tv_list, residual_tv_list = mcf_ewr.ridge_equivalent_weights_for_mean(
                     regr_tr,
@@ -366,18 +514,26 @@ def version_wregr(weights: NDArray[np.floating],
                     weights_eval=None,
                     return_residuals=return_residuals,
                     )
+            if ba_data is not None:
+                rows = (np.flatnonzero(select_fit) if w_index is None
+                        else np.asarray(w_index)[select_fit])
+                fit_dummies = d_dummy[fit_rows] if subtreat_idx_too_small else d_dummy
+                fit_x = x_tr
+                if subtreat_idx_too_small and x_tr is not None:
+                    fit_x = x_tr[fit_rows]
+                weights_tv_list = mcf_ba.adjust_version_weights(
+                    weights_tv_list, w_tr, rows, fit_dummies, fit_x, x_pred_mean, ba_data,
+                    interacted=xd_interacted, ridge=ba_cfg.ridge,
+                    treatment_index=maintreat_idx, zero_tol=zero_tol)
             sum_weights_org = np.sum(weights)
             col_1 = 0
             for sub_idx, _ in enumerate(d_sub_only):
-                weights_return = weights.copy()
-                residual_return = (np.zeros(y_train.shape, dtype=weights_return.dtype)
-                                   if return_residuals else None
-                                   )
                 if sub_idx in subtreat_idx_too_small:
-                    container_w[sub_idx] = weights_return
-                    container_r[sub_idx] = residual_return if return_residuals else None
+                    container_w[sub_idx] = fallback.copy()
                 else:
-                    weights_return[select_data] = weights_tv_list[col_1].reshape(-1)
+                    weights_return = weights.copy()
+                    weights_return[select_data] = 0
+                    weights_return[select_fit] = weights_tv_list[col_1].reshape(-1)
                     sum_weights_return = np.sum(weights_return)
                     if np.abs(sum_weights_return) <= zero_tol:
                         raise RuntimeError('Treatment-version regression produced zero-sum weights.'
@@ -385,10 +541,9 @@ def version_wregr(weights: NDArray[np.floating],
                     weights_return *= sum_weights_org / sum_weights_return
                     container_w[sub_idx] = weights_return
                     if return_residuals:
-                        residual_return[select_data] = residual_tv_list[col_1]
+                        residual_return = np.zeros(y_train.shape, dtype=weights.dtype)
+                        residual_return[select_fit] = residual_tv_list[col_1]
                         container_r[sub_idx] = residual_return
-                    else:
-                        container_r[sub_idx] = None
 
                     col_1 += 1
 
@@ -541,29 +696,27 @@ def get_tv_data(data_df: pd.DataFrame | None,
 
 
 def d_dictionary(data_all_df: pd.DataFrame,
-                 d_name: tuple[str, ...] | list[str],
+                 d_name: str | tuple[str, ...] | list[str] | pd.Index,
                  zero_tol: float = 1e-10,
                  ) -> dict:
-    """Build dictionary of main-treatment and subtreatment values."""
-    d_np = data_all_df[d_name].to_numpy()
+    """Record observed version labels, including singletons, as signed 32-bit integers."""
+    names = [d_name] if isinstance(d_name, str) else list(d_name)
+    main = data_all_df[names[0]]
+    main_values = sorted(int(value) for value in main.unique())
+    if len(names) == 1:
+        return {'main_treat': main_values, 'sub_treat': [[0] for _ in main_values]}
 
-    if d_np.ndim == 1:
-        d_np = d_np.reshape(-1, 1)
+    versions = []
+    version_groups = data_all_df[names[1]].groupby(main, sort=True, observed=True)
+    for main_value, group in version_groups:
+        values = group.unique().tolist()
+        if any(not isinstance(value, (Real, np.bool_))
+               or not -(2**31) <= value < 2**31 or value != int(value) for value in values):
+            raise ValueError(f'Treatment versions for main treatment {main_value} must be finite '
+                             'integers in the signed 32-bit range.')
+        versions.append(sorted(int(value) for value in values))
 
-    d_main_values = [int(d) for d in np.unique(d_np[:, 0])]
-
-    if d_np.shape[1] == 1:
-        versions = [[0] for _ in d_main_values]
-        return {'main_treat': d_main_values, 'sub_treat': versions}
-
-    versions = [[0] for _ in d_main_values]
-    for d_main_idx, d_main_val in enumerate(d_main_values):
-        treat = np.isclose(d_np[:, 0], d_main_val, atol=zero_tol, rtol=zero_tol)
-        version_vals = list(np.unique(d_np[treat, 1]))
-        if len(version_vals) > 1:
-            versions[d_main_idx] = [int(v) for v in version_vals]
-
-    return {'main_treat': d_main_values, 'sub_treat': versions}
+    return {'main_treat': main_values, 'sub_treat': versions, 'observed_versions': True}
 
 
 # def versions_per_treatment(d_train: NDArray[np.integer], zero_tol: float = 1e-10,
@@ -592,7 +745,7 @@ def check_subtreatments_available(d_df: pd.DataFrame,
                                   ) -> None:
     """Check if prediction data have same subtreatments as training."""
     d_dict_pred = d_dictionary(d_df, d_df.columns, zero_tol=zero_tol)
-    if d_dict_train != d_dict_pred:
+    if any(d_dict_train[key] != d_dict_pred[key] for key in ('main_treat', 'sub_treat')):
         raise ValueError('Treatment differently coded (or available) for training and prediction. '
                          '\nCorrect, or set ATET and GATET to False (in this case '
                          'treatment information is not needed in the prediction data).'
@@ -662,7 +815,14 @@ def transform_x_tv(x_tv_df: pd.DataFrame | None, spec: TvFeatureSpec) -> NDArray
                                          drop_first=False,
                                          dtype='int8',
                                          )
-        x_unord_dummies = x_unord_dummies.reindex(columns=spec.unordered_dummy_columns,
+        # Match numeric category values independently of their dtype-specific labels.
+        dummy_keys = [(name, float(value)) for name, value in
+                       (column.rsplit('_', 1) for column in x_unord_dummies.columns)]
+        schema_keys = [(name, float(value)) for name, value in
+                        (column.rsplit('_', 1) for column in spec.unordered_dummy_columns)]
+        x_unord_dummies.columns = pd.Index(dummy_keys, tupleize_cols=False)
+        x_unord_dummies = x_unord_dummies.reindex(columns=pd.Index(schema_keys,
+                                                                  tupleize_cols=False),
                                                   fill_value=0,
                                                   )
         parts.append(x_unord_dummies.to_numpy(dtype=np.float32))
@@ -811,8 +971,16 @@ def tv_scores(*,
         else:
             x_train_vers_np = None
 
-        y_train_np = to_numpy_big_data(train_df[var_cfg.y_tree_name], obs_bigdata)
-        d_train_np = to_numpy_big_data(train_df[var_cfg.d_name], obs_bigdata)
+        y_frame = train_df[var_cfg.y_tree_name]
+        if pg_m_yes or pg_v_yes:
+            # Fit all prognostic scores in the same coordinates before any single-precision cast.
+            y_train_np = _center_version_outcomes(y_frame.to_numpy(copy=True), score_outcome=0)
+            if len(y_train_np) > obs_bigdata and y_train_np.dtype == np.float64:
+                y_train_np = y_train_np.astype(np.float32)
+        else:
+            y_train_np = to_numpy_big_data(y_frame, obs_bigdata)
+        # These are validated integer identifiers, independent of score calculation precision.
+        d_train_np = train_df[var_cfg.d_name].to_numpy(dtype=np.int32)
         if d_train_np.ndim == 2:
             d_train_main_np = d_train_np[:, 0]
             d_train_vers_np = d_train_np[:, 1] if version_yes else None
@@ -1309,6 +1477,14 @@ def add_scores_local(*,
 
         d_values = np.asarray(global_info_score.d_values)
         if d_values.size < 2:
+            # Training deliberately leaves no score model when fewer than two versions exist.
+            if (d_values.ndim == 1
+                    and global_info_score.names is not None
+                    and len(global_info_score.names) == 0
+                    and global_info_score.scores_np is None
+                    and scores_train_precomp is None
+                    and scores_pred_precomp is None):
+                return x_train, x_pred
             raise ValueError('Global version scores require at least two stored version values.')
     else:
         d_values = d_values_local

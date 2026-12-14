@@ -17,10 +17,11 @@ from sklearn.preprocessing import StandardScaler
 from mcf import mcf_data
 from mcf import mcf_general as mcf_gp
 from mcf import mcf_print_stats as mcf_ps
+from mcf.optpolicy_init import score_blocks
 
 if TYPE_CHECKING:
     from mcf.optpolicy_main import OptimalPolicy
-    from mcf.optpolicy_init import VarCfg
+    from mcf.optpolicy_init import GenCfg, VarCfg
 
 
 def check_generated_names(var_cfg: 'VarCfg', generated_names: list[str]) -> None:
@@ -65,6 +66,35 @@ def check_data_estrisk(optp_: 'OptimalPolicy', data_df: pd.DataFrame) -> None:
         raise ValueError('Standard errors of policy scores must contain only finite values.')
     if np.any(scores_se_np < 0):
         raise ValueError('Standard errors of policy scores must be nonnegative.')
+
+
+def fair_complete_cases(data_df: pd.DataFrame, names: list[str], gen_cfg: 'GenCfg', *,
+                        keep_all_rows: bool = False) -> pd.DataFrame:
+    """Select complete fairness inputs before estimating distributions or encoding categories."""
+    var_available(names, list(data_df.columns), needed='must_have')
+    missing = np.zeros(len(data_df), dtype=bool)
+    incomplete_names = []
+    for name in dict.fromkeys(names):
+        column = data_df[name]
+        invalid = column.isna().to_numpy()
+        if not pd.api.types.is_numeric_dtype(column):
+            # Ordinary policy cleaning also treats the literal string 'nan' as missing.
+            invalid |= column.eq('nan').to_numpy(dtype=bool, na_value=False)
+        if invalid.any():
+            incomplete_names.append(name)
+            missing |= invalid
+
+    if not missing.any() and len(data_df):
+        return data_df
+    if keep_all_rows and incomplete_names:
+        raise ValueError('Fairness-adjusted prediction requires complete inputs for every row. '
+                         f'Missing values were found in {", ".join(incomplete_names)}.')
+    if missing.all():
+        raise ValueError('No complete observations remain for fairness adjustment.')
+    if gen_cfg.with_output:
+        mcf_ps.print_mcf(gen_cfg, f'{missing.sum()} incomplete observations removed before '
+                         'fairness adjustment.', summary=False)
+    return data_df.loc[~missing]
 
 
 def prepare_data_fair(optp_: 'OptimalPolicy', data_df: pd.DataFrame,) -> pd.DataFrame:
@@ -149,9 +179,6 @@ def prepare_data_fair(optp_: 'OptimalPolicy', data_df: pd.DataFrame,) -> pd.Data
                          'materially relevant features. This is logically '
                          'inconsistent.')
 
-    # var_available(var_cfg.polscore_name, list(data_df.columns),
-    #               needed='must_have')
-
     if optp_.gen_cfg.with_output:
         txt_print = ('\n' + '-' * 100
                      + '\nFairness adjusted score '
@@ -228,12 +255,31 @@ def prepare_data_fair(optp_: 'OptimalPolicy', data_df: pd.DataFrame,) -> pd.Data
     return data_df
 
 
-def prepare_data_for_classifiers(
-        data_df: pd.DataFrame,
-        var_cfg: 'VarCfg',
-        scaler: StandardScaler | None = None,
-        x_name_train: list[str] | None = None,
-        ) -> tuple[NDArray[Any], list[str], StandardScaler | None]:
+def classifier_categories(data_df: pd.DataFrame, names: list[str]) -> dict[str, pd.Index]:
+    """Record observed categories in the order used by the fitted dummy variables."""
+    return {name: pd.Categorical(data_df[name]).remove_unused_categories().categories
+            for name in names}
+
+
+def prior_classifier_categories(x_name_train: list[str], n_ordered: int,
+                                names: list[str],
+                                ) -> dict[str, pd.Index]:
+    """Recover the numeric categories from the ordered dummy names of a saved classifier."""
+    labels = {name: [] for name in names}
+    for column in x_name_train[n_ordered:]:
+        name, _, label = column.rpartition('_')
+        labels[name].append(label)
+    # Parse integer labels directly to preserve large codes; float() round-trips float labels.
+    return {name: pd.Index([int(x) if x.lstrip('-').isdigit() else float(x) for x in values])
+            for name, values in labels.items()}
+
+
+def prepare_data_for_classifiers(data_df: pd.DataFrame, var_cfg: 'VarCfg',
+                                 scaler: StandardScaler | None = None,
+                                 x_name_train: list[str] | None = None, *,
+                                 raw_feature_names: tuple[list[str], list[str]] | None = None,
+                                 category_values: dict[str, pd.Index] | None = None,
+                                 ) -> tuple[NDArray[Any], list[str], StandardScaler]:
     """
     Prepare numeric & dummy-encoded feature data for classifier.
 
@@ -261,6 +307,12 @@ def prepare_data_for_classifiers(
           - 'x_unord_name': list of strings for unordered (categorical)
                             features.
           (These keys must exist or be empty lists.)
+    raw_feature_names : tuple of two lists of str, optional
+        Retained ordered and unordered features, respectively, before dummy encoding.
+        Defaults to the configured lists used by older fitted classifiers.
+    category_values : dict of pandas.Index, optional
+        Observed categories for each retained unordered feature, in training column order.
+        For earlier saved classifiers, recover their values from the fitted dummy names.
     scaler : sklearn.preprocessing.StandardScaler, optional
         If provided, this scaler object (already fitted) will be used to
         transform the feature matrix. If None, a new StandardScaler is
@@ -269,7 +321,7 @@ def prepare_data_for_classifiers(
         The expected feature column names in the final transformed data (as
         used in training). If provided, the function checks that the new
         dummy-encoded and numeric feature columns match exactly (both names
-        and order). Raises ValueError if they differ.
+        and order). A prediction batch may contain a subset of the fitted categories.
 
     Returns
     -------
@@ -305,23 +357,37 @@ def prepare_data_for_classifiers(
       consistently at prediction time.
     """
     # ensure case insensitivity of variable names
-    var_cfg.x_ord_name = case_insensitve(var_cfg.x_ord_name.copy())
-    var_cfg.x_unord_name = case_insensitve(var_cfg.x_unord_name.copy())
+    if raw_feature_names is None:
+        raw_feature_names = (var_cfg.x_ord_name, var_cfg.x_unord_name)
+    x_ord_name, x_unord_name = (case_insensitve(names) for names in raw_feature_names)
+    data_df = data_df.copy(deep=False)
     data_df.columns = case_insensitve(data_df.columns.tolist())
     x_name = []
-    x_ordered = var_available(var_cfg.x_ord_name, list(data_df.columns), needed='must_have')
-    x_unordered = var_available(var_cfg.x_unord_name, list(data_df.columns), needed='must_have')
+    x_ordered = var_available(x_ord_name, list(data_df.columns), needed='must_have')
+    x_unordered = var_available(x_unord_name, list(data_df.columns), needed='must_have')
     if x_ordered:
-        x_name.extend(var_cfg.x_ord_name)
-        x_ord_np = data_df[var_cfg.x_ord_name].to_numpy()
+        x_name.extend(x_ord_name)
+        x_ord_np = data_df[x_ord_name].to_numpy()
     else:
         x_ord_np = None
 
     if x_unordered:
-        x_dummies_df = pd.get_dummies(data_df[var_cfg.x_unord_name],
-                                      columns=var_cfg.x_unord_name,
-                                      dtype=int
-                                      )
+        if category_values is None:
+            category_values = (classifier_categories(data_df, x_unord_name) if x_name_train is None
+                               else prior_classifier_categories(x_name_train, len(x_name),
+                                                                x_unord_name))
+        categorical = {}
+        for name in x_unord_name:
+            levels = category_values[name]
+            # Object lookup compares numeric values exactly across dtypes, even above 2**53.
+            codes = pd.Index(levels, dtype=object).get_indexer(data_df[name])
+            unknown = (codes < 0) & data_df[name].notna().to_numpy()
+            if unknown.any():
+                values = data_df.loc[unknown, name].unique().tolist()
+                raise ValueError(f'Prediction data contain categorical values of {name} that were '
+                                 f'not observed during training: {values}.')
+            categorical[name] = pd.Categorical.from_codes(codes, categories=levels)
+        x_dummies_df = pd.get_dummies(pd.DataFrame(categorical), columns=x_unord_name, dtype=int)
         x_name.extend(x_dummies_df.columns)
         x_dummies_np = x_dummies_df.to_numpy()
     else:
@@ -416,23 +482,40 @@ def prepare_data_bb_pt(optp_: 'OptimalPolicy',
         )
     if gen_cfg.method == 'best_policy_score':
         return data_new_df, bb_rest_variable
+    retained, optp_.report['removed_vars'] = mcf_data.screen_variables(optp_, data_new_df)
+    var_cfg.x_name = retained.tolist()
+    if not var_cfg.x_name and gen_cfg.method == 'bps_classifier':
+        raise ValueError('No decision variables remain after screening.')
     (optp_.var_x_type, optp_.var_x_values, optp_.gen_cfg
      ) = classify_var_for_pol_tree(optp_, data_new_df,
-                                   optp_.var_cfg.x_name,
+                                   var_cfg.x_name,
                                    eff=gen_cfg.method == 'policy_tree'
                                    )
-    (optp_.gen_cfg, optp_.var_cfg, optp_.var_x_type, optp_.var_x_values,
-     optp_.report['removed_vars']
-     ) = mcf_data.screen_adjust_variables(optp_, data_new_df)
 
     return data_new_df, bb_rest_variable
+
+
+def continuous_split_grid(values: NDArray[Any], no_of_evalupoints: int) -> NDArray[Any]:
+    """Take equally spaced ranks of sorted distinct values, with the original half-step offset."""
+    n_values = len(values)
+    if n_values <= no_of_evalupoints:
+        return values
+    start = n_values / no_of_evalupoints / 2
+    stop = n_values - 1 - start
+    indices = np.linspace(start, stop, num=no_of_evalupoints, dtype=np.int32)
+    grid = values[indices]
+    if values.dtype == np.uint64:
+        # The full Python integer list could promote to float64 when spanning the signed limit.
+        value_dtype = np.asarray(values[[0, -1]].tolist()).dtype
+        grid = grid.astype(value_dtype, copy=False)
+    return grid
 
 
 def classify_var_for_pol_tree(optp_: 'OptimalPolicy',
                               data_df: pd.DataFrame,
                               all_var_names: list | tuple,
                               eff: bool = False,
-                              ) -> tuple[dict, dict, dict]:
+                              ) -> tuple[dict, dict, 'GenCfg']:
     """Classify variables as most convenient for policy trees building."""
     var_cfg, pt_cfg, gen_cfg = optp_.var_cfg, optp_.pt_cfg, optp_.gen_cfg
     x_continuous = x_ordered = x_unordered = False
@@ -444,7 +527,8 @@ def classify_var_for_pol_tree(optp_: 'OptimalPolicy',
             if len(values) > pt_cfg.no_of_evalupoints:
                 x_type_dic.update({var: 'cont'})
                 if eff:
-                    x_value_dic.update({var: values.tolist()})
+                    grid = continuous_split_grid(values, pt_cfg.no_of_evalupoints)
+                    x_value_dic[var] = grid.tolist()
                 else:
                     x_value_dic.update({var: None})
                 x_continuous = True
@@ -477,6 +561,31 @@ def classify_var_for_pol_tree(optp_: 'OptimalPolicy',
     return x_type_dic, x_value_dic, gen_cfg
 
 
+def evaluation_score_blocks(optp_: 'OptimalPolicy', size: int) -> list[tuple[str, ...]]:
+    """Recover ordered evaluation scores, including the original roles in older fitted policies."""
+    names = optp_.var_cfg.polscore_desc_name or []
+    if len(set(names)) == len(names):
+        # Older adjustments removed individual names from the concatenated descriptive blocks.
+        # Recover the blocks only when the stored list matches that old representation.
+        snapshots = []
+        if optp_.estriskcfg.estrisk_used and optp_.estriskcfg.var_cfg_original is not None:
+            snapshots.append(optp_.estriskcfg.var_cfg_original)
+        if (optp_.fair_cfg.solvefair_used and optp_.fair_cfg.var_cfg_original is not None
+                and optp_.fair_cfg.adjust_target in ('scores', 'scores_xvariables')):
+            snapshots.append(optp_.fair_cfg.var_cfg_original)
+        if snapshots:
+            if (len(snapshots) == 2 and snapshots[0].polscore_name
+                    == [name + '_fair' for name in snapshots[1].polscore_name]):
+                snapshots.reverse()
+            descriptive = snapshots[0].polscore_desc_name or []
+            previous = [cfg.polscore_name for cfg in snapshots]
+            history = [name for group in previous for name in group]
+            old_names = dict.fromkeys([*descriptive, *history])
+            if names == list(old_names):
+                return score_blocks(descriptive, size, previous=previous)
+    return score_blocks(names, size)
+
+
 def prepare_data_eval(optp_: 'OptimalPolicy',
                       data_df: pd.DataFrame,
                       ) -> tuple[pd.DataFrame, bool, bool, bool, list, list[str] | None]:
@@ -486,20 +595,10 @@ def prepare_data_eval(optp_: 'OptimalPolicy',
     no_of_treat = len(optp_.gen_cfg.d_values)
     # var_available(var_cfg.polscore_name, var_names, needed='nice_to_have')
     d_ok = var_available(var_cfg.d_name, var_names, needed='nice_to_have')
-    polscore_desc_name_all = (var_cfg.polscore_desc_name.copy()
-                              if var_cfg.polscore_desc_name is not None
-                              else []
-                              )
-    polscore_desc_name = []
-
-    for start in range(0, len(polscore_desc_name_all), no_of_treat):
-        score_block = polscore_desc_name_all[start:start + no_of_treat]
-        if len(score_block) != no_of_treat:
-            continue
-
-        if var_available(score_block, var_names, needed='nice_to_have'):
-            polscore_desc_name.extend(score_block)
-
+    blocks = evaluation_score_blocks(optp_, no_of_treat)
+    polscore_desc_name = [name for block in blocks
+                          if var_available(block, var_names, needed='nice_to_have')
+                          for name in block]
     polscore_desc_ok = bool(polscore_desc_name)
     if not polscore_desc_ok:
         polscore_desc_name = None

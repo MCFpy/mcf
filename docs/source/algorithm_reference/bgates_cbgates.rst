@@ -35,8 +35,19 @@ requirements can increase the number of observations used and the
 computation time.
 
 See ``p_bgate_sample_share`` in the
-:py:class:`API <mcf_main.ModifiedCausalForest>` for the exact sampling rule.
+:py:class:`API <mcf.mcf_main.ModifiedCausalForest>` for the exact sampling rule.
 
+
+Compare a balanced group effect with the ATE in the **same balanced
+population**. For example, if age and education have been balanced across
+regions, the overall effect for the original sample may be a different reference.
+
+A BGATE may use a prediction observation more than once. Matching uses the
+empirical Mahalanobis distance on the balancing covariates. A tie is resolved
+by taking the first eligible observation. If :math:`n_i` counts how often
+observation :math:`i` is used, the variance multiplier for repeated matches
+is :math:`\sum_i n_i^2/\sum_i n_i`. Counting the matched copies as independent
+observations would understate the uncertainty.
 
 Parameters
 ----------
@@ -56,7 +67,7 @@ Parameters
    * - ``p_bgate_sample_share``
      - Controls reference-sample subsampling for BGATE and CBGATE estimation.
 
-See the :py:class:`API <mcf_main.ModifiedCausalForest>` for defaults
+See the :py:class:`API <mcf.mcf_main.ModifiedCausalForest>` for defaults
 and detailed parameter descriptions.
 
 
@@ -66,7 +77,7 @@ Examples
 .. code-block:: python
 
    from mcf.example_data import example_data
-   from mcf.mcf_main import ModifiedCausalForest
+   from mcf import ModifiedCausalForest
 
    # Generate example data using the built-in function `example_data()`
    training_df, prediction_df, name_dict = example_data()

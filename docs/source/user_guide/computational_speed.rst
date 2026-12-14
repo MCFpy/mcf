@@ -10,20 +10,14 @@ change the statistical result.
 Parallel Processing
 -------------------
 
-For parallel processing with Ray, use Python 3.12 on Windows, or Python 3.13 on Linux and macOS. Joblib is installed as a dependency of
-**mcf** and also supports Python 3.14. See :ref:`installation-guide`.
-
-By default, ``ModifiedCausalForest`` uses Joblib when Ray is unavailable
-or when the adjusted training sample is sufficiently small on Windows.
-Otherwise, it uses Ray. See ``_int_mp_backend`` in the
-:py:class:`API <mcf_main.ModifiedCausalForest>` for the exact selection rule.
+Use Joblib on Python 3.15 and by default on 3.14. For Ray on 3.14 install ``mcf[ray]`` and set ``_int_mp_backend='ray'``. See :ref:`platforms`.
 
 ``gen_mp_parallel`` controls the number of parallel processes. Reducing
 this number can lower memory use. If parallel processing causes problems,
 create a new instance with ``_int_mp_backend='joblib'`` to use Joblib,
 or ``_int_mp_backend='sequential'`` to run sequentially. You can also set
 ``gen_mp_parallel=1`` to use a single process. When explicitly selecting
-Joblib on Windows, the initial number of workers must not exceed 63.
+Joblib on Windows, the initial number of workers must not exceed 60.
 
 Forest Tuning via Grid Search
 -----------------------------
@@ -66,7 +60,7 @@ Minimization of RAM usage
 
 Low-memory prediction is enabled by default. It processes forest weights in
 chunks rather than retaining the full weight matrix. Consider chunking and
-fewer workers before discarding prediction observations. QIATEs and
+fewer workers before discarding prediction observations. Instrumental-variable prediction, QIATEs and
 ``p_iate_m_ate`` require ``_int_low_memory_predict=False``.
 
 The prediction-row cap is 1,000,000 with low-memory prediction and
@@ -85,22 +79,33 @@ for details.
 ``p_choice_based_sampling`` reweights aggregate prediction observations by
 treatment. It does not draw a subsample to speed up computation.
 
+Low-memory prediction builds weights one prediction chunk at a time, reuses the donor tensors on each participating GPU for the current forest fold and estimation round, and transfers prediction features in batches. Each participating GPU needs room for its donor data and working memory. If the workspace or even one prediction row cannot fit, prediction can raise a memory error. Select a device with more free memory or use the CPU. Larger chunks can increase memory use. On the Joblib row-parallel weight path, workers can reuse the fold’s forest across chunks. Model preparation also avoids copying read-only forest payloads for every internal prediction, and large Joblib payloads can be streamed to disk.
+
+Use full weights for IV prediction. Large common outcome levels can require double precision even in low-memory mode.
+
 Example
 -------
 
-This configuration fragment illustrates resource controls. See the API for
-sample-dependent defaults and the remaining options.
+This short example requests up to two GPUs. If CUDA is unavailable, the estimator warns and uses the CPU.
 
 .. code-block:: python
 
-    from mcf.mcf_main import ModifiedCausalForest
+    from mcf import ModifiedCausalForest
+    from mcf.example_data import example_data
 
-    my_mcf = ModifiedCausalForest(
-        var_y_name='outcome', var_d_name='treat',
-        var_x_name_ord=['x_cont0', 'x_cont1', 'x_ord1'],
-        cf_boot=500,
+    training, prediction, names = example_data()
+    forest = ModifiedCausalForest(
+        var_y_name=names['y_name'],
+        var_d_name=names['d_name'],
+        var_x_name_ord=names['x_name_ord'],
+        var_x_name_unord=names['x_name_unord'],
+        cf_boot=40,
         gen_mp_parallel=2,
-        _int_low_memory_predict=True
+        _int_cuda=True,
+        _int_cuda_devices=2,
+        _int_low_memory_predict=True,
     )
+    forest.train(training)
+    results = forest.predict(prediction)
 
-GPU-related requirements are described in :doc:`experimental_features`.
+See :doc:`experimental_features`.

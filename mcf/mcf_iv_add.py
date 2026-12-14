@@ -5,12 +5,13 @@ Contains IV specific functions.
 @author: MLechner
 # -*- coding: utf-8 -*-
 """
-from copy import deepcopy
+from collections.abc import Callable
 from typing import Any, TYPE_CHECKING
 
 import numpy as np
 from numpy.typing import NDArray
 from pandas import DataFrame
+from scipy import sparse
 
 from mcf import mcf_ate
 from mcf import mcf_estimation as mcf_est
@@ -28,13 +29,13 @@ def get_weights_iv_local(mcf_: 'ModifiedCausalForest', *,
                          mcf_redf: 'ModifiedCausalForest',
                          forest_1st_dic: dict,
                          forest_redf_dic: dict,
-                         iate_1st_dic: dict,
-                         iate_eff_1st_dic: dict,
+                         iate_1st_dic: dict | None,
+                         iate_eff_1st_dic: dict | None,
                          data_df: DataFrame,
                          round_: str,
                          local_effects: bool = True,
                          no_1st_weights: bool = False,
-                         ) -> tuple[dict, dict, dict]:
+                         ) -> tuple[dict | None, dict, dict]:
     """Get IV adjusted weights."""
     if no_1st_weights:
         weights_1st_dic = None
@@ -46,6 +47,20 @@ def get_weights_iv_local(mcf_: 'ModifiedCausalForest', *,
                                                   p_cfg=mcf_1st.p_cfg, var_cfg=mcf_1st.var_cfg,
                                                   gen_tv_cfg_yes=mcf_1st.gen_tv_cfg.yes,
                                                   )
+    # Scale reduced form weights by 1st stage effects
+    if local_effects:
+        effect_dic = iate_1st_dic if round_ == 'regular' else iate_eff_1st_dic
+
+        if effect_dic is None:
+            # With one fold the current first-stage weights also give the scaling denominator.
+            if mcf_.cf_cfg.folds != 1 or weights_1st_dic is None:
+                raise ValueError('Local IV scaling requires first-stage potentials from all folds.')
+            potentials = first_stage_potentials(mcf_1st, weights_1st_dic, data_df, round_)
+        else:
+            potentials = effect_dic['y_pot']
+        iate_1st = np.squeeze(potentials, axis=-1)
+        iate_d_z = iate_1st[:, 1] - iate_1st[:, 0]
+
     weights_redf_dic, _ = mcf_w.get_weights_mp(data_df, forest_redf_dic,
                                                reg_round=round_ == 'regular',
                                                cf_cfg=mcf_redf.cf_cfg, ct_cfg=mcf_redf.ct_cfg,
@@ -53,29 +68,19 @@ def get_weights_iv_local(mcf_: 'ModifiedCausalForest', *,
                                                p_cfg=mcf_redf.p_cfg, var_cfg=mcf_redf.var_cfg,
                                                gen_tv_cfg_yes=mcf_redf.gen_tv_cfg.yes,
                                                )
-    # Scale reduced form weights by 1st stage effects
     if local_effects:
-        effect_dic = iate_1st_dic if round_ == 'regular' else iate_eff_1st_dic
-
-        iate_1st = np.squeeze(effect_dic['y_pot'], axis=-1)  # Reduce to 2D
-        iate_d_z = iate_1st[:, 1] - iate_1st[:, 0]
-        weights_local_dic = scale_weights_1st_stage(iate_d_z, weights_redf_dic,
-                                                    mcf_.int_cfg.weight_as_sparse,
-                                                    )
+        donor_weights = weights_redf_dic['w_dat_np'] if mcf_.gen_cfg.weighted else None
+        weights_local_dic = scale_weights_1st_stage(
+            iate_d_z, weights_redf_dic, mcf_.int_cfg.weight_as_sparse, donor_weights=donor_weights,
+            unit_forest_rows=True)
     else:
         weights_local_dic = {}
 
     return weights_1st_dic, weights_redf_dic, weights_local_dic
 
 
-def scale_weights_1st_stage(effect_1st: NDArray[Any],
-                            weights_redf_dic: dict,
-                            weight_as_sparse: bool, *,
-                            zero_tol: float = 1e-10,
-                            ) -> dict:
-    """Obtain weights for final IV estimation (local and global)."""
-    effect_1st = np.asarray(effect_1st)
-
+def check_first_stage(effect_1st: NDArray[Any], zero_tol: float) -> None:
+    """Require a finite, nonzero denominator wherever an IV ratio is computed."""
     if not np.all(np.isfinite(effect_1st)):
         raise RuntimeError('Estimated first-stage effects contain non-finite values.')
 
@@ -84,46 +89,106 @@ def scale_weights_1st_stage(effect_1st: NDArray[Any],
                            'from zero. IV effects cannot be computed.'
                            )
 
+
+def scale_weights_1st_stage(effect_1st: NDArray[Any],
+                            weights_redf_dic: dict,
+                            weight_as_sparse: bool, *,
+                            donor_weights: NDArray[np.floating] | None = None,
+                            unit_forest_rows: bool = False,
+                            zero_tol: float = 1e-10,
+                            ) -> dict:
+    """Scale weights by each target's first stage, correcting unit-mass forest rows if requested."""
+    effect_1st = np.asarray(effect_1st)
+
+    check_first_stage(effect_1st, zero_tol)
+
+    if unit_forest_rows:
+        effect_1st = effect_1st.astype(np.float64, copy=False)
     if weight_as_sparse:
-        # Note: Rows of weights add to one here (before rescaling by 1st stage)
-        effect_1st_inv = 1 / effect_1st.reshape(-1, 1)
-        weights = [weight.multiply(effect_1st_inv).tocsr() for weight in weights_redf_dic['weights']
-                   ]
+        inverse_stage = 1 / effect_1st.reshape(-1, 1)
+        rows = weights_redf_dic['weights']
+        survey = donor_weights
+        if unit_forest_rows:
+            survey = (np.ones(rows[0].shape[1]) if survey is None
+                      else np.asarray(survey, dtype=np.float64))
+        weights = []
+        for row_weights in rows:
+            scale = inverse_stage
+            if survey is not None:
+                # Measure the unit forest mass before applying the inverse first stage.
+                mass = row_weights @ survey.reshape(-1, 1)
+                if not np.all(np.isfinite(mass)) or np.any(mass <= 0):
+                    raise ValueError('Each IV forest arm requires positive donor sampling mass.')
+                scale = inverse_stage / mass
+            weights.append(_scale_sparse_rows(row_weights, scale))
     else:
-        w_redf = weights_redf_dic['weights']
-        ate_estimation = len(effect_1st) < len(w_redf)
-        weights = [[[None] * 2] * len(w_redf[0])] * len(w_redf)
-        for obs_i, weight_i in enumerate(w_redf):
-            for treat_j, w_treat_j in enumerate(weight_i):
-                weights[obs_i][treat_j][0] = w_treat_j[0].copy()  # Indices
-                if ate_estimation:
-                    weights[obs_i][treat_j][1] = w_treat_j[1] / effect_1st
-                else:
-                    weights[obs_i][treat_j][1] = w_treat_j[1] / effect_1st[obs_i]
-    weights_scaled_dic = deepcopy(weights_redf_dic)
+        rows = weights_redf_dic['weights']
+        weights = []
+        for obs, row in enumerate(rows):
+            stage = effect_1st if len(effect_1st) < len(rows) else effect_1st[obs]
+            scaled_row = []
+            for indices, values in row:
+                denominator = stage
+                if unit_forest_rows:
+                    values = np.asarray(values, dtype=np.float64)
+                    mass = (values.sum() if donor_weights is None
+                            else np.dot(values, donor_weights.reshape(-1)[indices]))
+                    if not np.isfinite(mass) or mass <= 0:
+                        raise ValueError('Each IV forest arm requires positive donor mass.')
+                    denominator = stage * mass
+                scaled_row.append([indices.copy(), values / denominator])
+            weights.append(scaled_row)
+    # Inputs such as donor outcomes are read-only. Bias-adjustment caches belong to each mapping.
+    weights_scaled_dic = weights_redf_dic.copy()
     weights_scaled_dic['weights'] = weights
 
     return weights_scaled_dic
 
 
+def _scale_sparse_rows(weights: sparse.spmatrix | sparse.sparray,
+                       scale: NDArray[np.floating]) -> sparse.csr_matrix | sparse.csr_array:
+    """Scale canonical CSR rows directly and keep all stored coefficients independent."""
+    if (weights.format != 'csr' or not weights.has_canonical_format
+            or len(scale) != weights.shape[0]):
+        return weights.multiply(scale).tocsr()
+
+    result = weights.astype(np.result_type(weights.dtype, scale.dtype), copy=True)
+    # Bound each temporary scale vector to about 131,072 coefficients for typical forest rows.
+    rows = max(1, 131_072 * result.shape[0] // max(1, result.nnz))
+    for start in range(0, result.shape[0], rows):
+        stop = min(start + rows, result.shape[0])
+        ptr = result.indptr[start:stop + 1]
+        result.data[ptr[0]:ptr[-1]] *= np.repeat(scale[start:stop], np.diff(ptr))
+    return result
+
+
+def first_stage_potentials(mcf_1st: 'ModifiedCausalForest', weights: dict, data_df: DataFrame,
+                           round_: str) -> NDArray[Any]:
+    """Compute the two potential treatment levels needed for the local IV denominator."""
+    potentials, _, _, _, _ = mcf_iate.iate_est_mp(
+        mcf_1st, weights, None, reg_round=round_ == 'regular', iv_scaling=True,
+        weight_diagnostics=False,
+        x_tv_df=data_df[mcf_1st.var_cfg.x_name_tv] if mcf_1st.gen_tv_cfg.yes else None)
+    return potentials
+
+
 def iate_1st_stage_all_folds_rounds(mcf_: 'ModifiedCausalForest',
                                     mcf_1st: 'ModifiedCausalForest',
                                     data_df: DataFrame,
-                                    only_one_fold_one_round: bool
-                                    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    """Pool first-stage potentials over folds separately for each round."""
+                                    only_one_fold_one_round: bool, *,
+                                    rounds: tuple[str, ...] | None = None,
+                                    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Pool first-stage potentials across folds for each requested estimation round."""
     iate_1st_dic = iate_eff_1st_dic = None
+    if rounds is None:
+        rounds = mcf_.cf_cfg.est_rounds
     for fold in range(mcf_.cf_cfg.folds):
-        for round_ in mcf_.cf_cfg.est_rounds:
-            # Get relevant forests
-            if only_one_fold_one_round:
-                forest_1st_dic = mcf_1st.forest[fold][0]
-            else:
-                forest_1st_dic = deepcopy(mcf_1st.forest[fold][0 if round_ == 'regular' else 1])
+        for round_ in rounds:
+            idx = 0 if only_one_fold_one_round or round_ == 'regular' else 1
+            forest_1st_dic = mcf_1st.forest[fold][idx]
             if mcf_.gen_cfg.with_output and mcf_.gen_cfg.verbose:
-                print(f'\n\nWeight maxtrix (1st stage) {fold+1} /',
-                      f'{mcf_.cf_cfg.folds} forests, {round_}'
-                      )
+                print(f'\n\nWeight matrix (1st stage) {fold+1} /',
+                      f'{mcf_.cf_cfg.folds} forests, {round_}')
             weights_1st_dic, _ = mcf_w.get_weights_mp(data_df, forest_1st_dic,
                                                       reg_round=round_ == 'regular',
                                                       cf_cfg=mcf_1st.cf_cfg, ct_cfg=mcf_1st.ct_cfg,
@@ -132,25 +197,15 @@ def iate_1st_stage_all_folds_rounds(mcf_: 'ModifiedCausalForest',
                                                       p_cfg=mcf_1st.p_cfg, var_cfg=mcf_1st.var_cfg,
                                                       gen_tv_cfg_yes=mcf_1st.gen_tv_cfg.yes,
                                                       )
-            y_pot_f, _, _, _, txt_w_f = mcf_iate.iate_est_mp(
-                 mcf_1st, weights_1st_dic, None,
-                 reg_round=round_ == 'regular', iv_scaling=True,
-                 x_tv_df=(data_df[mcf_1st.var_cfg.x_name_tv] if mcf_1st.gen_tv_cfg.yes else None),
-                 )
+            potentials = first_stage_potentials(mcf_1st, weights_1st_dic, data_df, round_)
             if round_ == 'regular':
-                y_pot_iate_1st_f = y_pot_f.copy()
-                iate_1st_dic, _ = mcf_est.aggregate_pots(mcf_1st, y_pot_iate_1st_f, None,
-                                                         txt=txt_w_f, effect_dic= iate_1st_dic,
-                                                         fold=fold, title='IATE (1st stage',
-                                                         )
+                iate_1st_dic, _ = mcf_est.aggregate_pots(
+                    mcf_1st, potentials, None, txt='', effect_dic=iate_1st_dic,
+                    fold=fold, title='IATE (1st stage')
             else:
-                iate_eff_1st_dic, _ = mcf_est.aggregate_pots(mcf_1st,
-                                                             y_pot_f,
-                                                             None,
-                                                             txt=txt_w_f,
-                                                             effect_dic=iate_eff_1st_dic, fold=fold,
-                                                             title='IATE additional (1st stage)',
-                                                             )
+                iate_eff_1st_dic, _ = mcf_est.aggregate_pots(
+                    mcf_1st, potentials, None, txt='', effect_dic=iate_eff_1st_dic,
+                    fold=fold, title='IATE additional (1st stage)')
     return iate_1st_dic, iate_eff_1st_dic
 
 
@@ -163,20 +218,21 @@ def bala_1st_redf(instances: tuple['ModifiedCausalForest', 'ModifiedCausalForest
                   fold: int,
                   ) -> tuple[dict, dict]:
     """Perform balancing tests for 1st stage and reduced form."""
-    _, mcf_1st, mcf_redf = instances
+    mcf_, mcf_1st, mcf_redf = instances
     _, weights_1st_dic, weights_redf_dic = weights
-    _, y_pot_f, y_pot_var_f, txt_w_f = mcf_ate.ate_est(mcf_1st, data_df, weights_1st_dic,
-                                                       balancing_test=True,
-                                                       )
+    reference_treatment = mcf_.var_cfg.d_name[0]
+    _, y_pot_f, y_pot_var_f, txt_w_f = mcf_ate.ate_est(
+        mcf_1st, data_df, weights_1st_dic, balancing_test=True,
+        reference_treatment=reference_treatment)
     # Aggregate Balancing results over folds
     bala_1st_dic, _ = mcf_est.aggregate_pots(mcf_1st, y_pot_f, y_pot_var_f,
                                           txt=txt_w_f, effect_dic=bala_1st_dic, fold=fold,
                                           title='Reduced form balancing check: ',
                                           )
 
-    _, y_pot_f, y_pot_var_f, txt_w_f = mcf_ate.ate_est(mcf_redf, data_df, weights_redf_dic,
-                                                       balancing_test=True,
-                                                       )
+    _, y_pot_f, y_pot_var_f, txt_w_f = mcf_ate.ate_est(
+        mcf_redf, data_df, weights_redf_dic, balancing_test=True,
+        reference_treatment=reference_treatment)
     # Aggregate Balancing results over folds
     bala_redf_dic, _ = mcf_est.aggregate_pots(mcf_redf, y_pot_f, y_pot_var_f,
                                               txt=txt_w_f, effect_dic=bala_redf_dic, fold=fold,
@@ -188,30 +244,29 @@ def bala_1st_redf(instances: tuple['ModifiedCausalForest', 'ModifiedCausalForest
 def ate_iv(instances: tuple['ModifiedCausalForest', 'ModifiedCausalForest',
                             'ModifiedCausalForest'], *,
            weights: tuple[dict, dict, dict],
-           late_global_dic: dict,
            late_local_dic: dict,
            ate_1st_dic: dict,
            ate_redf_dic: dict,
            data_df: DataFrame,
            fold: int,
-           global_effects: bool = True,
            local_effects: bool = True,
-           ) -> tuple[NDArray[Any], NDArray[Any], dict, dict, NDArray[Any], dict, NDArray[Any], dict
-                      ]:
-    """Compute LATE, reduced form and first stage."""
+           joint_stages: tuple[Callable, Callable] | None = None,
+           ) -> tuple[NDArray[Any] | None, dict | None, NDArray[Any], dict, NDArray[Any], dict]:
+    """Compute the local LATE and both stages for the current forest."""
     # Unpack inputs
     mcf_, mcf_1st, mcf_redf = instances
     weights_local_dic, weights_1st_dic, weights_redf_dic = weights
 
     # 1st stage for current fold
-    w_ate_1st, y_pot_1st_f, y_pot_var_1st_f, txt_w_1st_f = mcf_ate.ate_est(mcf_1st, data_df,
-                                                                           weights_1st_dic,
-                                                                           iv=False,)
+    reference_treatment = mcf_.var_cfg.d_name[0]
+    first_sink, reduced_sink = (None, None) if joint_stages is None else joint_stages
+    w_ate_1st, y_pot_1st_f, y_pot_var_1st_f, txt_w_1st_f = mcf_ate.ate_est(
+        mcf_1st, data_df, weights_1st_dic, reference_treatment=reference_treatment,
+        joint_stage=first_sink)
     # Reduced form for current fold
-    (w_ate_redf, y_pot_redf_f, y_pot_var_redf_f, txt_w_redf_f) = mcf_ate.ate_est(mcf_redf, data_df,
-                                                                                 weights_redf_dic,
-                                                                                 iv=False,
-                                                                                 )
+    w_ate_redf, y_pot_redf_f, y_pot_var_redf_f, txt_w_redf_f = mcf_ate.ate_est(
+        mcf_redf, data_df, weights_redf_dic, reference_treatment=reference_treatment,
+        joint_stage=reduced_sink)
     # Aggregate ATEs over folds
     ate_1st_dic, _ = mcf_est.aggregate_pots(mcf_1st, y_pot_1st_f, y_pot_var_1st_f,
                                            txt=txt_w_1st_f, effect_dic= ate_1st_dic, fold=fold,
@@ -221,21 +276,6 @@ def ate_iv(instances: tuple['ModifiedCausalForest', 'ModifiedCausalForest',
                                              txt=txt_w_redf_f, effect_dic=ate_redf_dic, fold=fold,
                                              title='ATE (reduced form)',
                                              )
-    if global_effects:
-        ate_1st = y_pot_1st_f[:, 1] - y_pot_1st_f[:, 0]
-        weights_global_dic = scale_weights_1st_stage(ate_1st, weights_redf_dic,
-                                                     mcf_.int_cfg.weight_as_sparse,)
-        w_late_global, y_pot_f_global, y_pot_var_f_global, txt_w_f_global = mcf_ate.ate_est(
-            mcf_, data_df, weights_global_dic, iv=True,
-            )
-        # Aggregate ATEs over folds
-        late_global_dic, _ = mcf_est.aggregate_pots(mcf_, y_pot_f_global, y_pot_var_f_global,
-                                                    txt=txt_w_f_global, effect_dic=late_global_dic,
-                                                    fold=fold, title='LATE(global)',
-                                                    )
-    else:
-        w_late_global = late_global_dic = None
-
     if local_effects:
         w_late_local, y_pot_f_local, y_pot_var_f_local, txt_w_f_local = mcf_ate.ate_est(
             mcf_, data_df, weights_local_dic, iv=True,
@@ -248,9 +288,7 @@ def ate_iv(instances: tuple['ModifiedCausalForest', 'ModifiedCausalForest',
     else:
         w_late_local = late_local_dic = None
 
-    return (w_late_global, w_late_local, late_global_dic, late_local_dic,
-            w_ate_1st, ate_1st_dic, w_ate_redf, ate_redf_dic
-            )
+    return w_late_local, late_local_dic, w_ate_1st, ate_1st_dic, w_ate_redf, ate_redf_dic
 
 
 def bgate_iv(mcf_: 'ModifiedCausalForest',
@@ -369,6 +407,7 @@ def iate_iv(mcf_: 'ModifiedCausalForest', *,
     """Accumulate individual effects and deviations within one IV estimation round."""
     pot_y, pot_y_var, pot_y_m_ate, pot_y_m_ate_var, txt = mcf_iate.iate_est_mp(
         mcf_, weights_dic, w_ate, reg_round=round_ == 'regular', iv=iv,
+        weight_diagnostics=mcf_.p_cfg.iate_m_ate,
         x_tv_df=x_tv_df if mcf_.gen_tv_cfg.yes else None,
         )
     iate_dic, _ = mcf_est.aggregate_pots(

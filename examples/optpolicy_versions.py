@@ -13,7 +13,7 @@ Michael Lechner & SEW Causal Machine Learning Team
 Swiss Institute for Empirical Economics Research
 University of St. Gallen, Switzerland
 
-Version: 0.11.0
+Version: 0.12.0
 
 Learn allocations when main treatments contain versions. Policy trees first choose
 a main treatment and then its version; the other methods use flattened version scores.
@@ -30,7 +30,7 @@ from mcf.reporting import McfOptPolReport
 
 #  Output location and name of text file containing output information
 APPLIC_PATH = Path.cwd() / 'example/output'
-OUTFILETEXT = 'Versions.0.11.0'    # File for text output
+OUTFILETEXT = 'Versions.0.12.0'    # File for text output
 #   Default is 'txtFileWithOutput'. *.txt file extension will be added by the programme
 
 # ---------------- Generate artificial data and use true potential outcomes as policy scores -------

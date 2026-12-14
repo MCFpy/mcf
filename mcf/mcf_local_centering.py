@@ -5,6 +5,7 @@ Contains the functions needed for local centering.
 -*- coding: utf-8 -*-
 """
 from copy import copy, deepcopy
+from numbers import Real
 from typing import Any, Literal, TYPE_CHECKING
 
 import numpy as np
@@ -15,15 +16,63 @@ from sklearn.model_selection import train_test_split
 
 from mcf import mcf_data
 from mcf import mcf_estimation_generic as mcf_gf
-from mcf.mcf_general import get_key_values_in_list, to_numpy_big_data
+from mcf.mcf_general import (compact_origin, get_key_values_in_list, observed_median, offset_column,
+                             to_numpy_big_data)
 from mcf.mcf_general_sys import print_mememory_statistics
 from mcf.mcf_print_stats import print_mcf, print_descriptive_df
+from mcf.mcf_training_shap import TrainingShap, class_events, training_shap_enabled
 from mcf.mcf_variable_importance import print_variable_importance
 
 if TYPE_CHECKING:
     from mcf.mcf_main import ModifiedCausalForest
     from mcf.mcf_init import GenCfg, VarCfg
     from mcf.mcf_init_train import LcCfg
+
+
+def _center_target(y: NDArray[Any]) -> tuple[NDArray[Any], int | float]:
+    """Remove a common level using the observations supplied to this regression."""
+    origin = observed_median(y)
+    return (offset_column(y, origin) if origin else y), origin
+
+
+def _fit_centering_model(x: NDArray[Any], y: NDArray[Any], estimator: str, params: dict[str, Any]
+                         ) -> tuple[Any, int | float]:
+    """Fit the local mean in coordinates determined by this fold's training outcomes."""
+    target, origin = _center_target(y)
+    model = mcf_gf.regress_instance(estimator, params)
+    if model is None:
+        model = float(np.mean(target))
+    else:
+        model.fit(x, target)
+    return model, origin
+
+
+def _predict_centering_model(model: Any, x: NDArray[Any], origin: int | float
+                             ) -> NDArray[np.floating] | float:
+    """Restore outcome levels before combining predictions from different folds."""
+    if isinstance(model, Real):
+        return float(model) + origin
+    values = model.predict(x)
+    return np.asarray(values, dtype=np.float64) + origin if origin else values
+
+
+def _explain_centering_fit(shap: TrainingShap, fits: list[tuple[Any, ...]],
+                           test: NDArray[Any], train: NDArray[Any], *,
+                           positions: NDArray[np.intp] | None = None, fold: int = 1,
+                           ) -> None:
+    """Explain the fitted outcome regressions in their fold-specific coordinates."""
+    def predict(x: NDArray[Any]) -> NDArray[np.float64]:
+        fitted = np.empty((len(x), len(fits)), dtype=np.float64)
+        for outcome, fit in enumerate(fits):
+            fitted[:, outcome] = _predict_centering_model(fit[0], x, 0)
+        return fitted
+
+    offsets = np.array([fit[2] if len(fit) == 3 else 0 for fit in fits], dtype=np.float64)
+    if all(isinstance(fit[0], Real) for fit in fits):
+        constants = np.array([fit[0] for fit in fits]) + offsets
+        shap.explain(None, test, train, positions=positions, fold=fold, offsets=constants)
+    else:
+        shap.explain(predict, test, train, positions=positions, fold=fold, offsets=offsets)
 
 
 def local_centering(mcf_: 'ModifiedCausalForest',
@@ -132,15 +181,19 @@ def local_centering(mcf_: 'ModifiedCausalForest',
         if fill_y_df is not None:
             x_fy_np = to_numpy_big_data(x_fy_df, int_cfg.obs_bigdata)
 
-        y_tree_np = to_numpy_big_data(tree_mcf_df[var_cfg.y_name], int_cfg.obs_bigdata)
+        y_tree_np = to_numpy_big_data(tree_mcf_df[var_cfg.y_name], int_cfg.obs_bigdata,
+                                      preserve_outcome_levels=True)
+        if y_0_dtype == np.float32 and any(compact_origin(column) for column in y_tree_np.T):
+            y_0_dtype = np.float64
 
         # For reversed holdout estimation, selection must also exclude both forest samples.
         x_select_np, y_select_np = x_tree_np, y_tree_np[:, 0].ravel()
         if prepare_additional and gen_cfg.any_eff and fill_y_df is not None and not lc_cfg.cs_cv:
             x_select_np = x_lc_np
             y_select_np = to_numpy_big_data(data_lc_df[var_cfg.y_name[0]],
-                                             int_cfg.obs_bigdata,
+                                             int_cfg.obs_bigdata, preserve_outcome_levels=True,
                                              ).ravel()
+        y_select_np, _ = _center_target(y_select_np)
         # Find best estimator for first outcome.
         estimator, params, txt_sel, _, transform_x, txt_mse = mcf_gf.best_regression(
             x_select_np, y_select_np, estimator=lc_cfg.estimator,
@@ -154,6 +207,10 @@ def local_centering(mcf_: 'ModifiedCausalForest',
         y_x_tree = np.zeros((len(x_tree_np), len(var_cfg.y_name)), dtype=y_0_dtype)
         if fill_y_df is not None:
             y_x_fy = np.zeros((len(x_fy_np), len(var_cfg.y_name)), dtype=y_0_dtype)
+        shap = None
+        if training_shap_enabled(mcf_):
+            ids = tree_mcf_df[var_cfg.id_name[0]].to_numpy(copy=False)
+            shap = TrainingShap.from_estimator(mcf_, x_tree_df.columns.tolist(), dummy_names, ids)
         if lc_cfg.cs_cv:
             index = np.arange(obs_mcf)       # indices
             rng = np.random.default_rng(seed=seed)
@@ -175,25 +232,22 @@ def local_centering(mcf_: 'ModifiedCausalForest',
                     scaler = None
                 forests_y = []
                 for idx, _ in enumerate(var_cfg.y_name):
-                    y_train = y_tree_np[index_train, idx].ravel()
-                    y_obj = mcf_gf.regress_instance(estimator, params)
-                    if y_obj is None:
-                        mean = np.average(y_train)
-                        y_x_tree[index_pred, idx] = mean
-                        if fill_y_df is not None:
-                            y_x_fy[:, idx] += mean
-                        y_obj = mean
-                    else:
-                        y_obj.fit(x_train, y_train)
-                        y_x_tree[index_pred, idx] = y_obj.predict(x_pred)
-                        if fill_y_df is not None:
-                            y_x_fy[:, idx] += y_obj.predict(x_fy_np_)
-                    forests_y.append((deepcopy(y_obj), deepcopy(scaler),))
+                    y_obj, origin = _fit_centering_model(
+                        x_train, y_tree_np[index_train, idx], estimator, params)
+                    y_x_tree[index_pred, idx] = _predict_centering_model(y_obj, x_pred, origin)
+                    if fill_y_df is not None:
+                        y_x_fy[:, idx] += _predict_centering_model(y_obj, x_fy_np_, origin)
+                    # Each fit creates a new model; the fold scaler is not refitted.
+                    fit = (y_obj, scaler, origin) if origin else (y_obj, scaler)
+                    forests_y.append(fit)
                     if gen_cfg.with_output and gen_cfg.verbose and int_cfg.memory_print:
                         print_mememory_statistics(gen_cfg,
                                                   'Local centering training: During cross-fitting',
                                                   )
-                forests_all.append(deepcopy(forests_y))
+                forests_all.append(forests_y)
+                if shap is not None:
+                    _explain_centering_fit(shap, forests_y, x_pred, x_train,
+                                           positions=index_pred, fold=fold_pred + 1)
             if gen_cfg.with_output:
                 for idx, y_name in enumerate(var_cfg.y_name):
                     txt_return = print_lc_info(y_name,
@@ -219,33 +273,28 @@ def local_centering(mcf_: 'ModifiedCausalForest',
                 scaler = None
             for idx, y_name in enumerate(var_cfg.y_name):
                 y_lc_np = to_numpy_big_data(
-                    data_lc_df[y_name], int_cfg.obs_bigdata).ravel()
-                y_obj = mcf_gf.regress_instance(estimator, params)
-                if y_obj is None:
-                    mean = np.average(y_lc_np)
-                    y_x_tree[:, idx] = mean
-                    if fill_y_df is not None:
-                        y_x_fy[:, idx] = mean
-                    y_obj = mean
-                else:
-                    y_obj.fit(x_lc_np_, y_lc_np)
-                    y_x_tree[:, idx] = y_obj.predict(x_tree_np_)
-                    if fill_y_df is not None:
-                        y_x_fy[:, idx] = y_obj.predict(x_fy_np_)
-                forests_y.append((deepcopy(y_obj), deepcopy(scaler)))
+                    data_lc_df[y_name], int_cfg.obs_bigdata, preserve_outcome_levels=True).ravel()
+                y_obj, origin = _fit_centering_model(x_lc_np_, y_lc_np, estimator, params)
+                y_x_tree[:, idx] = _predict_centering_model(y_obj, x_tree_np_, origin)
+                if fill_y_df is not None:
+                    y_x_fy[:, idx] = _predict_centering_model(y_obj, x_fy_np_, origin)
+                # Each outcome has its own model; all use the same fitted scaler.
+                fit = (y_obj, scaler, origin) if origin else (y_obj, scaler)
+                forests_y.append(fit)
                 if gen_cfg.with_output:
                     txt_return = print_lc_info(y_name,
                                                y_as_classifier=False,
                                                gen_cfg=gen_cfg, txt_sel=txt_sel,
                                                y_pred=y_x_tree[:, idx].ravel(),
-                                               y_true=to_numpy_big_data(tree_mcf_df[y_name],
-                                                                        int_cfg.obs_bigdata).ravel()
+                                               y_true=y_tree_np[:, idx].ravel(),
                                                )
                     if idx == 0:
                         lc_r2_txt = txt_return
             if gen_cfg.with_output and gen_cfg.verbose and int_cfg.memory_print:
                 print_mememory_statistics(gen_cfg, 'Local centering training: During prediction')
-            forests_all.append(deepcopy(forests_y))
+            forests_all.append(forests_y)
+            if shap is not None:
+                _explain_centering_fit(shap, forests_y, x_tree_np_, x_lc_np_)
         if isinstance(var_cfg.y_name, str):
             var_cfg.y_name = [var_cfg.y_name]
         y_cent_name = [name + '_lc' for name in var_cfg.y_name]
@@ -253,7 +302,7 @@ def local_centering(mcf_: 'ModifiedCausalForest',
         var_cfg.y_name_lc, var_cfg.y_name_ey_x = y_cent_name, y_x_name
 
         # Use predictions to center outcomes
-        y_m_yx_tree = to_numpy_big_data(tree_mcf_df[var_cfg.y_name], int_cfg.obs_bigdata) - y_x_tree
+        y_m_yx_tree = y_tree_np - y_x_tree
         # Transfer back to pandas DataFrames
         y_m_yx_tree_df = pd.DataFrame(data=y_m_yx_tree, columns=y_cent_name)
         y_x_tree_df = pd.DataFrame(data=y_x_tree, columns=y_x_name)
@@ -261,7 +310,8 @@ def local_centering(mcf_: 'ModifiedCausalForest',
         tree_mcf_df = tree_mcf_df.reset_index(drop=True)
         tree_add_y_lc_df = pd.concat((tree_mcf_df, y_m_yx_tree_df, y_x_tree_df), axis=1)
         if fill_y_df is not None:
-            y_m_yx_fy = (to_numpy_big_data(fill_y_mcf_df[var_cfg.y_name], int_cfg.obs_bigdata)
+            y_m_yx_fy = (to_numpy_big_data(fill_y_mcf_df[var_cfg.y_name], int_cfg.obs_bigdata,
+                                           preserve_outcome_levels=True)
                          - y_x_fy)
             y_m_yx_fy_df = pd.DataFrame(data=y_m_yx_fy, columns=y_cent_name)
             y_x_fy_df = pd.DataFrame(data=y_x_fy, columns=y_x_name)
@@ -272,18 +322,36 @@ def local_centering(mcf_: 'ModifiedCausalForest',
 
         if gen_cfg.with_output:
             print_mcf(gen_cfg, txt_mse, summary=False)
+            if shap is not None:
+                suffix = '_'.join(title.replace('(', '').replace(')', '').lower().split())
+                stem = 'local_centering_grouped_shap' + (f'_{suffix}' if suffix else '')
+                heading = f'Grouped SHAP for local-centring outcomes {title}'.strip()
+                scope = ('The table explains the outcome predictions used for local centring '
+                         'on held-out construction rows.')
+                if all(isinstance(fit[0], Real) for fit in forests_y):
+                    scope += ' Each fold fits a constant mean. All SHAP values are zero.'
+                else:
+                    scope += ' Permutation R2 uses a separate diagnostic fit.'
+                if var_cfg.y_name[0] in var_cfg.d_value_mapping:
+                    name = var_cfg.y_name[0]
+                    event = class_events(name, [1], var_cfg.d_value_mapping[name])[0]
+                    scope += f' The first-stage outcome is the zero-one indicator for {event}.'
+                shap.report(mcf_, key='lc_shap', stem=stem, title=heading,
+                            targets=var_cfg.y_name, scope=scope)
 
             if names_unordered:
                 names_unordered_print = data_train_dict['prime_old_name_dict']
             else:
                 names_unordered_print = None
             for y_idx, objects in enumerate(forests_y):
-                obj, scaler = objects
-                if obj is not None and not isinstance(obj, float):
-                    # Only if not mean (makes no sense)
+                obj, scaler = objects[:2]
+                if obj is not None and not isinstance(obj, Real):
+                    target = tree_mcf_df[[var_cfg.y_name[y_idx]]]
+                    if len(objects) == 3:
+                        values = offset_column(target.iloc[:, 0].to_numpy(), objects[2])
+                        target = pd.DataFrame(values, index=target.index, columns=target.columns)
                     print_variable_importance(
-                        deepcopy(obj),
-                        x_tree_df, tree_mcf_df[[var_cfg.y_name[y_idx]]],
+                        deepcopy(obj), x_tree_df, target,
                         x_name=x_name, names_uo=names_unordered, unordered_dummy_names=dummy_names,
                         gen_cfg=gen_cfg, summary=True, name_label_dict=names_unordered_print,
                         obs_bigdata=int_cfg.obs_bigdata, classification=False, scaler=scaler
@@ -324,7 +392,6 @@ def local_centering(mcf_: 'ModifiedCausalForest',
                              + '\nAdditional round: ' + additional_txt
                              )
     else:  # Predict Ey|X
-        y_x_np = np.zeros((len(x_tree_np), len(var_cfg.y_name)), dtype=y_0_dtype)
         forests = lc_cfg.forests
         if prediction_round == 'additional':
             additional_forests = getattr(lc_cfg, 'forests_additional', None)
@@ -332,16 +399,17 @@ def local_centering(mcf_: 'ModifiedCausalForest',
                 forests = additional_forests
         if not forests:
             raise ValueError('Estimator used for centering was not saved for prediction.')
+        # Saved two-element entries contain fits on the original outcome scale.
+        if y_0_dtype == np.float32 and any(len(fit) == 3 for fold in forests for fit in fold):
+            y_0_dtype = np.float64
+        y_x_np = np.zeros((len(x_tree_np), len(var_cfg.y_name)), dtype=y_0_dtype)
         no_of_folds = len(forests)
         for forest in forests:   # Loops over training folds
-            for idx, forest_y in enumerate(forest):  # Loops over outcomes
-                scaler = forest_y[1]
+            for idx, fit in enumerate(forest):  # Loops over outcomes
+                model, scaler = fit[:2]
+                origin = fit[2] if len(fit) == 3 else 0
                 x_tree_np_ = x_tree_np if scaler is None else scaler.transform(x_tree_np)
-
-                if isinstance(forest_y[0], float):
-                    y_x_np[:, idx] += forest_y[0]
-                else:
-                    y_x_np[:, idx] += forest_y[0].predict(x_tree_np_)
+                y_x_np[:, idx] += _predict_centering_model(model, x_tree_np_, origin)
 
         y_x_np /= no_of_folds
         tree_add_y_lc_df = fill_add_y_lc_df = None

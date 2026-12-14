@@ -1,0 +1,59 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mcf"
+version = "0.12.0"
+description = "Modified Causal Forest in Python"
+readme = { file = "README.txt", content-type = "text/markdown" }
+requires-python = ">=3.12,<3.16"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "mlechner", email = "michael.lechner@unisg.ch" }]
+keywords = [
+    "causal machine learning",
+    "heterogeneous treatment effects",
+    "causal forests",
+    "optimal policy learning",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Topic :: Software Development :: Build Tools",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+]
+dependencies = [
+    # Retain the automatic Ray installations from the 0.11 release.
+    "ray==2.59.0; python_version == '3.12'",
+    "ray==2.59.0; python_version == '3.13' and sys_platform != 'win32'",
+    "pandas==3.0.6",
+    "matplotlib==3.11.2",
+    "numba==0.68.0",
+    "sympy==1.14.0",
+    "scikit-learn==1.9.1",
+    "scipy==1.18.1",
+    # PyTorch 2.15.0 supplies CPython 3.15 wheels.
+    "torch==2.14.1; python_version < '3.15'",
+    "torch==2.15.0; python_version == '3.15'",
+    "fpdf2==2.8.9",
+    "seaborn==0.13.2",
+    "statsmodels==0.15.0",
+    "numpy==2.5.3",
+    "joblib==1.6.0",
+    "psutil==7.2.2",
+]
+
+[project.optional-dependencies]
+# The stable Ray release has CPython 3.14 wheels. Use Joblib on 3.15.
+ray = ["ray==2.61.0; python_version == '3.14'"]
+
+[project.urls]
+Homepage = "https://mcfpy.github.io/mcf/#/"
+Issues = "https://github.com/mcfpy/mcf/issues"
+
+[tool.setuptools]
+packages = ["mcf"]
+include-package-data = false

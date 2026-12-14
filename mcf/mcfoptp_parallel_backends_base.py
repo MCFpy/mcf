@@ -18,9 +18,9 @@ import sys
 from typing import Any, Callable, ClassVar, Generic, Literal, TypeVar, TYPE_CHECKING
 from mcf.mcf_print_stats import print_mcf
 try:
-    from joblib import Parallel, delayed
+    from joblib import Parallel, delayed, parallel_backend
 except ImportError:  # pragma: no cover
-    Parallel = delayed = None
+    Parallel = delayed = parallel_backend = None
 try:
     import ray
 except (ImportError, OSError):
@@ -499,7 +499,7 @@ def joblib_parallel_kwargs(*, backend: JoblibBackend,
                               inner_max_num_threads: int | None = 1,
                               return_as: str = 'list',
                               ) -> dict[str, Any]:
-    """Collect keyword arguments for joblib.Parallel."""
+    """Collect keyword arguments for one joblib.Parallel call."""
     kwargs: dict[str, Any] = {'backend': backend,
                               'verbose': verbose,
                               }
@@ -516,7 +516,11 @@ def joblib_parallel_kwargs(*, backend: JoblibBackend,
         if idle_worker_timeout is not None:
             kwargs['idle_worker_timeout'] = idle_worker_timeout
         if inner_max_num_threads is not None:
-            kwargs['inner_max_num_threads'] = inner_max_num_threads
+            # Parallel needs the limit on its backend instance, including for streamed results.
+            with parallel_backend(backend) as (worker_backend, _):
+                if worker_backend.supports_inner_max_num_threads:
+                    worker_backend.inner_max_num_threads = inner_max_num_threads
+                kwargs['backend'] = worker_backend
 
     return kwargs
 

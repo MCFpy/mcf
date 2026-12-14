@@ -23,6 +23,17 @@ chunking still operate on rows, so clusters do not necessarily remain intact
 through every split. Bootstrap defaults depend on clustering; see
 :doc:`../algorithm_reference/inference`.
 
+For example, two measures of earnings for the same worker have different row
+identifiers but share a worker identifier. Keep that identifier unchanged.
+When comparing two treatments, some coefficients enter the difference with
+a minus sign. Their sum within a worker can be zero even when the earnings
+contribution is nonzero. See :ref:`bias adjustment and inference <adjusted-inference>` for the covariance term.
+
+For ordinary effects, use a single training chunk if observations from the same
+cluster could otherwise fall in different chunks and you need to retain their
+covariance. The global instrumental-variable calculation also matches clusters
+across chunks.
+
 Parameter overview
 ------------------
 
@@ -51,7 +62,7 @@ This configuration fragment assumes your data contain ``row_id`` and
 
 .. code-block:: python
 
-    from mcf.mcf_main import ModifiedCausalForest
+    from mcf import ModifiedCausalForest
 
     my_mcf = ModifiedCausalForest(
         var_y_name='outcome', var_d_name='treat',
@@ -59,7 +70,7 @@ This configuration fragment assumes your data contain ``row_id`` and
         var_id_name='row_id', var_cluster_name='person_id',
         p_cluster_std=True
     )
-    
+
 For sampling weights, additionally set ``gen_weighted`` and
 ``var_w_name='weight'`` and supply that column in both datasets.
-See the :py:class:`API <mcf_main.ModifiedCausalForest>` for supported combinations.
+See the :py:class:`API <mcf.mcf_main.ModifiedCausalForest>` for supported combinations.

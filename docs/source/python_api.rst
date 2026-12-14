@@ -2,165 +2,119 @@ Python API
 ==========
 
 
-Overview of classes 
--------------------
+Use the following imports for the classes and functions described below.
+Each example needs only the names it uses.
 
-..  
-    If you add a '~' before a reference like `mymodule.MyClass.mymethod`, the
-    link text will then only show 'mymethod' which is often desirable.
+.. code-block:: python
+
+    from mcf import ModifiedCausalForest, OptimalPolicy
+    from mcf.optpolicy_main import OptimalPolicyVersions
+    from mcf.example_data import example_data
+    from mcf.reporting import McfOptPolReport
+    from mcf.mcf_llm import McfLlm
+
+
 .. autosummary::
-    ~mcf_main.ModifiedCausalForest
-    ~optpolicy_main.OptimalPolicy
-    ~optpolicy_main.OptimalPolicyVersions
-    ~reporting.McfOptPolReport
-    ~example_data.example_data
-    
 
-Modified Causal Forest
-----------------------
+   ~mcf.mcf_main.ModifiedCausalForest
+   ~mcf.optpolicy_main.OptimalPolicy
+   ~mcf.optpolicy_main.OptimalPolicyVersions
+   ~mcf.reporting.McfOptPolReport
+   ~mcf.mcf_llm.McfLlm
+   ~mcf.example_data.example_data
 
-.. currentmodule:: mcf_main
+ModifiedCausalForest
+--------------------
+
+.. currentmodule:: mcf.mcf_main
 
 .. autoclass:: ModifiedCausalForest
 
+.. autosummary::
+   :toctree: generated
 
-Methods
-^^^^^^^
-
-..
-   HACK -- Also list the methods in the "commented out" paragraph below. The
-   point here is that we don't want this to appear in the output, but the
-   autosummary below will, even when commented out, generate the separate
-   documentation page that can be cross-referenced.
-
-   .. autosummary:: 
-      :toctree:
-      ModifiedCausalForest.train
-      ModifiedCausalForest.train_iv
-      ModifiedCausalForest.predict
-      ModifiedCausalForest.predict_different_allocations
-      ModifiedCausalForest.predict_iv
-      ModifiedCausalForest.analyse
-      ModifiedCausalForest.sensitivity
-
-.. autosummary:: 
-    ~ModifiedCausalForest.train
-    ~ModifiedCausalForest.train_iv
-    ~ModifiedCausalForest.predict
-    ~ModifiedCausalForest.predict_different_allocations
-    ~ModifiedCausalForest.predict_iv
-    ~ModifiedCausalForest.analyse
-    ~ModifiedCausalForest.sensitivity
+   ~ModifiedCausalForest.train
+   ~ModifiedCausalForest.train_iv
+   ~ModifiedCausalForest.predict
+   ~ModifiedCausalForest.predict_different_allocations
+   ~ModifiedCausalForest.predict_iv
+   ~ModifiedCausalForest.analyse
+   ~ModifiedCausalForest.sensitivity
 
 
-Optimal Policy
---------------
+OptimalPolicy
+-------------
 
-.. currentmodule:: optpolicy_main
+.. currentmodule:: mcf.optpolicy_main
 
 .. autoclass:: OptimalPolicy
 
+.. autosummary::
+   :toctree: generated
 
-Methods
-^^^^^^^
+   ~OptimalPolicy.allocate
+   ~OptimalPolicy.predict_regions
+   ~OptimalPolicy.evaluate
+   ~OptimalPolicy.evaluate_multiple
+   ~OptimalPolicy.estrisk_adjust
+   ~OptimalPolicy.solvefair
+   ~OptimalPolicy.solve
+   ~OptimalPolicy.print_time_strings_all_steps
+   ~OptimalPolicy.winners_losers
 
-..
-   HACK -- Also list the methods in the "commented out" paragraph below. The
-   point here is that we don't want this to appear in the output, but the
-   autosummary below will, even when commented out, generate the separate
-   documentation page that can be cross-referenced.
-
-   .. autosummary:: 
-      :toctree:
-      OptimalPolicy.allocate
-      OptimalPolicy.evaluate
-      OptimalPolicy.evaluate_multiple
-      OptimalPolicy.estrisk_adjust
-      OptimalPolicy.solvefair
-      OptimalPolicy.solve
-      OptimalPolicy.print_time_strings_all_steps
-      OptimalPolicy.winners_losers
+For an application of ``predict_regions()``, see :doc:`user_guide/optimal-policy_example`.
 
 
-.. autosummary:: 
-    ~OptimalPolicy.allocate
-    ~OptimalPolicy.evaluate
-    ~OptimalPolicy.evaluate_multiple
-    ~OptimalPolicy.estrisk_adjust
-    ~OptimalPolicy.solvefair
-    ~OptimalPolicy.solve
-    ~OptimalPolicy.print_time_strings_all_steps
-    ~OptimalPolicy.winners_losers
+OptimalPolicyVersions
+---------------------
 
-
-Optimal Policy with Treatment Versions
---------------------------------------
-
-.. currentmodule:: optpolicy_main
+.. currentmodule:: mcf.optpolicy_main
 
 .. autoclass:: OptimalPolicyVersions
 
-
-Methods
-^^^^^^^
-
-..
-   HACK -- Also list the methods in the "commented out" paragraph below. The
-   point here is that we don't want this to appear in the output, but the
-   autosummary below will, even when commented out, generate the separate
-   documentation page that can be cross-referenced.
-
-   .. autosummary::
-      :toctree:
-      OptimalPolicyVersions.allocate
-      OptimalPolicyVersions.evaluate
-      OptimalPolicyVersions.solve
-      OptimalPolicyVersions.print_time_strings_all_steps
-
-
 .. autosummary::
-    ~OptimalPolicyVersions.allocate
-    ~OptimalPolicyVersions.evaluate
-    ~OptimalPolicyVersions.solve
-    ~OptimalPolicyVersions.print_time_strings_all_steps
+   :toctree: generated
+
+   ~OptimalPolicyVersions.allocate
+   ~OptimalPolicyVersions.evaluate
+   ~OptimalPolicyVersions.solve
+   ~OptimalPolicyVersions.print_time_strings_all_steps
 
 
-Reporting
---------------
+McfOptPolReport
+---------------
 
-.. currentmodule:: reporting
+.. currentmodule:: mcf.reporting
 
 .. autoclass:: McfOptPolReport
 
+.. autosummary::
+   :toctree: generated
 
-Methods
-^^^^^^^
-
-..
-   HACK -- Also list the methods in the "commented out" paragraph below. The
-   point here is that we don't want this to appear in the output, but the
-   autosummary below will, even when commented out, generate the separate
-   documentation page that can be cross-referenced.
-
-   .. autosummary:: 
-      :toctree:
-      McfOptPolReport.report
+   ~McfOptPolReport.report
 
 
-.. autosummary:: 
-    ~McfOptPolReport.report
+McfLlm
+------
+
+.. currentmodule:: mcf.mcf_llm
+
+.. autoclass:: McfLlm
+
+.. autosummary::
+   :toctree: generated
+
+   ~McfLlm.prediction_metadata
+   ~McfLlm.policy_metadata
+   ~McfLlm.add_prediction
+   ~McfLlm.add_policy
+   ~McfLlm.load_evidence
+   ~McfLlm.report
+
+Read the warning in :doc:`user_guide/experimental_features` before using a generated summary.
 
 
-Example Data function
----------------------
+Example data
+------------
 
-.. currentmodule:: example_data
-
-.. autofunction:: example_data
-
-   .. autosummary:: 
-      :toctree:
-      example_data.example_data
-
-.. autosummary:: 
-    ~example_data.example_data
+.. autofunction:: mcf.example_data.example_data

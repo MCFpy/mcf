@@ -5,7 +5,8 @@ Contains the functions needed for the sensitivity analysis.
 @author: MLechner
 -*- coding: utf-8 -*-
 """
-from copy import deepcopy
+from copy import copy, deepcopy
+from dataclasses import fields, replace
 from pathlib import Path
 from time import time
 from typing import Any, TYPE_CHECKING
@@ -17,19 +18,120 @@ import pandas as pd
 from scipy.stats import t
 from sklearn.cluster import KMeans
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import silhouette_score
 
 from mcf import mcf_ate
 from mcf import mcf_data
+from mcf.mcf_estimation import predict_proba_aligned
 from mcf.mcf_estimation_generic import moving_avg_mean_var
 from mcf import mcf_general as mcf_gp
 from mcf import mcf_general_sys as mcf_sys
 from mcf.mcf_init_sens import SensCfg
 from mcf import mcf_init_update_helper as mcf_init_update
+from mcf.mcf_post import mean_silhouette
 from mcf import mcf_print_stats as mcf_ps
 
 if TYPE_CHECKING:
     from mcf.mcf_main import ModifiedCausalForest
+
+
+def sensitivity_learner(fitted: 'ModifiedCausalForest') -> 'ModifiedCausalForest':
+    """Build a private, unfitted learner with the active output and prediction options."""
+    learner = copy(fitted)
+    defaults = getattr(fitted, '_training_defaults', {})
+    # A saved model from before the defaults were recorded retains its resolved training settings.
+    settings = {}
+    for name, cfg in vars(fitted).items():
+        if not name.endswith('_cfg') or name in ('sens_cfg', 'var_cfg'):
+            continue
+        if name in defaults and name not in ('p_cfg', 'post_cfg', 'p_ba_cfg'):
+            settings[name] = deepcopy(defaults[name])
+        else:
+            # Discard fitted payloads, including centring forests and bias-adjustment models.
+            clean = replace(cfg, cut_offs=None, forests=None) if name == 'cs_cfg' else replace(cfg)
+            settings[name] = deepcopy(clean)
+    learner.__dict__ = settings
+    learner.__version__ = fitted.__version__
+    learner.forest = learner.data_train_dict = learner.var_x_type = learner.var_x_values = None
+    learner.predict_done = learner.predict_iv_done = False
+    learner.predict_different_allocations_done = False
+    learner.instance_used_for_training = learner.instance_used_for_prediction = False
+    learner.iv_mcf = {'firststage': None, 'reducedform': None}
+    learner.report = {'predict_list': [], 'analyse_list': []}
+    learner.time_strings = {}
+    learner.cs_cfg.type_ = fitted.cs_cfg.type_
+    if defaults:
+        learner.p_cfg.max_cats_z_vars = defaults['p_cfg'].max_cats_z_vars
+
+    for name in ('outpath', 'outfiletext', 'outfilesummary', 'with_output', 'verbose',
+                 'print_to_file', 'print_to_terminal', 'output_type', 'return_iate_sp'):
+        setattr(learner.gen_cfg, name, getattr(fitted.gen_cfg, name))
+
+    # Refit the original specification, including covariates dropped during fitted screening.
+    var = deepcopy(defaults['var_cfg']) if defaults else copy(fitted.var_cfg)
+    recoding = fitted.data_train_dict or {}
+    inverse = {name + 'cr': name for name in recoding.get('q_inv_cr_dict', {})}
+    inverse.update(recoding.get('prime_old_name_dict', {}))
+    if defaults:
+        # Prediction can replace grouping and balancing lists after the model has been trained.
+        roles = getattr(fitted, '_changed_variable_roles', ())
+    else:
+        roles = [field.name for field in fields(var) if field.init
+                 and isinstance(getattr(var, field.name), list)]
+    for name in roles:
+        values = getattr(fitted.var_cfg, name)
+        setattr(var, name, [inverse.get(value, value) for value in values])
+    if not defaults and var.y_name_lc:
+        if var.y_name != var.y_name_lc or not var.y_tree_name_unc:
+            raise ValueError('Cannot recover raw outcome roles from this fitted model. '
+                             'Run sensitivity on a fresh estimator with the same specification.')
+        var.y_name = [name.removesuffix('_lc') for name in var.y_name_lc]
+        var.y_tree_name = var.y_tree_name_unc.copy()
+    if not defaults or 'z_name_ord' in roles:
+        generated = set(recoding.get('z_new_name_dict', {}).values())
+        var.z_name_ord = [z for z in var.z_name_ord
+                          if z not in generated and z not in var.z_name_cont]
+    learner.var_cfg = replace(var, gen_cfg=learner.gen_cfg, p=learner.p_cfg)
+    learner.var_cfg.gen_cfg = learner.var_cfg.p = None
+    return learner
+
+
+def raw_sensitivity_target(fitted: 'ModifiedCausalForest', learner: 'ModifiedCausalForest',
+                           frame: pd.DataFrame, source: pd.DataFrame,
+                           ) -> pd.DataFrame:
+    """Recover the raw prediction rows behind supplied IATE results when recoding lost inputs."""
+    required = set(learner.var_cfg.x_name + learner.var_cfg.z_name)
+    missing = required.difference(frame.columns)
+    if missing:
+        # A bin mean cannot recover an individual's covariate. Replay the original support and
+        # preprocessing on the supplied raw data, recording its row positions through filtering.
+        raw, _ = mcf_data.data_frame_vars_lower(source.copy(deep=False))
+        msg = ('The supplied IATE results lack raw covariates '
+               f'{sorted(missing)}. Supply their original prediction data in predict_df.')
+        if not missing.issubset(raw.columns):
+            raise ValueError(msg)
+        marker = '_mcf_source_position'
+        while marker in raw.columns or marker in frame.columns:
+            marker += '_'
+        raw[marker] = np.arange(len(raw))
+        replay = copy(fitted)
+        replay.var_cfg = copy(fitted.var_cfg)
+        replay.var_cfg.id_name = [*replay.var_cfg.id_name, marker]
+        replay.gen_cfg = copy(fitted.gen_cfg)
+        replay.gen_cfg.with_output = False
+        checked = replay.predict(raw, exit_after_commonsupport=True)['inputdata_on_support']
+        common = checked.columns.intersection(frame.columns)
+        if not checked[common].reset_index(drop=True).equals(frame[common].reset_index(drop=True)):
+            raise ValueError(msg)
+        positions = checked[marker].to_numpy()
+        for name in missing:
+            frame[name] = raw[name].iloc[positions].to_numpy()
+
+    # The public result contains internal treatment codes. A new model learns the original labels.
+    d_name = learner.var_cfg.d_name[0]
+    mapping = fitted.var_cfg.d_value_mapping.get(d_name)
+    if mapping and d_name in frame:
+        frame[d_name] = frame[d_name].map({code: label for label, code in mapping.items()})
+    return frame
 
 
 def sensitivity_main(mcf_: 'ModifiedCausalForest',
@@ -114,31 +216,35 @@ def sensitivity_main(mcf_: 'ModifiedCausalForest',
     if mcf_.fs_cfg.yes:
         raise NotImplementedError('Sensitivity analysis does not (yet) run with feature selection')
 
+    learner = sensitivity_learner(mcf_)
     if (isinstance(results, dict)
         and 'iate_data_df' in results and 'iate_names_dic' in results
             and isinstance(results['iate_data_df'], pd.DataFrame)):
+        raw_target = predict_df if isinstance(predict_df, pd.DataFrame) else train_df
         predict_df = results['iate_data_df']
-        iate_df = predict_df[results['iate_names_dic'][0]['names_iate']]
+        names = results['iate_names_dic'][0]
+        iate_df = predict_df[names['names_iate']]
+        estimated = [name for columns in names.values() if columns for name in columns]
+        predict_df = raw_sensitivity_target(mcf_, learner, predict_df.drop(columns=estimated),
+                                            raw_target)
     else:
         iate_df = None
     if not isinstance(predict_df, pd.DataFrame):
         predict_df = train_df.copy()
-    mcf_.sens_cfg = SensCfg.from_args(mcf_.p_cfg,
-                                      cbgate=sens_cbgate, bgate=sens_bgate, gate=sens_gate,
-                                      iate=sens_iate, iate_se=sens_iate_se,
-                                      scenarios=sens_scenarios,
-                                      cv_k=sens_cv_k,
-                                      replications=sens_replications,
-                                      reference_population=sens_reference_population,
-                                      iate_df=iate_df
-                                      )
+    learner.sens_cfg = SensCfg.from_args(mcf_.p_cfg, cbgate=sens_cbgate, bgate=sens_bgate,
+                                         gate=sens_gate, iate=sens_iate, iate_se=sens_iate_se,
+                                         scenarios=sens_scenarios, cv_k=sens_cv_k,
+                                         replications=sens_replications,
+                                         reference_population=sens_reference_population,
+                                         iate_df=iate_df)
     if mcf_.gen_cfg.with_output:
         time_start = time()
     report_tables: list[tuple[str, pd.DataFrame]] = []
     results_avg, plots_iate, txt_ate = sensitivity_analysis(
-        mcf_, train_df, predict_df, mcf_.gen_cfg.with_output, iate_df=iate_df, seed=9345467,
+        learner, train_df, predict_df, mcf_.gen_cfg.with_output, iate_df=iate_df, seed=9345467,
         report_tables=report_tables,
         )
+    mcf_.sens_cfg = learner.sens_cfg
     mcf_.report['sens_plots_iate'] = plots_iate
     mcf_.report['sens_txt_ate'] = txt_ate
     mcf_.report['sens_ate_tables'] = report_tables
@@ -170,10 +276,23 @@ def sensitivity_analysis(mcf_: 'ModifiedCausalForest',
         raise NotImplementedError('Sensitivity tests not (yet) implemented'
                                   'for continuous treatments.'
                                   )
-    # 1) Estimate treatment propabilities with cross-fitting and delete treated
-    treat_probs_np, train_reduced_df, treat_name, treat_values = get_treat_probs_del_treat(
-        mcf_, train_df.copy(), with_output
+    # Estimate cross-fitted probabilities and retain the selected reference population.
+    treat_probs_np, train_reduced_df, treat_name, mapping = get_treat_probs_del_treat(
+        mcf_, train_df, with_output
         )
+    row_name = None
+    if mcf_.sens_cfg.iate:
+        # Target positions survive both prediction-sample reduction and support trimming.
+        row_name = '_mcf_sens_position'
+        used_names = set(predict_df.columns.str.casefold()) | set(mcf_.var_cfg.id_name)
+        while row_name in used_names:
+            row_name += 'x'
+        predict_df = predict_df.copy(deep=False)
+        predict_df[row_name] = np.arange(len(predict_df), dtype=np.intp)
+
+    # Near-integer aliases can represent the same discrete arm. Draw one label per probability.
+    label_by_code = {code: label for label, code in mapping.items()}
+    treat_values = np.asarray([label_by_code[code] for code in range(len(label_by_code))])
     rng = np.random.default_rng(seed=seed)
     results_all_dict = {}
     placebo_iate_plot = txt_ate = None
@@ -199,6 +318,8 @@ def sensitivity_analysis(mcf_: 'ModifiedCausalForest',
                                  summary=True)
             mcf_repl = deepcopy(mcf_)
             if not mcf_.sens_cfg.gate:
+                mcf_repl.p_cfg.gate = mcf_repl.p_cfg.gatet = mcf_repl.gen_cfg.agg_yes = False
+                mcf_repl.var_cfg.z_name = []
                 mcf_repl.var_cfg.z_name_cont = []
                 mcf_repl.var_cfg.z_name_ord = []
                 mcf_repl.var_cfg.z_name_unord = []
@@ -206,6 +327,8 @@ def sensitivity_analysis(mcf_: 'ModifiedCausalForest',
             mcf_repl.p_cfg.cbgate = mcf_.sens_cfg.cbgate
             mcf_repl.p_cfg.iate = mcf_.sens_cfg.iate
             mcf_repl.p_cfg.iate_se = mcf_.sens_cfg.iate_se
+            # Averaging IATEs needs one prediction frame per replication, also in silent mode.
+            mcf_repl.gen_cfg.return_iate_sp = mcf_repl.p_cfg.iate
             if iate_df is not None:
                 mcf_repl.cs_cfg.type_ = 0
                 # No common support check if iate from main estimation available
@@ -214,9 +337,19 @@ def sensitivity_analysis(mcf_: 'ModifiedCausalForest',
 
             # Estimate and predict
             mcf_repl.train(train_placebo_df)
+            # Prediction accepts every original label, including aliases absent from this draw.
+            mcf_repl.var_cfg.d_value_mapping[treat_name] = mapping.copy()
+            if row_name is not None:
+                mcf_repl.var_cfg.id_name = [*mcf_repl.var_cfg.id_name, row_name]
             results_tmp = mcf_repl.predict(predict_df)
+            if row_name is not None:
+                frame = results_tmp['iate_data_df']
+                frame.index = frame.pop(row_name).to_numpy()
+                probabilities = results_tmp['common_support_probabilities']
+                if probabilities is not None:
+                    probabilities.drop(columns=row_name, inplace=True)
             results_repl.append(results_tmp)
-        results_all_dict[scenario] = deepcopy(results_repl)
+        results_all_dict[scenario] = results_repl
     results_avg_dict = average_sens_results(mcf_repl, results_all_dict)
     if with_output:
         for scenario in mcf_.sens_cfg.scenarios:
@@ -237,9 +370,9 @@ def sensitivity_analysis(mcf_: 'ModifiedCausalForest',
 
 def print_iate(mcf_: 'ModifiedCausalForest',
                results_avg_dict: dict,
-               iate_df: pd.DataFrame,
+               iate_df: pd.DataFrame | None,
                scenario: str,
-               ) -> list[Path]:
+               ) -> list[Path] | None:
     """Print output of sensitivity analysis for IATE."""
     post_cfg = mcf_.post_cfg
     results_scen_dict = results_avg_dict[scenario]
@@ -249,6 +382,12 @@ def print_iate(mcf_: 'ModifiedCausalForest',
     txt += '\n' + '- ' * 50
     do_plots = scenario == 'basic' and iate_df is not None
     files_jpeg = [] if do_plots else None
+    if data_df.empty:
+        mcf_ps.print_mcf(mcf_.gen_cfg, txt + '\nNo prediction rows occur in every replication.',
+                         summary=True)
+        return files_jpeg
+    if do_plots:
+        iate_df = iate_df.iloc[data_df.index]
 
     for name_iate in names_iate:
         txt += f'\nVariable: {name_iate:20} '
@@ -260,25 +399,40 @@ def print_iate(mcf_: 'ModifiedCausalForest',
     names_iate_se = results_scen_dict['iate_names_dic'][0]['names_iate_se']
     cluster_lab_np = None
     if names_iate_se is not None:
-        t_values_np, t_values_df = cluster_var_t_value(data_df, names_iate, names_iate_se,
-                                                       mcf_.int_cfg.obs_bigdata
-                                                       )
-        silhouette_avg_prev = -1
+        counts = [k for k in post_cfg.kmeans_no_of_groups if 1 < k < len(data_df)]
+        if not counts:
+            mcf_ps.print_mcf(mcf_.gen_cfg, 'Too few shared rows for the requested IATE clusters.',
+                             summary=True)
+            return files_jpeg
+        with np.errstate(divide='ignore', invalid='ignore'):
+            t_values_np, t_values_df = cluster_var_t_value(data_df, names_iate, names_iate_se,
+                                                           mcf_.int_cfg.obs_bigdata)
+        if not np.isfinite(t_values_np).all() or np.all(t_values_np == t_values_np[0]):
+            mcf_ps.print_mcf(mcf_.gen_cfg, 'IATE clustering requires finite, varying t-values.',
+                             summary=True)
+            return files_jpeg
+        silhouette_avg_prev = -np.inf
         txt = '\n' + '- ' * 50 + '\nScenario: {scenario} K-Means++ clustering'
         txt += ' of t-values of IATE \n' + '- ' * 50
-        for cluster_no in post_cfg.kmeans_no_of_groups:
+        for cluster_no in counts:
             cluster_lab_tmp = KMeans(n_clusters=cluster_no,
                                      n_init=post_cfg.kmeans_replications, init='k-means++',
                                      max_iter=post_cfg.kmeans_max_tries, algorithm='lloyd',
                                      random_state=42, tol=1e-5, verbose=0, copy_x=True
                                      ).fit_predict(t_values_np)
-            silhouette_avg = silhouette_score(t_values_np, cluster_lab_tmp)
+            if np.all(cluster_lab_tmp == cluster_lab_tmp[0]):
+                continue
+            silhouette_avg = mean_silhouette(t_values_np, cluster_lab_tmp)
             txt += (f'\nNumber of clusters: {cluster_no}   '
                     f'Average silhouette score: {silhouette_avg: 8.3f}')
             if silhouette_avg > silhouette_avg_prev:
                 cluster_lab_np = np.copy(cluster_lab_tmp)
                 silhouette_avg_prev = np.copy(silhouette_avg)
 
+        if cluster_lab_np is None:
+            mcf_ps.print_mcf(mcf_.gen_cfg, 'No distinct IATE clusters on the shared rows.',
+                             summary=True)
+            return files_jpeg
         txt += ('\n\nBest value of average silhouette score:'
                 f' {silhouette_avg_prev: 8.3f}')
         # Reorder labels for better visible inspection of results
@@ -498,27 +652,20 @@ def get_t_val_pal(est: NDArray[Any], stderr: NDArray[Any],) -> tuple[NDArray[Any
 
 def average_sens_results(mcf_: 'ModifiedCausalForest', results_all_dict: dict,) -> dict:
     """Average results over replications."""
-    id_name = mcf_.var_cfg.id_name[0]
-    iate = mcf_.p_cfg.iate
     results_dict_avg = {}
     avg_inside_list = ('cbgate', 'cbgate_diff', 'cbgate_se', 'cbgate_diff_se',
                        'bgate', 'bgate_diff', 'bgate_se', 'bgate_diff_se',
                        'gate', 'gate_diff', 'gate_se', 'gate_diff_se',
                        )
-    iate_df = 'iate_data_df'
     avg_numpy = ('ate', 'ate_se',)
     # Loops over scenarios
     for scenario in results_all_dict:
         # Loops over list with each replication for scenario to average results
         no_of_replications = len(results_all_dict[scenario])
-        iate_df_list = []
-        for idx, result_repl_org in enumerate(results_all_dict[scenario]):
-            final = idx == len(results_all_dict[scenario])-1
-            result_repl = deepcopy(result_repl_org)
-            if iate:
-                iate_df_list.append(result_repl[iate_df])
+        for idx, result_repl in enumerate(results_all_dict[scenario]):
+            final = idx == no_of_replications - 1
             if idx == 0:
-                results_dict_avg[scenario] = result_repl
+                results_dict_avg[scenario] = deepcopy(result_repl)
             else:
                 # Loops over statistics (in dict) for each replication
                 for statistic in result_repl:
@@ -532,32 +679,43 @@ def average_sens_results(mcf_: 'ModifiedCausalForest', results_all_dict: dict,) 
                         results_dict_avg[scenario][statistic] += result_repl[statistic]
                         if final:
                             results_dict_avg[scenario][statistic] /= no_of_replications
-        if iate:
-            results_dict_avg[scenario][iate_df] = average_iate(iate_df_list, id_name)
+        if mcf_.p_cfg.iate:
+            average_iate(results_all_dict[scenario], results_dict_avg[scenario])
 
     return results_dict_avg
 
 
-def average_iate(iate_df_list: list[pd.DataFrame], id_name: str,) -> pd.DataFrame:
-    """Average IATE in the subset of those in the same common support."""
-    id_list = []
-    # Extract iates & reduce to id_values that are contained in id_list
-    # find identifiers that always available
-    for iate_dat_df in iate_df_list:
-        id_list.append(iate_dat_df[id_name])
-    id_df = id_list[0]  # Initialize result_df with the first DataFrame
-    # Iterate over the remaining DataFrames in df_list
-    for df_id_list in id_list[1:]:
-        # Perform an inner merge with the previous result_df & the current DF
-        id_df = pd.merge(id_df, df_id_list, on=id_name, how='inner')
-        # The result_df will contain the intersection of values across all DF
-    all_iates = pd.merge(id_df, iate_df_list[0], on=id_name, how='inner')
-    # Than average these iates
-    for iate in iate_df_list[1:]:
-        all_iates = all_iates + pd.merge(id_df, iate, on=id_name, how='inner')
-    all_iates = all_iates / len(iate_df_list)
+def average_iate(replications: list[dict[str, Any]], averaged: dict[str, Any]) -> None:
+    """Align IATE frames and arrays on target positions retained by every replication."""
+    frames = [result['iate_data_df'] for result in replications]
+    rows = frames[0].index
+    names = averaged['iate_names_dic'][0]
+    for frame, result in zip(frames, replications):
+        if not frame.index.is_unique:
+            raise ValueError('A sensitivity replication contains a repeated target row position.')
+        if result['iate_names_dic'][0] != names:
+            raise ValueError('The estimated IATE columns differ across sensitivity replications.')
+        rows = rows.intersection(frame.index, sort=False)
+    rows = rows.sort_values()
+    positions = [frame.index.get_indexer(rows) for frame in frames]
 
-    return all_iates
+    # Keep identifiers and covariates from the first matched frame with their exact dtypes.
+    frame_avg = frames[0].iloc[positions[0]].copy()
+    estimate_names = [name for columns in names.values() if columns for name in columns]
+    if len(frames) > 1:
+        total = frame_avg[estimate_names].to_numpy(dtype=np.float64, copy=True)
+        for frame in frames[1:]:
+            total += frame.loc[rows, estimate_names].to_numpy()
+        frame_avg[estimate_names] = total / len(frames)
+    averaged['iate_data_df'] = frame_avg
+
+    for key in ('iate', 'iate_se'):
+        if averaged[key] is None:
+            continue
+        total = replications[0][key][positions[0]]
+        for result, indices in zip(replications[1:], positions[1:]):
+            total += result[key][indices]
+        averaged[key] = total / len(frames)
 
 
 def simulate_placebo(scenario: str,
@@ -568,17 +726,22 @@ def simulate_placebo(scenario: str,
                      rng: np.random.Generator
                      ) -> tuple[pd.DataFrame, NDArray[Any]]:
     """Simulate placebo outcomes and return data."""
-    d_placebo = np.empty((len(train_df), 1))
+    d_placebo = np.empty(len(train_df), dtype=np.asarray(treat_values).dtype)
     if scenario == 'basic':
         # No unobserved confounding
         for idx, prob in enumerate(treatment_probs_np):
-            d_placebo[idx, :] = rng.choice(treat_values, p=prob)
-        _, d_count = np.unique(d_placebo, return_counts=True)
+            d_placebo[idx] = rng.choice(treat_values, p=prob)
+        realised, d_count = np.unique(d_placebo, return_counts=True)
+        missing = np.setdiff1d(treat_values, realised)
+        if missing.size:
+            raise ValueError(f'Placebo training sample lacks treatments {missing.tolist()}. '
+                             'Choose a reference population with overlap for all treatments '
+                             'or supply more training observations.')
         d_prob = d_count / len(d_placebo)
     else:
         # Future:Put estimated prob &confounder in exp-function for confounding
         raise ValueError('Sensitivity: Attempted scenario does not exist.')
-    train_placebo_df = train_df.copy()
+    train_placebo_df = train_df.copy(deep=False)
     train_placebo_df[treat_name] = d_placebo
 
     return train_placebo_df, d_prob
@@ -587,12 +750,13 @@ def simulate_placebo(scenario: str,
 def get_treat_probs_del_treat(mcf_: 'ModifiedCausalForest',
                               data_df: pd.DataFrame,
                               with_output: bool
-                              ) -> tuple[NDArray[Any], NDArray[Any], str, NDArray[Any]]:
+                              ) -> tuple[NDArray[Any], pd.DataFrame, str, dict[Any, int]]:
     """Estimate treatment probabilities in training data."""
     mcf_copy = deepcopy(mcf_)
     mcf_copy.gen_cfg.with_output = False
-    data_df, _ = mcf_data.data_frame_vars_lower(data_df)
-    data_df = mcf_data.check_recode_treat_variable(mcf_copy, data_df, train=True)
+    raw_df, _ = mcf_data.data_frame_vars_lower(data_df.copy(deep=False))
+    raw_df.index = pd.RangeIndex(len(raw_df))
+    data_df = mcf_data.check_recode_treat_variable(mcf_copy, raw_df.copy(deep=False), train=True)
 
     # Initialise again with data information (only relevant for simulation,
     # not the other steps outside this function.)
@@ -623,7 +787,8 @@ def get_treat_probs_del_treat(mcf_: 'ModifiedCausalForest',
                          f'treatment probabilities (by {sens_cfg.cv_k}-fold cross-validation)',
                          summary=True
                          )
-    d_name, _, no_of_treat = mcf_data.get_treat_info(mcf_copy)
+    d_names, d_values, no_of_treat = mcf_data.get_treat_info(mcf_copy)
+    d_name = d_names[0]
     x_name, x_type = mcf_gp.get_key_values_in_list(var_x_type)
     names_unordered = [x_name[j] for j, val in enumerate(x_type) if val > 0]
     x_df, obs = mcf_data.get_x_data(data_df, x_name)
@@ -643,7 +808,6 @@ def get_treat_probs_del_treat(mcf_: 'ModifiedCausalForest',
     rng.shuffle(index)
     index_folds = np.array_split(index, sens_cfg.cv_k)
     pred_prob_np = np.empty((len(index), no_of_treat))
-    forests = []
     for fold_pred in range(sens_cfg.cv_k):
         fold_train = [x for idx, x in enumerate(index_folds) if idx != fold_pred]
         index_train = np.hstack(fold_train)
@@ -651,18 +815,19 @@ def get_treat_probs_del_treat(mcf_: 'ModifiedCausalForest',
         x_pred, x_train = x_np[index_pred], x_np[index_train]
         d_train = d_np[index_train]
         classif.fit(x_train, d_train)
-        forests.append(deepcopy(classif))
-        pred_prob_np[index_pred, :] = classif.predict_proba(x_pred)
+        pred_prob_np[index_pred] = predict_proba_aligned(classif, x_pred, d_values,
+                                                        dtype=pred_prob_np.dtype,
+                                                        zero_tol=int_cfg.zero_tol)
 
     # Keep only observations from largest treatment group
     if mcf_copy.sens_cfg.reference_population is None:
         value_counts = data_df[d_name].value_counts()
-        group_value = value_counts.idxmax()[0]
+        group_value = value_counts.idxmax()
     else:
         group_value = mcf_copy.sens_cfg.reference_population
-    # keep = (d_np == group_value).ravel()
-    keep = np.isclose(d_np, group_value, atol=int_cfg.zero_tol, rtol=int_cfg.zero_tol).ravel()
-    data_reduced_df = data_df[keep]
+    keep = d_np == group_value
+    # Train each replication on raw rows. Its covariate recodings must be fitted anew.
+    data_reduced_df = raw_df.loc[data_df.index[keep]]
     treatment_prob_np = pred_prob_np[keep, :]
 
     # Print basic stats
@@ -680,4 +845,5 @@ def get_treat_probs_del_treat(mcf_: 'ModifiedCausalForest',
                 )
         mcf_ps.print_mcf(gen_cfg, txt, summary=True)
 
-    return treatment_prob_np, data_reduced_df, d_name, np.unique(d_np)
+    mapping = mcf_copy.var_cfg.d_value_mapping[d_name]
+    return treatment_prob_np, data_reduced_df, d_name, mapping

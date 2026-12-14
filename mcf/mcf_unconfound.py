@@ -5,7 +5,7 @@ Contains specific functions for unconfoundedness.
 @author: MLechner
 # -*- coding: utf-8 -*-
 """
-from copy import copy, deepcopy
+from copy import copy
 from time import time
 from typing import Any, TYPE_CHECKING
 
@@ -14,6 +14,7 @@ import pandas as pd
 from mcf import mcf_full_sequential_weights as mcf_fsw
 from mcf import mcf_data
 from mcf import mcf_init_update_helper as mcf_init_update
+from mcf.mcf_init_values_cfg import automatic_kmeans_groups
 from mcf import mcf_post
 from mcf import mcf_print_stats as mcf_ps
 from mcf.mcf_ate import ate_effects_print
@@ -26,6 +27,7 @@ from mcf.mcf_general import check_reduce_dataframe
 from mcf.mcf_iate import iate_effects_print
 from mcf.mcf_local_centering import local_centering
 from mcf.mcf_qiate import qiate_effects_print
+from mcf.mcf_result_metadata import ordinary_discrete_prediction, prediction_metadata
 from mcf.mcf_versions import d_dictionary, tv_scores_predict, version_scores_for_forest
 from mcf.mcfoptp_parallel_backend_ray_classical import check_ray_shutdown
 
@@ -33,9 +35,35 @@ if TYPE_CHECKING:
     from mcf.mcf_main import ModifiedCausalForest
 
 
+def _check_version_samples(tree_df: pd.DataFrame,
+                            fill_y_df: pd.DataFrame,
+                            d_name: list[str] | tuple[str, ...], *,
+                            stage: str,
+                            ) -> None:
+    """Require the same observed main-treatment/version pairs in both samples."""
+    names = list(d_name)
+    tree_versions = set(tree_df[names].drop_duplicates().itertuples(index=False, name=None))
+    fill_versions = set(fill_y_df[names].drop_duplicates().itertuples(index=False, name=None))
+    if tree_versions == fill_versions:
+        return
+
+    missing_tree = sorted(fill_versions - tree_versions)
+    missing_fill = sorted(tree_versions - fill_versions)
+    raise ValueError(
+        f'The tree-building and outcome samples contain different treatment versions {stage}.\n'
+        'Some version-specific estimates cannot be computed because a version is absent '
+        'from one sample. This requirement applies to ordinary and efficient estimation.\n'
+        'The pairs below use internal (main treatment, version) codes.\n'
+        f'Missing from the tree-building sample: {missing_tree}\n'
+        f'Missing from the outcome sample: {missing_fill}\n'
+        'Please change the input data: remove very small versions or merge them with larger '
+        'versions within the same main treatment, then train the model again.'
+        )
+
+
 def train_main(mcf_: 'ModifiedCausalForest',
                data_df: pd.DataFrame,
-               exit_after_commonsupport: bool = False,
+               exit_after_commonsupport: bool | None = False,
                ) -> dict:
     """
     Build the modified causal forest on the training data.
@@ -47,9 +75,10 @@ def train_main(mcf_: 'ModifiedCausalForest',
         Data used to compute the causal forest. It must contain information about outcomes,
         treatment, and features.
 
-    exit_after_commonsupport : Boolean, optional
+    exit_after_commonsupport : Boolean (or None), optional
         Programme exits once the common support is determined. This is useful to determine common
         support cut-offs only (that can subsequently be used by the predict method).
+        None and omission both use False.
 
     Returns
     -------
@@ -73,8 +102,13 @@ def train_main(mcf_: 'ModifiedCausalForest',
     """
     time_start = time()
 
-    if not isinstance(exit_after_commonsupport, bool):
-        raise TypeError('Keyword "exit_after_commonsupport" must be Boolean.')
+    if exit_after_commonsupport is None:
+        exit_after_commonsupport = False
+    elif not isinstance(exit_after_commonsupport, bool):
+        raise TypeError('Keyword "exit_after_commonsupport" must be Boolean or None.')
+
+    for key in ('fs_shap', 'cs_shap', 'lc_shap'):
+        mcf_.report.pop(key, None)
 
     # Reduce sample size to upper limit
     data_df, rnd_reduce, txt_red = check_reduce_dataframe(data_df,
@@ -141,6 +175,7 @@ def train_main(mcf_: 'ModifiedCausalForest',
                                replication=mcf_.int_cfg.replication, var_cfg=mcf_.var_cfg,
                                var_x_type=copy(mcf_.var_x_type),
                                var_x_values=copy(mcf_.var_x_values), versions=mcf_.gen_tv_cfg.yes,
+                               shap_mcf=mcf_,
                                )
         if mcf_.gen_cfg.with_output:
             mcf_.report['fs_vars_deleted'] = report
@@ -153,14 +188,15 @@ def train_main(mcf_: 'ModifiedCausalForest',
 
     # Compute Common support
     if mcf_.cs_cfg.type_:
-        (tree_df, fill_y_df, rep_sh_del, obs_remain, rep_fig, cs_tree_prob, cs_fill_y_prob, _
+        (tree_df, fill_y_df, rep_sh_del, _, rep_fig, cs_tree_prob, cs_fill_y_prob, _
          ) = common_support_p_score(mcf_, tree_df, fill_y_df, train=True, p_score_only=False)
         if mcf_.gen_cfg.with_output:
             mcf_.report['cs_t_share_deleted'] = rep_sh_del
-            mcf_.report['cs_t_obs_remain'] = obs_remain
             mcf_.report['cs_t_figs'] = rep_fig
     else:
         cs_fill_y_prob = cs_tree_prob = None
+        eligible = len(tree_df) + len(fill_y_df)
+        mcf_.report.update(cs_t_obs_holdout=0, cs_t_obs_eligible=eligible, cs_t_obs_remain=eligible)
 
     # Descriptives by treatment on common support
     if mcf_.int_cfg.descriptive_stats and mcf_.gen_cfg.with_output:
@@ -169,6 +205,10 @@ def train_main(mcf_: 'ModifiedCausalForest',
                                  summary=True, stage=1, subtreatments=mcf_.gen_tv_cfg.yes,
                                  )
     if mcf_.gen_tv_cfg.yes:
+        _check_version_samples(tree_df, fill_y_df, mcf_.var_cfg.d_name,
+                                stage=('after common-support filtering' if mcf_.cs_cfg.type_
+                                       else 'after splitting the training data'),
+                                )
         mcf_.gen_tv_cfg.d_dict = d_dictionary(fill_y_df, mcf_.var_cfg.d_name,
                                               zero_tol=mcf_.int_cfg.zero_tol,
                                               )
@@ -224,7 +264,7 @@ def train_main(mcf_: 'ModifiedCausalForest',
 
 def predict_main(mcf_: 'ModifiedCausalForest',
                  data_df: pd.DataFrame,
-                 exit_after_commonsupport: bool = False,
+                 exit_after_commonsupport: bool | None = False,
                  ) -> dict[str, Any]:
     """
     Compute all effects given a causal forest estimated with mcf.
@@ -235,10 +275,10 @@ def predict_main(mcf_: 'ModifiedCausalForest',
         Data used to compute the predictions. It must contain information about features
         (and treatment if effects for treatment specific subpopulations are desired as well).
 
-    exit_after_commonsupport : Boolean, optional
+    exit_after_commonsupport : Boolean (or None), optional
         If True, stop after common-support processing without estimating effects.
         Return the processed prediction data in 'inputdata_on_support'.
-        The default is False.
+        None and omission both use False.
 
     Returns
     -------
@@ -302,8 +342,10 @@ def predict_main(mcf_: 'ModifiedCausalForest',
     time_start = time()
     report = {}
 
-    if not isinstance(exit_after_commonsupport, bool):
-        raise TypeError('Keyword "exit_after_commonsupport" must be Boolean.')
+    if exit_after_commonsupport is None:
+        exit_after_commonsupport = False
+    elif not isinstance(exit_after_commonsupport, bool):
+        raise TypeError('Keyword "exit_after_commonsupport" must be Boolean or None.')
 
     # Reduce sample size to upper limit
     data_df, rnd_reduce, txt_red = check_reduce_dataframe(data_df,
@@ -323,6 +365,7 @@ def predict_main(mcf_: 'ModifiedCausalForest',
     if mcf_.p_cfg.d_in_pred:
         data_df = mcf_data.check_recode_treat_variable(mcf_, data_df, train=False)
     mcf_init_update.int_update_pred(mcf_, len(data_df))
+    prediction_sample_size = len(data_df)
     mcf_init_update.post_update_pred(mcf_, data_df)
     if mcf_.gen_cfg.with_output:
         mcf_ps.print_dic_values_all(mcf_, summary_top=True, summary_dic=False, train=False)
@@ -352,9 +395,10 @@ def predict_main(mcf_: 'ModifiedCausalForest',
     else:
         cs_pred_prob = None
 
+    version_metadata = {}
     if mcf_.gen_tv_cfg.yes:
-        # Check if any subtreatment was completely deleted by common support
         mcf_init_update.gen_tv_update_pred(mcf_)
+        version_metadata['effect_treatment_map'] = mcf_ps.version_treatment_map(mcf_)
 
     data_df = data_df.copy().reset_index(drop=True)
     if mcf_.p_cfg.d_in_pred and mcf_.int_cfg.descriptive_stats and mcf_.gen_cfg.with_output:
@@ -377,7 +421,8 @@ def predict_main(mcf_: 'ModifiedCausalForest',
                 'bala': None, 'bala_se': None, 'bala_effect_list': None,
                 'common_support_probabilities': cs_pred_prob,
                 'path_output': mcf_.gen_cfg.outpath,
-                'inputdata_on_support': data_df,
+                'prediction_sample_size': prediction_sample_size,
+                'inputdata_on_support': data_df, **version_metadata,
                 }
     # Restore potential-outcome levels using the ensemble(s) behind each estimate.
     if mcf_.lc_cfg.yes and mcf_.lc_cfg.uncenter_po:
@@ -416,10 +461,7 @@ def predict_main(mcf_: 'ModifiedCausalForest',
     for fold in range(mcf_.cf_cfg.folds):
         for round_ in mcf_.cf_cfg.est_rounds:
             idx_round = 0 if round_ == 'regular' else 1
-            if only_one_fold_one_round:
-                forest_dic = mcf_.forest[fold][0]
-            else:
-                forest_dic = deepcopy(mcf_.forest[fold][idx_round])
+            forest_dic = mcf_.forest[fold][idx_round]
 
             if mcf_.low_mem_cfg.yes:
                 effect_fct = mcf_fsw.effect_with_sequential_weights
@@ -555,8 +597,8 @@ def predict_main(mcf_: 'ModifiedCausalForest',
                                 report=report,
                                 )
         if iate_df is not None:
-            data_df.reset_index(drop=True, inplace=True)
-            iate_df.reset_index(drop=True, inplace=True)
+            data_df.index = pd.RangeIndex(len(data_df))
+            iate_df.index = pd.RangeIndex(len(iate_df))
             iate_pred_df = pd.concat([data_df, iate_df], axis=1)
         else:
             iate_pred_df = None
@@ -592,7 +634,10 @@ def predict_main(mcf_: 'ModifiedCausalForest',
                'bala': bala, 'bala_se': bala_se, 'bala_effect_list': bala_effect_list,
                'common_support_probabilities': cs_pred_prob,
                'path_output': mcf_.gen_cfg.outpath,
-               'inputdata_on_support': None,
+               'prediction_sample_size': prediction_sample_size,
+               'inputdata_on_support': None, **version_metadata,
+               'prediction_metadata': (prediction_metadata(mcf_)
+                                       if ordinary_discrete_prediction(mcf_) else None),
                }
     if mcf_.gen_cfg.with_output:
         report['mcf_pred_results'] = results
@@ -626,7 +671,7 @@ def predict_main(mcf_: 'ModifiedCausalForest',
     return results
 
 
-def analyse_main(mcf_: 'ModifiedCausalForest', results: dict) -> dict:
+def analyse_main(mcf_: 'ModifiedCausalForest', results: dict) -> dict | None:
     """
     Analyse estimated IATE with various descriptive tools.
 
@@ -654,6 +699,9 @@ def analyse_main(mcf_: 'ModifiedCausalForest', results: dict) -> dict:
 
     """
     report = {}
+    post_cfg = mcf_.post_cfg
+    if getattr(post_cfg, 'shap', False) and not post_cfg.random_forest_vi:
+        raise ValueError('post_shap requires post_random_forest_vi=True.')
 
     # Identify if results come from IV estimation or not.
     iv = mcf_.iv_mcf['firststage'] is not None
@@ -663,12 +711,19 @@ def analyse_main(mcf_: 'ModifiedCausalForest', results: dict) -> dict:
         report['fig_iate'] = mcf_post.post_estimation_iate(mcf_, results, iv)
         time_end_corr = time()
         if mcf_.post_cfg.kmeans_yes:
+            if post_cfg.kmeans_no_of_groups is None:
+                n_pred = results.get('prediction_sample_size')
+                if n_pred is None:  # Results saved before the prediction size was recorded.
+                    n_pred = len(results['iate_data_df'])
+                post_cfg.kmeans_no_of_groups = automatic_kmeans_groups(n_pred)
             results_plus_cluster, report['knn_table'] = mcf_post.k_means_of_x_iate(mcf_, results)
         else:
             results_plus_cluster = report['knn_table'] = None
         time_end_km = time()
         if mcf_.post_cfg.random_forest_vi or mcf_.post_cfg.tree:
-            mcf_post.random_forest_tree_of_iate(mcf_, results)
+            shap_report = mcf_post.random_forest_tree_of_iate(mcf_, results)
+            if shap_report is not None:
+                report['iate_shap'] = shap_report
 
         time_string = ['Correlational analysis and plots of IATE:       ',
                        'K-means clustering of IATE:                     ',
@@ -687,8 +742,8 @@ def analyse_main(mcf_: 'ModifiedCausalForest', results: dict) -> dict:
     else:
         raise ValueError('"Analyse" method produces output only if all of the following parameters '
                          'are True:'
-                         f'\nint_with_output: {mcf_.gen_cfg.with_output}'
-                         f'\npos_test_stats: {mcf_.post_cfg.est_stats}'
-                         f'\nint_return_iate_sp: {mcf_.gen_cfg.return_iate_sp}'
+                         f'\n_int_with_output: {mcf_.gen_cfg.with_output}'
+                         f'\npost_est_stats: {mcf_.post_cfg.est_stats}'
+                         f'\n_int_return_iate_sp: {mcf_.gen_cfg.return_iate_sp}'
                          )
     return results_plus_cluster

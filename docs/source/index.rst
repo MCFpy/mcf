@@ -20,81 +20,32 @@ For further information:
 Installation Guide
 ------------------
 
-Choose your Python version before creating the environment. Depending on your operating system and whether you prefer using Ray or Joblib for parallel processing, the following configurations are possible:
+We recommend Python 3.14 in a new environment. MCF 0.12.0 supports Python 3.12 to 3.15.
+If you use an Intel Mac, follow the :ref:`platforms` instructions before installing MCF.
 
-- **Ray**: install Python 3.12 on Windows, or Python 3.13 on Linux or Mac.
-- **Joblib**: install Python 3.14 on any operating system.
-
-By default, **mcf** uses Joblib when Ray is unavailable and for smaller adjusted training
-samples on Windows (<250'000). Otherwise, it uses Ray. Further guidance is available in
-:ref:`computational-speed`.
-
-For the installation you can proceed in different ways.
-
-You can install the package from PyPI using:
+For example, if you use conda, open a terminal or the Anaconda Prompt and run the following commands.
 
 .. code-block:: bash
 
-    pip install mcf
-
-For a smooth experience without conflicts with other packages, use a virtual environment based on conda. You can manage conda environments either via the command line or a graphical interface.
-The command line offers a compatible solution for all operating systems, making it our recommended choice. However, the graphical interface is more user-friendly. As an alternative, you may also create a new virtual environment directly from the ``environment.yml`` file available in our GitHub repository.
-
-If you prefer the command line, install conda as described `here <https://docs.conda.io/projects/conda/en/latest/user-guide/install/>`__. Next open your Anaconda Prompt (Windows) or terminal (macOS and Linux) and do the following:
-
-1. Set up and activate a conda environment named *mcf-env*:
-
-.. code-block:: bash
-
-    conda create -n mcf-env
-
-.. code-block:: bash
-
+    conda create -n mcf-env python=3.14 pip
     conda activate mcf-env
+    python -m pip install "mcf==0.12.0"
+    python -m pip check
 
-2. Install your chosen Python version. For example, for Python 3.12:
-
-.. code-block:: bash
-
-  conda install python=3.12
-
-3. Install **mcf** in this environment using pip:
-
-.. code-block:: bash
-
-  pip install mcf
-
-If you prefer a graphical interface, do the following:
-
-1. Download Anaconda Distribution including Anaconda Navigator from the Anaconda Documentation `here <https://www.anaconda.com/docs/main>`__ and install the software on your device.
-
-2. Set up an environment as described in the Environments Page of the Anaconda Documentation and make sure you choose the compatible Python version indicated at the beginning of this installation guide.
-
-3. Install the **mcf** package by using pip install in your IDE console:
-
-.. code-block:: bash
-
-  pip install mcf
-
-Alternative ways of installing packages are shown in the Packages Page of the Anaconda Documentation. It is recommended to prioritize ``conda install`` for package installations before using ``pip install``.
-
-.. note::
-
-    If you plan to use Spyder as your IDE on a Windows machine, make sure to
-    execute ``conda install spyder`` before proceeding with ``pip install mcf``.
-    This reduces the risk of errors during installation.
-
+The standard installation uses Joblib on Python 3.14 and 3.15. If you want to use
+Ray on Python 3.14, see :ref:`platforms`. If you are updating an existing analysis,
+see :doc:`changelog` for changes that can affect your estimates.
 
 .. _usage-example:
 
 Usage Example
 -------------
 
-We use the :py:func:`~example_data.example_data` function to generate
+We use the :py:func:`~mcf.example_data.example_data` function to generate
 synthetic data for a combined effect-estimation and policy-learning example.
-First, we train a :py:class:`~mcf_main.ModifiedCausalForest`. We then use its
+First, we train a :py:class:`~mcf.mcf_main.ModifiedCausalForest`. We then use its
 estimated potential outcomes as scores for learning and evaluating a policy
-tree with :py:class:`~optpolicy_main.OptimalPolicy`.
+tree with :py:class:`~mcf.optpolicy_main.OptimalPolicy`.
 
 The example keeps three samples separate:
 
@@ -109,8 +60,7 @@ The example keeps three samples separate:
     from pathlib import Path
 
     from mcf.example_data import example_data
-    from mcf.mcf_main import ModifiedCausalForest
-    from mcf.optpolicy_main import OptimalPolicy
+    from mcf import ModifiedCausalForest, OptimalPolicy
     from mcf.reporting import McfOptPolReport
 
     # Generate forest-training data and a separate prediction sample.
@@ -157,7 +107,8 @@ The example keeps three samples separate:
     test_results = mcf.predict(evaluate_pt_df)
     oos_df = test_results['iate_data_df'].copy()
     allocation = policy.allocate(oos_df)
-    evaluation = policy.evaluate(allocation['allocation_df'], oos_df)
+    rows = oos_df.iloc[allocation['retained_positions']] if 'retained_positions' in allocation else oos_df
+    evaluation = policy.evaluate(allocation['allocation_df'], rows)
 
     # Produce a PDF report.
     report = McfOptPolReport(
@@ -165,16 +116,9 @@ The example keeps three samples separate:
     )
     pdf_path = report.report()
 
-.. note::
+The evaluation compares estimated outcomes under alternative allocations. For standard errors of the differences between policies, see :doc:`user_guide/optimal-policy_example`.
 
-    To check the version of the **mcf** module used to create an instance,
-    you can additionally run the following code:
-
-    .. code-block:: python
-
-        print(mcf.__version__)
-
-
+Check the installed version with ``from importlib.metadata import version`` and ``version("mcf")``.
 
 Source code and contributing
 -----------------------------

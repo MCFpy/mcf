@@ -149,7 +149,7 @@ References
 
 - Burlat H (2024). **Everybody’s got to learn sometime? A causal machine learning evaluation of training programmes for jobseekers in France**. *Labour Economics*. In Press. Paper 102573. `Read paper <https://doi.org/10.1016/j.labeco.2024.102573>`__
 
-- Cockx B, Michael L, Joost B (2023). **Priority to unemployed immigrants? A causal machine learning evaluation of training in Belgium**. *Labour Economics*. 80(102306). `Read paper <https://www.sciencedirect.com/science/article/pii/S0927537122001968>`__
+- Cockx B, Lechner M, Bollens J (2023). **Priority to unemployed immigrants? A causal machine learning evaluation of training in Belgium**. *Labour Economics*. 80(102306). `Read paper <https://www.sciencedirect.com/science/article/pii/S0927537122001968>`__
 
 - Handouyahia A, Rikhi T, Awad G, Aouli E (2024). **Heterogeneous causal effects of labour market programs: A machine learning approach**. *Proceedings of Statistics Canada Symposium 2022*. `Read paper <https://www150.statcan.gc.ca/n1/pub/11-522-x/2022001/article/00017-eng.pdf>`__
 

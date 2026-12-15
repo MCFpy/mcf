@@ -102,7 +102,8 @@ sensitivity procedure. See the method API for compatible settings.
 
 The routine constructs private replication learners using raw outcome and feature roles. For ``results_avg['basic']['iate_data_df']``, the index gives zero-based positions in the chosen target sample retained in **every** replication. Identifiers and covariates retain their original values and dtypes. IATEs and available SEs are averaged by matching position, including in silent mode. The arithmetic mean of reported replication SEs is descriptive and does not supply an SE for the simulation average.
 
-.. warning::
+Local LLM
+---------
 
    **Highly experimental.** A local language model can draft a summary of
    estimation and policy results. Check every claim against the original MCF

@@ -154,7 +154,6 @@ def _show_tree_figure(path: Path, width: float, height: float) -> None:
         plt.show()
     finally:
         plt.close(figure)
-        figure.clear()
 
 
 def _build_plot_tree(policy_tree: list[list[Any]], data_df: DataFrame) -> list[_PlotNode]:
